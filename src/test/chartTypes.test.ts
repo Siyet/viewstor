@@ -156,7 +156,7 @@ describe('buildAggregationQuery', () => {
       { function: 'sum', timeBucketPreset: 'day' }, 'postgresql', undefined, query,
     );
     expect(sql).toContain(`FROM (\n${query}\n) AS "chart_source"`);
-    expect(sql).toContain(`GROUP BY date_trunc('day', "ts")`);
+    expect(sql).toContain('GROUP BY date_trunc(\'day\', "ts")');
   });
 
   it('builds query with no aggregation', () => {
