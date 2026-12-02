@@ -7,6 +7,7 @@ import {
   GrafanaChartType,
   buildAggregationQuery,
   buildFullDataQuery,
+  pickChartQueryType,
   TIME_BUCKET_PG,
   TIME_BUCKET_CH,
   TIME_BUCKET_SQLITE,
@@ -141,7 +142,9 @@ describe('buildAggregationQuery', () => {
       'events', 'default', 'timestamp', ['count'], 'count', undefined,
       { function: 'count', timeBucketPreset: 'day' }, 'clickhouse',
     );
-    expect(sql).toContain('toStartOfDay');
+    expect(sql).toContain('toStartOfDay("chart_source"."timestamp") AS "timestamp"');
+    expect(sql).toContain('FROM "default"."events" AS "chart_source"');
+    expect(sql).toContain('GROUP BY toStartOfDay("chart_source"."timestamp")');
     expect(sql).toContain('COUNT(*)');
   });
 
@@ -184,39 +187,43 @@ describe('buildFullDataQuery', () => {
     expect(sql).toBe('SELECT "x", "y" FROM "data"');
   });
 
-  it('drops schema for SQLite (SQLite has no schemas)', () => {
-    // Callers may pass whatever they stored on the tree node (sometimes
-    // "main"). SQLite's parser rejects a bare `"public"."metrics"` reference,
-    // so we always strip it.
-    const sql = buildFullDataQuery('metrics', 'public', ['ts', 'value'], 'sqlite');
-    expect(sql).toBe('SELECT "ts", "value" FROM "metrics"');
+  it('empty columns array → SELECT * (guards against narrowing the sidebar after Full Data is on)', () => {
+    // Regression guard: previously the chart panel pre-filtered to axis columns and the sidebar
+    // lost every other column once Full Data was enabled, trapping the user on their initial pick.
+    const sql = buildFullDataQuery('quotes', 'public', []);
+    expect(sql).toBe('SELECT * FROM "public"."quotes"');
+  });
+
+  it('SELECT * works without schema too', () => {
+    const sql = buildFullDataQuery('data', undefined, []);
+    expect(sql).toBe('SELECT * FROM "data"');
   });
 });
 
-describe('buildAggregationQuery — SQLite schema stripping', () => {
-  it('omits schema prefix for SQLite', () => {
-    const sql = buildAggregationQuery(
-      'events', 'main', 'ts', ['value'], 'sum', undefined,
-      { function: 'sum' }, 'sqlite',
-    );
-    expect(sql).not.toContain('"main".');
-    expect(sql).toContain('FROM "events"');
+describe('pickChartQueryType', () => {
+  // Shared contract between the host and the webview's "Show full DB data" button.
+  // Webview has an inline copy — this test pins the decision so the two stay aligned.
+
+  it('returns "fullData" when no aggregation function and no time bucket', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'none' } })).toBe('fullData');
   });
 
-  it('keeps schema prefix for PostgreSQL', () => {
-    const sql = buildAggregationQuery(
-      'events', 'analytics', 'ts', ['value'], 'sum', undefined,
-      { function: 'sum' }, 'postgresql',
-    );
-    expect(sql).toContain('FROM "analytics"."events"');
+  it('returns "fullData" when aggregation is missing entirely', () => {
+    expect(pickChartQueryType({})).toBe('fullData');
   });
 
-  it('keeps schema prefix for ClickHouse', () => {
-    const sql = buildAggregationQuery(
-      'events', 'default', 'ts', ['value'], 'sum', undefined,
-      { function: 'sum' }, 'clickhouse',
-    );
-    expect(sql).toContain('FROM "default"."events"');
+  it('returns "aggregation" when an aggregation function is picked', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'count' } })).toBe('aggregation');
+    expect(pickChartQueryType({ aggregation: { function: 'sum' } })).toBe('aggregation');
+    expect(pickChartQueryType({ aggregation: { function: 'avg' } })).toBe('aggregation');
+  });
+
+  it('returns "aggregation" when a time bucket is set, even with function=none', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'none', timeBucketPreset: 'month' } })).toBe('aggregation');
+  });
+
+  it('returns "aggregation" when both are set', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'sum', timeBucketPreset: 'hour' } })).toBe('aggregation');
   });
 });
 

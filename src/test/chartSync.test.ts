@@ -184,7 +184,7 @@ describe('buildAggregationQuery — real-world scenarios', () => {
       'events', 'default', 'event_time', ['user_id'], 'count', undefined,
       { function: 'count', timeBucketPreset: 'minute' }, 'clickhouse',
     );
-    expect(sql).toContain('toStartOfMinute("event_time")');
+    expect(sql).toContain('toStartOfMinute("chart_source"."event_time") AS "event_time"');
     expect(sql).toContain('COUNT(*)');
   });
 

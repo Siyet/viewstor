@@ -151,8 +151,6 @@ export interface ChartConfig {
   dataSources?: ChartDataSource[];
   /** Whether chart is synced with the result panel (auto-updates on page/query change) */
   syncEnabled?: boolean;
-  /** Fetch full data (no LIMIT) but only the columns needed for the chart */
-  fullData?: boolean;
   /** Source SQL query (for Grafana export) */
   sourceQuery?: string;
   connectionId?: string;
@@ -163,6 +161,22 @@ export interface ChartConfig {
   tableName?: string;
   /** Schema name (for building server-side queries) */
   schemaName?: string;
+}
+
+/**
+ * Decide whether the "Show full DB data" button should run an aggregation SQL or
+ * a plain SELECT *. Aggregation wins whenever the user picked an aggregation function
+ * (other than `none`) or any time bucket — otherwise we pull the full table.
+ *
+ * The webview has an inline copy that must stay in sync; the shared unit test
+ * (`chartTypes.test.ts`) pins the contract.
+ */
+export function pickChartQueryType(config: Pick<ChartConfig, 'aggregation'>): 'aggregation' | 'fullData' {
+  const agg = config.aggregation;
+  if (!agg) return 'fullData';
+  const hasFunction = !!agg.function && agg.function !== 'none';
+  const hasBucket = !!agg.timeBucketPreset;
+  return (hasFunction || hasBucket) ? 'aggregation' : 'fullData';
 }
 
 /**
@@ -180,14 +194,18 @@ export function buildAggregationQuery(
   databaseType?: string,
   limit?: number,
 ): string {
-  const table = qualifyTable(tableName, schema, databaseType);
+  const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
+  // ClickHouse can resolve an unqualified input name to the SELECT alias.
+  const qualifyTimeSource = databaseType === 'clickhouse' && !!timeBucket.timeBucketPreset;
+  const from = qualifyTimeSource ? `${table} AS "chart_source"` : table;
+  const xRef = qualifyTimeSource ? `"chart_source"."${xColumn}"` : `"${xColumn}"`;
 
   // Build X expression with time bucketing
-  let xExpr = `"${xColumn}"`;
+  let xExpr = xRef;
   if (timeBucket.timeBucketPreset && timeBucket.timeBucketPreset !== 'custom') {
     if (databaseType === 'clickhouse') {
       const chFunc = TIME_BUCKET_CH[timeBucket.timeBucketPreset];
-      xExpr = `${chFunc}("${xColumn}")`;
+      xExpr = `${chFunc}(${xRef})`;
     } else if (databaseType === 'sqlite') {
       const fmt = TIME_BUCKET_SQLITE[timeBucket.timeBucketPreset];
       xExpr = `strftime('${fmt}', "${xColumn}")`;
@@ -200,7 +218,7 @@ export function buildAggregationQuery(
     // Custom bucket: parse '2h' → interval '2 hours'
     const interval = parseCustomBucket(timeBucket.timeBucket);
     if (databaseType === 'clickhouse') {
-      xExpr = `toStartOfInterval("${xColumn}", INTERVAL ${interval})`;
+      xExpr = `toStartOfInterval(${xRef}, INTERVAL ${interval})`;
     } else if (databaseType === 'sqlite') {
       xExpr = buildSqliteCustomBucket(xColumn, timeBucket.timeBucket);
     } else {
@@ -223,7 +241,7 @@ export function buildAggregationQuery(
   yExprs.forEach((expr) => selectParts.push(expr));
   if (groupByColumn) selectParts.push(`"${groupByColumn}"`);
 
-  let sql = `SELECT ${selectParts.join(', ')} FROM ${table}`;
+  let sql = `SELECT ${selectParts.join(', ')} FROM ${from}`;
 
   // GROUP BY when aggregating
   if (aggFunction !== 'none') {
@@ -239,28 +257,18 @@ export function buildAggregationQuery(
 }
 
 /**
- * Build a "full data" query — only selected columns, no LIMIT.
+ * Build a "full data" query for the chart panel — no LIMIT.
+ * Empty `columns` array maps to `SELECT *`, so the user can still switch
+ * X / Y columns in the sidebar after enabling Full Data.
  */
 export function buildFullDataQuery(
   tableName: string,
   schema: string | undefined,
   columns: string[],
-  databaseType?: string,
 ): string {
-  const table = qualifyTable(tableName, schema, databaseType);
-  const cols = columns.map(c => `"${c}"`).join(', ');
+  const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
+  const cols = columns.length > 0 ? columns.map(c => `"${c}"`).join(', ') : '*';
   return `SELECT ${cols} FROM ${table}`;
-}
-
-/**
- * Quote a table reference, omitting the schema for engines that have no
- * concept of schemas (SQLite). Otherwise prefixes the schema when present.
- */
-function qualifyTable(tableName: string, schema: string | undefined, databaseType?: string): string {
-  if (databaseType === 'sqlite') {
-    return `"${tableName}"`;
-  }
-  return schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
 }
 
 /**

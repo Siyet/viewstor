@@ -7,16 +7,18 @@
  *     `__inputs` / `__requires` arrays at the top level.
  *   - API POST /api/dashboards/db: envelope { dashboard, overwrite, message, folderUid? }.
  *
- * We export the flat shape by default (what the user copies / saves) and wrap
- * it with `buildApiPayload()` only when pushing over HTTP.
+ * The chart panel exports the flat shape. MCP keeps its API envelope.
  */
 
 import {
   ChartConfig,
+  AxisMapping,
+  AggregationConfig,
   GrafanaChartType,
   GRAFANA_TYPE_MAP,
   isGrafanaCompatible,
 } from '../types/chart';
+import { quoteIdentifier } from '../utils/queryHelpers';
 
 export interface GrafanaDashboard {
   title: string;
@@ -25,6 +27,9 @@ export interface GrafanaDashboard {
   schemaVersion: number;
   editable: boolean;
   tags?: string[];
+  id?: number | null;
+  uid?: string | null;
+  version?: number;
   /** Optional datasource placeholders for Grafana UI import */
   __inputs?: GrafanaInput[];
   /** Optional plugin/datasource requirements for UI import */
@@ -34,8 +39,6 @@ export interface GrafanaDashboard {
 export interface GrafanaApiPayload {
   dashboard: GrafanaDashboard;
   overwrite: boolean;
-  message?: string;
-  folderUid?: string;
 }
 
 interface GrafanaInput {
@@ -68,7 +71,12 @@ interface GrafanaPanel {
 interface GrafanaTarget {
   refId: string;
   rawSql?: string;
-  format?: string;
+  format?: string | number;
+  editorType?: 'sql';
+  queryType?: 'table' | 'time series';
+  rawQueryText?: string;
+  queryText?: string;
+  timeColumns?: string[];
   datasource?: { type: string; uid: string };
 }
 
@@ -79,31 +87,45 @@ const DB_TYPE_TO_GRAFANA_DS: Record<string, { type: string; name: string }> = {
 };
 
 const DEFAULT_INPUT_NAME = 'DS_DEFAULT';
+const INPUT_UID = '${DS_DEFAULT}';
 
-/**
- * Build a Grafana dashboard JSON from chart config (flat shape, UI-import ready).
- * Returns null if the chart type is not compatible with Grafana.
- *
- * @param config   Chart config driving the panel.
- * @param datasourceUid  If provided, wires the panel to this datasource UID directly.
- *                       If omitted and `databaseType` is known, adds a `__inputs`
- *                       placeholder (`${DS_DEFAULT}`) so the Grafana UI prompts
- *                       the user to pick a datasource on import.
- */
-export function buildGrafanaDashboard(
+export function hasGrafanaDatasource(databaseType?: string): boolean {
+  return databaseType !== undefined && Object.hasOwn(DB_TYPE_TO_GRAFANA_DS, databaseType);
+}
+
+/** Keep the dashboard envelope returned by both MCP entry points. */
+export function buildGrafanaDashboard(config: ChartConfig, datasourceUid?: string): GrafanaApiPayload | null {
+  const dashboard = buildDashboard(config, datasourceUid, false);
+  return dashboard ? { dashboard, overwrite: true } : null;
+}
+
+/** Build the object accepted by the Grafana dashboard import form. */
+export function buildGrafanaImportDashboard(
   config: ChartConfig,
   datasourceUid?: string,
+  datasourceType?: string,
+): GrafanaDashboard | null {
+  return buildDashboard(config, datasourceUid, true, datasourceType);
+}
+
+function buildDashboard(
+  config: ChartConfig,
+  datasourceUid: string | undefined,
+  forImport: boolean,
+  datasourceType?: string,
 ): GrafanaDashboard | null {
   if (!isGrafanaCompatible(config.chartType)) {
     return null;
   }
 
   const grafanaType = GRAFANA_TYPE_MAP[config.chartType as GrafanaChartType];
-  const dsMapping = config.databaseType ? DB_TYPE_TO_GRAFANA_DS[config.databaseType] : undefined;
-  const dsType = dsMapping?.type || '';
+  const dsMapping = config.databaseType && hasGrafanaDatasource(config.databaseType)
+    ? DB_TYPE_TO_GRAFANA_DS[config.databaseType]
+    : undefined;
+  const dsType = datasourceType || dsMapping?.type || '';
 
   const dsRef = (dsType || datasourceUid)
-    ? { type: dsType, uid: datasourceUid || `\${${DEFAULT_INPUT_NAME}}` }
+    ? { type: dsType, uid: datasourceUid || INPUT_UID }
     : undefined;
 
   const target: GrafanaTarget = {
@@ -111,6 +133,17 @@ export function buildGrafanaDashboard(
     rawSql: config.sourceQuery || '',
     format: grafanaType === 'timeseries' ? 'time_series' : 'table',
   };
+
+  if (forImport && config.databaseType === 'clickhouse') {
+    target.editorType = 'sql';
+    target.format = grafanaType === 'timeseries' ? 0 : 1;
+  } else if (forImport && config.databaseType === 'sqlite') {
+    target.rawQueryText = target.queryText = target.rawSql;
+    target.queryType = grafanaType === 'timeseries' ? 'time series' : 'table';
+    target.timeColumns = grafanaType === 'timeseries' && config.axis ? [config.axis.xColumn] : [];
+    delete target.rawSql;
+    delete target.format;
+  }
 
   if (dsRef) target.datasource = dsRef;
 
@@ -124,10 +157,7 @@ export function buildGrafanaDashboard(
     options: buildPanelOptions(config),
   };
 
-  // Panels in Grafana carry their own datasource reference as well; setting it
-  // here makes the dashboard render correctly even when the target-level ref is
-  // dropped by older Grafana versions.
-  if (dsRef) panel.datasource = dsRef;
+  if (forImport && dsRef) panel.datasource = dsRef;
 
   const dashboard: GrafanaDashboard = {
     title: config.title || 'Viewstor Export',
@@ -135,13 +165,12 @@ export function buildGrafanaDashboard(
     time: { from: 'now-6h', to: 'now' },
     schemaVersion: 39,
     editable: true,
-    tags: ['viewstor'],
   };
 
   // When importing via the Grafana UI without a pre-bound UID, declare the
   // datasource placeholder so the import wizard shows a picker and the panel
   // wires up correctly post-import.
-  if (dsMapping && !datasourceUid) {
+  if (forImport && dsMapping && !datasourceUid) {
     dashboard.__inputs = [{
       name: DEFAULT_INPUT_NAME,
       label: dsMapping.name,
@@ -161,27 +190,39 @@ export function buildGrafanaDashboard(
   return dashboard;
 }
 
-/**
- * Wrap a dashboard in the envelope expected by `POST /api/dashboards/db`.
- * The UI-import `__inputs` / `__requires` fields are stripped — the API does
- * not accept them and they cause a 400.
- */
-export function buildApiPayload(
-  dashboard: GrafanaDashboard,
-  opts: { overwrite?: boolean; message?: string; folderUid?: string } = {},
-): GrafanaApiPayload {
-  // Strip UI-only fields and force id/uid to be absent so Grafana assigns new
-  // ones (prevents "Dashboard not found" errors when re-pushing).
-  const { __inputs: _i, __requires: _r, ...rest } = dashboard;
-  void _i; void _r;
+/** Adapt generated chart aggregation SQL to Grafana's time field contract. */
+export function buildGrafanaTimeSeriesQuery(
+  query: string,
+  axis: AxisMapping,
+  aggregation: AggregationConfig,
+  databaseType: string | undefined,
+): string {
+  const x = quoteIdentifier(axis.xColumn);
+  let time = x;
+  if (databaseType === 'sqlite') {
+    const period = aggregation.timeBucketPreset;
+    const date = period === 'year' ? `${x} || '-01-01'`
+      : period === 'month' ? `${x} || '-01'` : x;
+    time = `CASE WHEN typeof(${x}) IN ('integer', 'real') THEN ${x} ELSE unixepoch(${date}) END`;
+  }
+  const values = aggregation.function === 'count' ? ['count'] : axis.yColumns;
+  const columns = new Set([...(axis.groupByColumn ? [axis.groupByColumn] : []), ...values]);
+  columns.delete(axis.xColumn);
+  let timeValueAlias = 'time_value';
+  while (columns.has(timeValueAlias)) timeValueAlias += '_';
+  const valueColumns = [...columns].map((column) => column === 'time'
+    ? `${quoteIdentifier(column)} AS ${quoteIdentifier(timeValueAlias)}`
+    : quoteIdentifier(column));
+  const projection = [`${time} AS "time"`, ...valueColumns].join(', ');
+  return `SELECT ${projection} FROM (\n${query}\n) AS "chart_data" ORDER BY "time"`;
+}
 
-  const payload: GrafanaApiPayload = {
-    dashboard: rest,
-    overwrite: opts.overwrite !== false,
-  };
-  if (opts.message) payload.message = opts.message;
-  if (opts.folderUid) payload.folderUid = opts.folderUid;
-  return payload;
+/** Wrap a new dashboard for POST /api/dashboards/db. */
+export function buildApiPayload(dashboard: GrafanaDashboard): GrafanaApiPayload {
+  const { title, panels, time, schemaVersion, editable, tags } = dashboard;
+  const body: GrafanaDashboard = { title, panels, time, schemaVersion, editable };
+  if (tags) body.tags = tags;
+  return { dashboard: body, overwrite: false };
 }
 
 function buildFieldConfig(config: ChartConfig): Record<string, unknown> {
@@ -208,28 +249,45 @@ function buildPanelOptions(config: ChartConfig): Record<string, unknown> {
   return options;
 }
 
+/** Check the datasource on the Grafana instance that will receive the dashboard. */
+export async function verifyGrafanaDatasource(
+  grafanaUrl: string,
+  apiKey: string,
+  databaseType: string | undefined,
+  datasourceUid: string,
+): Promise<string> {
+  if (!databaseType || !hasGrafanaDatasource(databaseType)) {
+    throw new Error('This database has no supported Grafana datasource.');
+  }
+  const base = grafanaUrl.replace(/\/+$/, '');
+  const response = await fetch(`${base}/api/datasources/uid/${encodeURIComponent(datasourceUid)}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+  });
+  if (!response.ok) {
+    throw new Error(`Could not read the Grafana datasource (HTTP ${response.status}).`);
+  }
+  const datasource = await response.json() as { type?: string; uid?: string };
+  const expectedType = DB_TYPE_TO_GRAFANA_DS[databaseType].type;
+  const actualType = datasource.type;
+  const matchesType = actualType === expectedType || (databaseType === 'postgresql' && actualType === 'postgres');
+  if (datasource.uid !== datasourceUid || !actualType || !matchesType) {
+    throw new Error(`The Grafana datasource ${datasourceUid} is not a ${DB_TYPE_TO_GRAFANA_DS[databaseType].name} datasource.`);
+  }
+  return actualType;
+}
+
 /**
- * Push a dashboard to Grafana via HTTP API.
- * Returns the dashboard URL on success, or throws on failure.
- *
- * Accepts either a flat dashboard (preferred) or a pre-built API payload for
- * backwards compatibility with callers that used to build the envelope
- * themselves.
+ * Create a dashboard using an explicitly configured datasource. The UI
+ * import wizard resolves placeholders, but the dashboard save endpoint does not.
  */
 export async function pushToGrafana(
   grafanaUrl: string,
   apiKey: string,
-  dashboardOrPayload: GrafanaDashboard | GrafanaApiPayload,
-  opts: { message?: string; folderUid?: string; overwrite?: boolean } = {},
+  dashboard: GrafanaDashboard,
 ): Promise<string> {
-  const payload: GrafanaApiPayload = isApiPayload(dashboardOrPayload)
-    ? dashboardOrPayload
-    : buildApiPayload(dashboardOrPayload, {
-      overwrite: opts.overwrite,
-      message: opts.message,
-      folderUid: opts.folderUid,
-    });
-
+  if (dashboard.__inputs?.length) {
+    throw new Error('Select a Grafana datasource before pushing this dashboard.');
+  }
   const base = grafanaUrl.replace(/\/+$/, '');
   const response = await fetch(`${base}/api/dashboards/db`, {
     method: 'POST',
@@ -237,7 +295,7 @@ export async function pushToGrafana(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(buildApiPayload(dashboard)),
   });
 
   if (!response.ok) {
@@ -246,11 +304,5 @@ export async function pushToGrafana(
   }
 
   const result = await response.json() as { url?: string };
-  return result.url ? `${base}${result.url}` : base;
-}
-
-function isApiPayload(value: GrafanaDashboard | GrafanaApiPayload): value is GrafanaApiPayload {
-  return typeof (value as GrafanaApiPayload).dashboard === 'object'
-    && (value as GrafanaApiPayload).dashboard !== null
-    && 'panels' in (value as GrafanaApiPayload).dashboard;
+  return result.url ? new URL(result.url, `${base}/`).href : base;
 }
