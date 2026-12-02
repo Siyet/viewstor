@@ -106,7 +106,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           currentPage: page,
           totalPages: totalRowCount ? Math.max(1, Math.ceil(totalRowCount / pageSize)) : 1,
           isEstimatedCount,
-        });
+        }, null);
       } catch (err) {
         logAndShowError(vscode.l10n.t('Failed to load data: {0}', wrapError(err)));
       }
@@ -364,7 +364,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           currentPage: page,
           totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
           isEstimatedCount,
-        });
+        }, paginatedQuery);
       } catch (err) {
         const shortQ = query.length > 255 ? query.substring(0, 255) + '...' : query;
         const errorMsg = wrapError(err);

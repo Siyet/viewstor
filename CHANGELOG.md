@@ -5,7 +5,7 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 ## [Unreleased]
 
 ### Fixed
-- **Grafana export**. Chart exports use the Grafana import format and prompt for the dashboard name. Direct push verifies the datasource and creates a dashboard without overwriting an existing one ([#50](https://github.com/Siyet/viewstor/issues/50)).
+- **Grafana export**. Chart exports use the Grafana import format and prompt for the dashboard name. Direct push verifies the datasource and creates a dashboard without overwriting an existing one. Move any Grafana workspace settings to User Settings and grant the API key permission to read the datasource ([#50](https://github.com/Siyet/viewstor/issues/50)).
 
 ## [0.5.4] — 2026-11-26
 

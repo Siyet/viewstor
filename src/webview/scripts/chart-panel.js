@@ -21,6 +21,7 @@
   // tapping the X Axis dropdown after Show full DB data showed only `created_at, count`).
   var serverModeActive = false;
   var serverDataReady = false;
+  var deferredSyncData = null;
   var serverModeSnapshot = null;
 
   // ---- Multi data source state ----
@@ -89,9 +90,11 @@
         updateChart();
         break;
       case "syncData":
-        // Drop result-panel sync while we're showing server-side data — it would clobber
-        // the locked snapshot, and the user already opted into that view explicitly.
-        if (!syncEnabled || serverModeActive) break;
+        if (!syncEnabled) break;
+        if (serverModeActive) {
+          deferredSyncData = msg;
+          break;
+        }
         currentColumns = msg.columns || [];
         currentRows = msg.rows || [];
         rebuildSidebarPreservingConfig();
@@ -393,6 +396,7 @@
     };
     serverModeActive = true;
     serverDataReady = false;
+    deferredSyncData = null;
     applyServerModeUI(true);
   }
 
@@ -409,8 +413,10 @@
       return;
     }
     var snap = serverModeSnapshot;
-    currentColumns = snap.columns;
-    currentRows = snap.rows;
+    // Resume sync with the latest result without replacing the locked server-side chart.
+    currentColumns = deferredSyncData ? deferredSyncData.columns : snap.columns;
+    currentRows = deferredSyncData ? deferredSyncData.rows : snap.rows;
+    deferredSyncData = null;
     if (chartTypeSelect) chartTypeSelect.value = snap.chartType;
     if (titleInput) titleInput.value = snap.title;
     if (areaFillCheck) areaFillCheck.checked = snap.areaFill;

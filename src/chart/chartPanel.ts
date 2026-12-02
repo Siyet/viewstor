@@ -197,7 +197,7 @@ export class ChartPanelManager {
    * Called by result panel when its data changes (page navigation, custom query, etc.)
    * Only updates charts that are synced to this result panel.
    */
-  notifyDataChanged(resultPanelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) {
+  notifyDataChanged(resultPanelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) {
     for (const [, state] of this.charts) {
       if (!state.syncEnabled) continue;
       if (state.opts.resultPanelKey !== resultPanelKey) continue;
@@ -205,7 +205,7 @@ export class ChartPanelManager {
       state.columns = columns;
       state.sourceColumns = columns;
       state.rows = rows;
-      if (query) state.opts.query = query;
+      if (query !== undefined) state.opts.query = query ?? undefined;
 
       state.panel.webview.postMessage({
         type: 'syncData',
@@ -294,16 +294,11 @@ export class ChartPanelManager {
 
           const { tableName, schema, query, connectionId, databaseName, databaseType } = state.opts;
           const { axis, aggregation } = msg.config;
-          let exportQuery = (msg.serverMode ? state.serverQuery : query)?.trim();
+          const selectedQuery = (msg.serverMode ? state.serverQuery : query)?.trim();
+          let exportQuery = selectedQuery;
           let exportAxis = axis;
           const aggregationMode = pickChartQueryType(msg.config) === 'aggregation';
-          const generatedAggregation = !!(tableName && axis && aggregationMode);
-          if (!msg.serverMode && tableName && axis && aggregationMode) {
-            exportQuery = buildAggregationQuery(
-              tableName, schema, axis.xColumn, axis.yColumns, aggregation.function,
-              axis.groupByColumn, aggregation, databaseType,
-            );
-          } else if (!msg.serverMode && !exportQuery && tableName) {
+          if (!msg.serverMode && !exportQuery && tableName) {
             exportQuery = buildFullDataQuery(tableName, schema, []);
           }
           if (!exportQuery) {
@@ -320,16 +315,22 @@ export class ChartPanelManager {
           }
 
           exportQuery = sql;
+          if (!msg.serverMode && axis && aggregationMode) {
+            exportQuery = buildAggregationQuery(
+              tableName || '', schema, axis.xColumn, axis.yColumns, aggregation.function,
+              axis.groupByColumn, aggregation, databaseType, undefined, selectedQuery ? sql : undefined,
+            );
+          }
           if (msg.config.chartType === 'line' && hasGrafanaDatasource(databaseType)) {
             const columns = (msg.serverMode ? state.serverColumns : state.sourceColumns) ?? state.columns;
             const x = columns.find((column) => column.name === axis?.xColumn);
-            if (!axis || (axis.xColumn !== 'time' && !(generatedAggregation && aggregation.timeBucketPreset)
+            if (!axis || (axis.xColumn !== 'time' && !(aggregationMode && aggregation.timeBucketPreset)
               && !(x && isTimeColumn(x)))) {
               vscode.window.showWarningMessage(vscode.l10n.t('Select a time column to export a Grafana line chart.'));
               return;
             }
             exportQuery = buildGrafanaTimeSeriesQuery(
-              sql, axis, generatedAggregation ? aggregation : { function: 'none' }, databaseType,
+              exportQuery, axis, aggregationMode ? aggregation : { function: 'none' }, databaseType,
             );
             exportAxis = { ...axis, xColumn: 'time' };
           }

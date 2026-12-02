@@ -203,7 +203,10 @@ export function buildGrafanaTimeSeriesQuery(
     const period = aggregation.timeBucketPreset;
     const date = period === 'year' ? `${x} || '-01-01'`
       : period === 'month' ? `${x} || '-01'` : x;
-    time = `CASE WHEN typeof(${x}) IN ('integer', 'real') THEN ${x} ELSE unixepoch(${date}) END`;
+    // Match Viewstor's seconds/milliseconds convention for numeric timestamps.
+    time = `CASE WHEN typeof(${x}) IN ('integer', 'real') THEN `
+      + `CASE WHEN ${x} >= 1000000000000 THEN ${x} / 1000.0 ELSE ${x} END `
+      + `ELSE unixepoch(${date}) END`;
   }
   const values = aggregation.function === 'count' ? ['count'] : axis.yColumns;
   const columns = new Set([...(axis.groupByColumn ? [axis.groupByColumn] : []), ...values]);

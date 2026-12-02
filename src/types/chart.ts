@@ -193,11 +193,13 @@ export function buildAggregationQuery(
   timeBucket: AggregationConfig,
   databaseType?: string,
   limit?: number,
+  sourceQuery?: string,
 ): string {
   const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
   // ClickHouse can resolve an unqualified input name to the SELECT alias.
   const qualifyTimeSource = databaseType === 'clickhouse' && !!timeBucket.timeBucketPreset;
-  const from = qualifyTimeSource ? `${table} AS "chart_source"` : table;
+  const source = sourceQuery ? `(\n${sourceQuery}\n)` : table;
+  const from = sourceQuery || qualifyTimeSource ? `${source} AS "chart_source"` : source;
   const xRef = qualifyTimeSource ? `"chart_source"."${xColumn}"` : `"${xColumn}"`;
 
   // Build X expression with time bucketing
@@ -208,7 +210,7 @@ export function buildAggregationQuery(
       xExpr = `${chFunc}(${xRef})`;
     } else if (databaseType === 'sqlite') {
       const fmt = TIME_BUCKET_SQLITE[timeBucket.timeBucketPreset];
-      xExpr = `strftime('${fmt}', "${xColumn}")`;
+      xExpr = `strftime('${fmt}', ${sqliteTimeInput(xRef)})`;
     } else {
       // PostgreSQL (default)
       const pgTrunc = TIME_BUCKET_PG[timeBucket.timeBucketPreset];
@@ -220,7 +222,7 @@ export function buildAggregationQuery(
     if (databaseType === 'clickhouse') {
       xExpr = `toStartOfInterval(${xRef}, INTERVAL ${interval})`;
     } else if (databaseType === 'sqlite') {
-      xExpr = buildSqliteCustomBucket(xColumn, timeBucket.timeBucket);
+      xExpr = buildSqliteCustomBucket(xRef, timeBucket.timeBucket);
     } else {
       // PostgreSQL (date_bin requires PG >= 14)
       xExpr = `date_bin('${interval}', "${xColumn}", '2000-01-01')`;
@@ -277,8 +279,13 @@ export function buildFullDataQuery(
  */
 function buildSqliteCustomBucket(column: string, bucket: string): string {
   const seconds = parseCustomBucketSeconds(bucket);
-  // Round unix timestamp down to nearest bucket, then convert back to ISO string
-  return `strftime('%Y-%m-%d %H:%M:%S', (unixepoch("${column}") / ${seconds}) * ${seconds}, 'unixepoch')`;
+  // Round unix timestamp down to nearest bucket, then convert back to ISO string.
+  return `strftime('%Y-%m-%d %H:%M:%S', (unixepoch(${sqliteTimeInput(column)}) / ${seconds}) * ${seconds}, 'unixepoch')`;
+}
+
+function sqliteTimeInput(column: string): string {
+  const seconds = `CASE WHEN ${column} >= 1000000000000 THEN ${column} / 1000.0 ELSE ${column} END`;
+  return `CASE WHEN typeof(${column}) IN ('integer', 'real') THEN datetime(${seconds}, 'unixepoch') ELSE ${column} END`;
 }
 
 function parseCustomBucketSeconds(bucket: string): number {

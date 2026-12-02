@@ -104,8 +104,9 @@ const LOADING_CSS = `
 export class ResultPanelManager {
   private panels = new Map<string, vscode.WebviewPanel>();
   private messageDisposables = new Map<string, vscode.Disposable>();
+  private sourceQueries = new Map<string, string>();
   private _tempFileManager: TempFileManager | null = null;
-  private _chartNotifier: ((panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) => void) | null = null;
+  private _chartNotifier: ((panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) => void) | null = null;
 
   constructor(private readonly context: vscode.ExtensionContext) {}
 
@@ -117,7 +118,7 @@ export class ResultPanelManager {
   }
 
   /** Set callback to notify chart panel of data changes */
-  setChartNotifier(fn: (panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) => void) {
+  setChartNotifier(fn: (panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) => void) {
     this._chartNotifier = fn;
   }
 
@@ -139,6 +140,7 @@ export class ResultPanelManager {
       );
       panel.onDidDispose(() => {
         this.panels.delete(title);
+        this.sourceQueries.delete(title);
         this.messageDisposables.get(title)?.dispose();
         this.messageDisposables.delete(title);
         if (this._tempFileManager) this._tempFileManager.cleanupForPanel(title);
@@ -175,6 +177,9 @@ export class ResultPanelManager {
     this.messageDisposables.get(panelKey)?.dispose();
 
     const ctx = opts || {};
+    // A table opened with a query in the editor still shows the base table until that query runs.
+    if (ctx.query && (ctx.queryMode || !isTableMode)) this.sourceQueries.set(panelKey, ctx.query);
+    else this.sourceQueries.delete(panelKey);
     const tfm = this._tempFileManager;
     const disposable = panel.webview.onDidReceiveMessage((msg) => {
       switch (msg.type) {
@@ -275,7 +280,7 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor.visualizeResults', {
             columns: msg.columns,
             rows: msg.rows,
-            query: ctx.query,
+            query: this.sourceQueries.get(panelKey),
             connectionId: ctx.connectionId,
             databaseName: ctx.databaseName,
             databaseType: ctx.databaseType,
@@ -299,15 +304,17 @@ export class ResultPanelManager {
     this.messageDisposables.set(panelKey, disposable);
   }
 
-  postMessage(panelKey: string, message: unknown) {
-    this.panels.get(panelKey)?.webview.postMessage(message);
-    // Notify chart panel when result data changes
+  postMessage(panelKey: string, message: unknown, sourceQuery?: string | null) {
+    const panel = this.panels.get(panelKey);
+    panel?.webview.postMessage(message);
     const msg = message as Record<string, unknown>;
-    if (msg.type === 'updateData' && this._chartNotifier) {
-      const columns = msg.columns as QueryColumn[];
-      const rows = msg.rows as Record<string, unknown>[];
-      this._chartNotifier(panelKey, columns, rows);
+    if (msg.type !== 'updateData') return;
+
+    if (panel && sourceQuery !== undefined) {
+      if (sourceQuery === null) this.sourceQueries.delete(panelKey);
+      else this.sourceQueries.set(panelKey, sourceQuery);
     }
+    this._chartNotifier?.(panelKey, msg.columns as QueryColumn[], msg.rows as Record<string, unknown>[], sourceQuery);
   }
 }
 
