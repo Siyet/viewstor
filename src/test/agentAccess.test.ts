@@ -74,6 +74,22 @@ describe('resolveAgentAccess', () => {
   });
 });
 
+describe('project access policy', () => {
+  it('allows a personal folder to narrow a project connection without overriding the user default', () => {
+    const locked = folder('locked', 'none');
+    const shared = { ...conn({ folderId: locked.id, agentAccess: 'full' }), scope: 'project' as const };
+    expect(resolveAgentAccess(shared, () => locked, 'full')).toBe('none');
+    expect(resolveAgentAccess({ ...shared, folderId: undefined }, () => undefined, 'schema-only')).toBe('schema-only');
+  });
+
+  it('keeps a personal connection override and handles an invalid saved mode as hidden', () => {
+    const shared = { ...folder('shared', 'none'), scope: 'project' as const };
+    expect(resolveAgentAccess(conn({ folderId: shared.id, agentAccess: 'full' }), () => shared)).toBe('full');
+    const invalid = 'renamed-mode' as unknown as ConnectionConfig['agentAccess'];
+    expect(resolveAgentAccess(conn({ agentAccess: invalid }), () => undefined)).toBe('none');
+  });
+});
+
 describe('isAgentOpAllowed', () => {
   it('full mode allows everything', () => {
     for (const op of ['list', 'schema-read', 'data-read', 'ui-open'] as const) {

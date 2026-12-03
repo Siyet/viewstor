@@ -12,21 +12,28 @@ import { FolderFormPanel } from './views/folderForm';
 import { SqlCompletionProvider } from './editors/completionProvider';
 import { IndexHintProvider } from './editors/indexHintProvider';
 import { SqlDiagnosticProvider } from './editors/sqlDiagnosticProvider';
+import { SchemaCache } from './editors/schemaCache';
 import { registerMcpCommands } from './mcp/server';
+import { wrapError } from './utils/errors';
 import { registerCommands } from './commands';
 import { registerChatParticipant } from './chat/participant';
 import { ChartPanelManager, setChartOutputChannel } from './chart/chartPanel';
 import { DiffPanelManager } from './diff/diffPanel';
+import { MapPanelManager } from './map/mapPanel';
+import { ErDiagramPanelManager } from './er/erDiagramPanel';
 import { TempFileManager } from './services/tempFileManager';
 import { QueryFileManager } from './services/queryFileManager';
 import { setDebugChannel, dbg } from './utils/debug';
+import { parseAgentAccess } from './mcp/agentAccess';
+import type { AgentAccessMode } from './types/connection';
+import { createStandaloneMcpSettingsSync } from './utils/standaloneMcpSettingsSync';
 
 let connectionManager: ConnectionManager;
 let outputChannel: vscode.LogOutputChannel;
 let tempFileManager: TempFileManager;
 let queryFileManager: QueryFileManager;
 
-export function activate(context: vscode.ExtensionContext) {
+export async function activate(context: vscode.ExtensionContext) {
   outputChannel = vscode.window.createOutputChannel('Viewstor', { log: true });
   context.subscriptions.push(outputChannel);
   setDebugChannel(outputChannel);
@@ -34,6 +41,43 @@ export function activate(context: vscode.ExtensionContext) {
   try {
     dbg('activate', 'starting activation');
     connectionManager = new ConnectionManager(context);
+
+    // Only an explicitly user-scoped VS Code value is synchronized. Defaults and
+    // workspace settings must not overwrite the user-owned standalone MCP policy.
+    const syncAllowAdd = createStandaloneMcpSettingsSync<'off' | 'restricted' | 'unrestricted'>(
+      value => connectionManager.syncStandaloneMcpSettings('allowAddConnection', value),
+      context.globalState,
+      { marker: 'viewstor.standaloneMcp.allowAddConnectionExplicit', resetValue: 'restricted' },
+    );
+    const syncAgentAccess = createStandaloneMcpSettingsSync(
+      (value: AgentAccessMode) => {
+        const saved = connectionManager.syncStandaloneMcpSettings('defaultAgentAccess', value);
+        if (!saved) {
+          const message = vscode.l10n.t('Unable to save the AI agent access default for standalone MCP. Check the Viewstor user connection file.');
+          outputChannel.error(message);
+          void vscode.window.showWarningMessage(message);
+        }
+        return saved;
+      },
+      context.globalState,
+      { marker: 'viewstor.standaloneMcp.defaultAgentAccessExplicit', resetValue: 'full' },
+    );
+    const syncStandaloneSettings = async (event?: vscode.ConfigurationChangeEvent) => {
+      const config = vscode.workspace.getConfiguration('viewstor');
+      try {
+        if (!event || event.affectsConfiguration('viewstor.standaloneMcp.allowAddConnection')) {
+          await syncAllowAdd(config.inspect<'off' | 'restricted' | 'unrestricted'>('standaloneMcp.allowAddConnection')?.globalValue);
+        }
+        if (!event || event.affectsConfiguration('viewstor.defaultAgentAccess')) {
+          const value = config.inspect<unknown>('defaultAgentAccess')?.globalValue;
+          await syncAgentAccess(value === undefined ? undefined : parseAgentAccess(value));
+        }
+      } catch (err) {
+        outputChannel.error(`Failed to sync standalone MCP settings: ${wrapError(err)}`);
+      }
+    };
+    await syncStandaloneSettings();
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(syncStandaloneSettings));
 
     const connectionTreeProvider = new ConnectionTreeProvider(connectionManager);
     const queryHistoryProvider = new QueryHistoryProvider(context);
@@ -45,6 +89,8 @@ export function activate(context: vscode.ExtensionContext) {
     chartPanelManager.setConnectionManager(connectionManager);
     setChartOutputChannel(outputChannel);
     const diffPanelManager = new DiffPanelManager(context, connectionManager);
+    const mapPanelManager = new MapPanelManager(context);
+    const erDiagramPanelManager = new ErDiagramPanelManager(context);
     tempFileManager = new TempFileManager(context, queryFileManager);
     tempFileManager.setPostMessage((key, msg) => resultPanelManager.postMessage(key, msg));
     resultPanelManager.setTempFileManager(tempFileManager);
@@ -103,6 +149,8 @@ export function activate(context: vscode.ExtensionContext) {
       tempFileManager,
       queryFileManager,
       diffPanelManager,
+      mapPanelManager,
+      erDiagramPanelManager,
     });
 
     // MCP-compatible commands for AI agent integration
@@ -114,13 +162,12 @@ export function activate(context: vscode.ExtensionContext) {
     // Copilot Chat participant (@viewstor)
     registerChatParticipant(context, connectionManager, queryEditorProvider);
 
-    // SQL autocomplete from DB schema
-    const completionProvider = new SqlCompletionProvider(connectionManager, queryEditorProvider);
-    // Index hints (missing index warnings)
+    // Single schema cache shared by completion + diagnostics — one driver call serves both passes.
+    const schemaCache = new SchemaCache(connectionManager);
+    const completionProvider = new SqlCompletionProvider(connectionManager, queryEditorProvider, schemaCache);
     const indexHintProvider = new IndexHintProvider(connectionManager, queryEditorProvider);
     indexHintProvider.register(context);
-    // SQL diagnostics (non-existent tables/columns)
-    const sqlDiagnosticProvider = new SqlDiagnosticProvider(connectionManager, queryEditorProvider);
+    const sqlDiagnosticProvider = new SqlDiagnosticProvider(connectionManager, queryEditorProvider, schemaCache);
     sqlDiagnosticProvider.register(context);
     // Status bar: Report Issue button (visible only when Viewstor is active)
     const reportBtn = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 0);
@@ -162,9 +209,16 @@ export function activate(context: vscode.ExtensionContext) {
     outputChannel.info(`Viewstor activated (v${vscode.extensions.getExtension('Siyet.viewstor')?.packageJSON.version ?? '?'})`);
 
     // Test API — used by VS Code e2e tests only
-    return { queryHistoryProvider, queryFileManager };
+    return {
+      queryHistoryProvider,
+      queryFileManager,
+      resultPanelManager,
+      diffPanelManager,
+      chartPanelManager,
+      connectionManager,
+    };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = wrapError(err);
     const stack = err instanceof Error ? err.stack : undefined;
     outputChannel.error(`Activation failed: ${message}`);
     if (stack) outputChannel.error(stack);

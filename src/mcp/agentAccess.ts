@@ -1,57 +1,62 @@
-import { AgentAccessMode, ConnectionConfig, ConnectionFolder } from '../types/connection';
+import type { AgentAccessMode, ConnectionConfig, ConnectionFolder } from '../types/connection';
 
-/**
- * The set of operations an AI agent can request against a connection.
- * Grouped so the gate logic below stays readable and trivially testable.
- */
-export type AgentOp =
-  | 'list'           // enumerate connection metadata
-  | 'schema-read'    // getSchema / getTableInfo
-  | 'data-read'      // executeQuery / getTableData / visualize / exportGrafana
-  | 'ui-open';       // openQuery / openTableData (editor surfaces)
+export type AgentOp = 'list' | 'schema-read' | 'data-read' | 'ui-open';
 
-/**
- * Resolve the effective `agentAccess` for a connection:
- *   1. The connection's own `agentAccess` (if set)
- *   2. Walk up the folder chain via `parentFolderId` until an `agentAccess` is found
- *   3. Fall back to `defaultMode`
- *
- * `getFolder` lets callers plug in their own storage (Map lookup, JSON, etc.).
- * The folder walk is cycle-guarded.
- */
+const accessRank = { none: 0, 'schema-only': 1, full: 2 };
+
+export function parseAgentAccess(value: unknown): AgentAccessMode {
+  if (value === 'full' || value === 'schema-only' || value === 'none') return value;
+  return 'none';
+}
+
 export function resolveAgentAccess(
-  config: Pick<ConnectionConfig, 'agentAccess' | 'folderId'>,
+  config: Pick<ConnectionConfig, 'agentAccess' | 'folderId' | 'scope'>,
   getFolder: (id: string) => ConnectionFolder | undefined,
   defaultMode: AgentAccessMode = 'full',
 ): AgentAccessMode {
-  if (config.agentAccess) return config.agentAccess;
+  if (config.agentAccess !== undefined && config.scope !== 'project') return parseAgentAccess(config.agentAccess);
+  if (!config.folderId) {
+    return config.agentAccess === undefined ? defaultMode : stricterAccess(parseAgentAccess(config.agentAccess), defaultMode);
+  }
 
+  let userMode: AgentAccessMode | undefined;
+  let projectMode: AgentAccessMode | undefined;
+
+  function include(scope: ConnectionFolder['scope'], value: AgentAccessMode | undefined) {
+    if (value === undefined) return;
+    const mode = parseAgentAccess(value);
+    if (scope === 'project') projectMode ??= mode;
+    else userMode ??= mode;
+  }
+
+  include(config.scope, config.agentAccess);
   const visited = new Set<string>();
   let folderId: string | undefined = config.folderId;
   while (folderId && !visited.has(folderId)) {
     visited.add(folderId);
     const folder = getFolder(folderId);
     if (!folder) break;
-    if (folder.agentAccess) return folder.agentAccess;
+    include(folder.scope, folder.agentAccess);
+    if (config.scope !== 'project' && userMode !== undefined) break;
     folderId = folder.parentFolderId;
   }
-  return defaultMode;
+
+  const baseline = config.scope === 'project' && userMode !== undefined
+    ? stricterAccess(userMode, defaultMode)
+    : userMode ?? defaultMode;
+  return projectMode === undefined ? baseline : stricterAccess(projectMode, baseline);
 }
 
-/**
- * Returns `true` iff `mode` permits the given agent operation.
- *
- *   full        → everything allowed
- *   schema-only → list + schema-read only
- *   none        → nothing allowed (connection invisible to agents)
- */
+export function stricterAccess(left: AgentAccessMode, right: AgentAccessMode) {
+  return accessRank[left] < accessRank[right] ? left : right;
+}
+
 export function isAgentOpAllowed(mode: AgentAccessMode, op: AgentOp): boolean {
-  switch (mode) {
-    case 'full':
-      return true;
-    case 'schema-only':
-      return op === 'list' || op === 'schema-read';
-    case 'none':
-      return false;
-  }
+  return mode === 'full' || (mode === 'schema-only' && (op === 'list' || op === 'schema-read'));
+}
+
+export function agentAccessError(mode: AgentAccessMode, op: AgentOp): { error: string; kind: string } | undefined {
+  if (isAgentOpAllowed(mode, op)) return undefined;
+  if (mode === 'none') return { error: 'Connection not found.', kind: 'connection_not_found' };
+  return { error: 'This connection allows schema access only.', kind: 'schema_only' };
 }

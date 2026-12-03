@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
+import { classifyAgentQuery } from '../mcp/queryRisk';
 import { ConnectionManager } from '../connections/connectionManager';
 import { QueryEditorProvider } from '../editors/queryEditor';
 import { SchemaObject } from '../types/schema';
+import { wrapError } from '../utils/errors';
 
 const PARTICIPANT_ID = 'viewstor.chat';
 
@@ -21,18 +23,12 @@ export function registerChatParticipant(
     const state = connectionManager.get(connectionId);
     if (!state) return;
 
-    // Honor per-connection AI agent access mode (#71). `none` hides the
-    // connection from agents entirely — surface it as if no connection exists.
-    const access = connectionManager.getAgentAccess(connectionId);
-    if (access === 'none') {
-      stream.markdown(vscode.l10n.t('No active database connection. Connect to a database first, or open a query tab.'));
-      return;
-    }
-
-    // `schema-only` blocks query execution. `/chart` runs SQL, so refuse it
-    // here before we spend an LLM round-trip generating a query we will not run.
-    if (access === 'schema-only' && request.command === 'chart') {
-      stream.markdown(vscode.l10n.t('This connection is set to **schema-only** for AI agents. `/chart` requires query execution and is disabled. Change the AI agent access mode to **Full** to enable it.'));
+    const operation = request.command === 'chart' ? 'data-read' : 'schema-read';
+    const permitted = () => connectionManager.get(connectionId) === state &&
+      !connectionManager.getAgentAccessError(connectionId, operation);
+    const accessError = connectionManager.getAgentAccessError(connectionId, operation);
+    if (accessError) {
+      stream.markdown(accessError.error);
       return;
     }
 
@@ -43,14 +39,16 @@ export function registerChatParticipant(
         await connectionManager.connect(connectionId);
         driver = connectionManager.getDriver(connectionId);
       } catch (err) {
-        stream.markdown(vscode.l10n.t('Connection failed: {0}', err instanceof Error ? err.message : String(err)));
+        if (!permitted()) return;
+        stream.markdown(vscode.l10n.t('Connection failed: {0}', wrapError(err)));
         return;
       }
     }
-    if (!driver) return;
+    if (!driver || !permitted()) return;
 
     // Build schema context
     const schemaContext = await buildSchemaContext(driver, state.config.database);
+    if (!permitted()) return;
 
     const command = request.command;
 
@@ -67,6 +65,7 @@ export function registerChatParticipant(
       }
       try {
         const info = await driver.getTableInfo(tableName);
+        if (!permitted()) return;
         let md = `### ${tableName}\n\n`;
         md += '| Column | Type | Nullable | PK | Default |\n|---|---|---|---|---|\n';
         for (const col of info.columns) {
@@ -74,7 +73,8 @@ export function registerChatParticipant(
         }
         stream.markdown(md);
       } catch (err) {
-        stream.markdown(vscode.l10n.t('Failed to describe table: {0}', err instanceof Error ? err.message : String(err)));
+        if (!permitted()) return;
+        stream.markdown(vscode.l10n.t('Failed to describe table: {0}', wrapError(err)));
       }
       return;
     }
@@ -93,12 +93,14 @@ export function registerChatParticipant(
           stream.markdown(vscode.l10n.t('No language model available. Make sure GitHub Copilot is installed and signed in.'));
           return;
         }
+        if (!permitted()) return;
         const response = await model.sendRequest(chartMessages, {}, token);
         let fullResponse = '';
         for await (const chunk of response.text) {
           fullResponse += chunk;
         }
 
+        if (!permitted()) return;
         // Extract SQL from response
         const sqlMatch = fullResponse.match(/```sql\n([\s\S]*?)\n```/);
         if (!sqlMatch) {
@@ -107,36 +109,20 @@ export function registerChatParticipant(
         }
 
         const query = sqlMatch[1].trim();
+        if (classifyAgentQuery(state.config.type, query).kind !== 'read') {
+          stream.markdown(vscode.l10n.t('Chart queries must be read-only.'));
+          return;
+        }
         stream.markdown(`**Query:**\n\`\`\`sql\n${query}\n\`\`\`\n\n`);
 
-        // Parse optional JSON chart config from LLM response
-        const jsonMatch = fullResponse.match(/```json\n([\s\S]*?)\n```/);
-        let chartMeta: { chartType?: string; xColumn?: string; yColumns?: string[] } = {};
-        if (jsonMatch) {
-          try { chartMeta = JSON.parse(jsonMatch[1]); } catch { /* ignore parse errors */ }
-        }
-
-        // Execute the query
-        try {
-          const result = await driver.execute(query);
-          if (result.error) {
-            stream.markdown(vscode.l10n.t('Query failed: {0}', result.error));
-            return;
-          }
-          stream.markdown(vscode.l10n.t('Query returned {0} rows. Opening chart...', String(result.rowCount)));
-
-          // Open chart panel with axis config from LLM
-          const vizData: Record<string, unknown> = {
-            columns: result.columns,
-            rows: result.rows,
-            query,
-            connectionId,
-            databaseName: state.config.database,
-            databaseType: state.config.type,
-          };
-          vscode.commands.executeCommand('viewstor.visualizeResults', vizData);
-        } catch (err) {
-          stream.markdown(vscode.l10n.t('Query failed: {0}', err instanceof Error ? err.message : String(err)));
+        const result = await vscode.commands.executeCommand<{ error?: string; rowCount?: number }>(
+          'viewstor.mcp.visualize', connectionId, query,
+        );
+        if (!permitted()) return;
+        if (result?.error) {
+          stream.markdown(vscode.l10n.t('Query failed: {0}', result.error));
+        } else if (result) {
+          stream.markdown(vscode.l10n.t('Query returned {0} rows. Opening chart...', String(result.rowCount ?? 0)));
         }
       } catch (err) {
         if (err instanceof vscode.LanguageModelError) {
@@ -178,14 +164,18 @@ export function registerChatParticipant(
           stream.markdown(vscode.l10n.t('No language model available. Make sure GitHub Copilot is installed and signed in.'));
           return;
         }
+        if (!permitted()) return;
         const response = await allModels[0].sendRequest(messages, {}, token);
         for await (const chunk of response.text) {
+          if (!permitted()) return;
           stream.markdown(chunk);
         }
         return;
       }
+      if (!permitted()) return;
       const response = await model.sendRequest(messages, {}, token);
       for await (const chunk of response.text) {
+        if (!permitted()) return;
         stream.markdown(chunk);
       }
     } catch (err) {
@@ -214,7 +204,7 @@ function resolveConnectionId(
   const editor = vscode.window.activeTextEditor;
   if (editor) {
     const id = queryEditorProvider.getConnectionIdFromUri(editor.document.uri);
-    if (id && isVisible(id)) return id;
+    if (id) return isVisible(id) ? id : undefined;
   }
 
   // 2. Fall back to first connected connection
