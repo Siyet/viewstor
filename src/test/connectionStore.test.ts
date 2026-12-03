@@ -225,7 +225,7 @@ describe('ConnectionStore.getAgentAccess', () => {
 
   beforeEach(() => {
     fs.mkdirSync(path.dirname(USER_CONFIG), { recursive: true });
-    vi.stubEnv('HOME', HOME_DIR);
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', HOME_DIR);
     // os.homedir() is cached at module import time in connectionStore.ts,
     // so we reload the module each test with a fresh env.
     vi.resetModules();
