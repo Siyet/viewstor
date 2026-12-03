@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PendingDiff } from '../diff/diffPanel';
 import type { DatabaseDriver } from '../types/driver';
 import type { QueryResult } from '../types/query';
 import type { SchemaObject, TableInfo, TableObjects, TableStatistic } from '../types/schema';
@@ -148,11 +149,23 @@ function setup(connections: Array<{ id: string; name: string; type: string; driv
     get: (id: string) => states.find(state => state.config.id === id),
     getDriver: (id: string) => drivers.get(id),
   };
-  const diffPanelManager = { show: vi.fn() };
+  let canceled = false;
+  const pending = {
+    token: {
+      get isCancellationRequested() { return canceled; },
+      onCancellationRequested() { return { dispose() {} }; },
+    },
+  } as PendingDiff;
+  const diffPanelManager = {
+    show: vi.fn(),
+    showPending: vi.fn((_source: unknown, onPick: (pending: PendingDiff) => Promise<void>) => {
+      return { ...pending, pick: () => onPick(pending) };
+    }),
+  };
   const context = { subscriptions: [] as Array<{ dispose(): void }> };
 
   registerDiffCommands(context as never, { connectionManager, diffPanelManager } as never);
-  return { connectionManager, diffPanelManager };
+  return { connectionManager, diffPanelManager, cancelPending: () => { canceled = true; } };
 }
 
 function command(name: 'viewstor.compareWith' | 'viewstor.compareData'): CommandHandler {
@@ -172,6 +185,32 @@ beforeEach(() => {
 });
 
 describe('Data Diff commands', () => {
+  it('drops a comparison that is closed while driver calls are pending', async () => {
+    const left = makeDriver([{ name: 'items', type: 'table' }]);
+    const right = makeDriver([{ name: 'items', type: 'table' }]);
+    let rejectData!: (error: Error) => void;
+    vi.mocked(left.getTableData).mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectData = reject;
+    }));
+    const { diffPanelManager, cancelPending } = setup([
+      { id: 'left', name: 'Left', type: 'sqlite', driver: left },
+      { id: 'right', name: 'Right', type: 'sqlite', driver: right },
+    ]);
+    mocks.pickerPlans.push({ connectionId: 'right', tableName: 'items' });
+
+    const compare = command('viewstor.compareWith')({
+      connectionId: 'left',
+      schemaObject: { name: 'items', type: 'table' },
+    });
+    await vi.waitFor(() => expect(left.getTableData).toHaveBeenCalledOnce());
+    cancelPending();
+    rejectData(new Error('Connection closed while reading'));
+    await compare;
+
+    expect(diffPanelManager.show).not.toHaveBeenCalled();
+    expect(mocks.showErrorMessage).not.toHaveBeenCalled();
+  });
+
   it('Compare With exposes SQLite tables/views and uses the left primary key automatically', async () => {
     const pg = makeDriver([{ name: 'public', type: 'schema', children: [
       { name: 'customers', type: 'table', schema: 'public' },

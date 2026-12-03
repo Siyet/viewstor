@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ConnectionState } from '../types/connection';
 import type { DiffSource } from '../diff/diffTypes';
 import type { TableStatistic } from '../types/schema';
 
@@ -11,35 +12,44 @@ const mocks = vi.hoisted(() => ({
       cspSource: string;
       asWebviewUri: (value: unknown) => unknown;
       postMessage: ReturnType<typeof vi.fn>;
-      onDidReceiveMessage: (handler: (message: Record<string, unknown>) => Promise<void>) => { dispose(): void };
-      handler?: (message: Record<string, unknown>) => Promise<void>;
+      onDidReceiveMessage: (handler: (message: Record<string, unknown>) => Promise<void> | void) => { dispose(): void };
+      handler?: (message: Record<string, unknown>) => Promise<void> | void;
     };
-    onDidDispose: (handler: () => void) => void;
-    dispose?: () => void;
-    disposeHandler?: () => void;
+    onDidDispose: (handler: () => void) => { dispose(): void };
+    dispose(): void;
+    disposed: boolean;
   }>,
 }));
 
 vi.mock('vscode', () => ({
   window: {
     createWebviewPanel: (_viewType: string, title: string) => {
+      const closeHandlers = new Set<() => void>();
       const panel = {
         title,
+        disposed: false,
         reveal: vi.fn(),
         webview: {
           html: '',
           cspSource: 'test-source',
           asWebviewUri: (value: unknown) => value,
           postMessage: vi.fn(async () => true),
-          onDidReceiveMessage(handler: (message: Record<string, unknown>) => Promise<void>) {
+          onDidReceiveMessage(handler: (message: Record<string, unknown>) => Promise<void> | void) {
             panel.webview.handler = handler;
-            return { dispose() {} };
+            return { dispose() { if (panel.webview.handler === handler) panel.webview.handler = undefined; } };
           },
-          handler: undefined as ((message: Record<string, unknown>) => Promise<void>) | undefined,
+          handler: undefined as ((message: Record<string, unknown>) => Promise<void> | void) | undefined,
         },
-        onDidDispose(handler: () => void) { panel.disposeHandler = handler; },
-        dispose() { panel.disposeHandler?.(); },
-        disposeHandler: undefined as (() => void) | undefined,
+        onDidDispose(handler: () => void) {
+          closeHandlers.add(handler);
+          return { dispose() { closeHandlers.delete(handler); } };
+        },
+        dispose() {
+          if (panel.disposed) return;
+          panel.disposed = true;
+          for (const handler of closeHandlers) handler();
+          closeHandlers.clear();
+        },
       };
       mocks.panels.push(panel);
       return panel;
@@ -54,6 +64,11 @@ vi.mock('vscode', () => ({
   },
   workspace: { fs: { writeFile: vi.fn() } },
   l10n: { t: (value: string) => value },
+  CancellationTokenSource: class {
+    token = { isCancellationRequested: false };
+    cancel() { this.token.isCancellationRequested = true; }
+    dispose() {}
+  },
   Disposable: class {
     constructor(private readonly callback: () => void) {}
     dispose() { this.callback(); }
@@ -93,6 +108,62 @@ function setup() {
     connectionManager,
   };
 }
+
+describe('DiffPanelManager pending comparison', () => {
+  beforeEach(() => { mocks.panels.length = 0; });
+
+  it('reuses one pending tab and closes it when its pair already has a comparison', async () => {
+    const { manager } = setup();
+    const left = source('PG items', 'pg');
+    const right = source('CH items', 'ch');
+    const options = { keyColumns: ['id'], rowLimit: 100 };
+    const pick = vi.fn(async () => {});
+    manager.show(left, right, options);
+
+    const pending = manager.showPending(left, pick);
+    expect(manager.showPending(left, async () => {})).toBe(pending);
+    const placeholder = mocks.panels[1];
+    expect(placeholder.webview.html).toContain('/styles/diff-pending.css');
+    expect(placeholder.webview.html).toContain('/scripts/diff-pending.js');
+    expect(placeholder.webview.html).not.toContain('unsafe-inline');
+    await placeholder.webview.handler?.({ type: 'pickRightTable' });
+    expect(pick).toHaveBeenCalledOnce();
+
+    manager.show(left, right, options, undefined, undefined, undefined, undefined, undefined, undefined, undefined, pending);
+    expect(placeholder.disposed).toBe(true);
+    expect(placeholder.webview.handler).toBeUndefined();
+    expect(manager.getDiffCount()).toBe(1);
+    expect(mocks.panels[0].reveal).toHaveBeenCalledOnce();
+  });
+
+  it('replaces the pending tab when the source connection changes', () => {
+    const { manager } = setup();
+    const left = source('PG items', 'pg');
+    const origin = { connected: true } as ConnectionState;
+    const first = manager.showPending(left, async () => {}, origin);
+    const updated = manager.showPending(left, async () => {}, { ...origin });
+    expect(updated).not.toBe(first);
+    expect(first.token.isCancellationRequested).toBe(true);
+    expect(mocks.panels[0].disposed).toBe(true);
+  });
+
+  it('adopts a live pending panel and ignores an already closed one', () => {
+    const { manager } = setup();
+    const left = source('PG items', 'pg');
+    const right = source('CH items', 'ch');
+    const options = { keyColumns: ['id'], rowLimit: 100 };
+    const closed = manager.showPending(left, async () => {});
+    closed.panel.dispose();
+    manager.show(left, right, options, undefined, undefined, undefined, undefined, undefined, undefined, undefined, closed);
+    expect(manager.getDiffCount()).toBe(0);
+
+    const pending = manager.showPending(left, async () => {});
+    manager.show(left, right, options, undefined, undefined, undefined, undefined, undefined, undefined, undefined, pending);
+    expect(manager.getDiffStatesForTesting()[0].panel).toBe(pending.panel);
+    expect(mocks.panels).toHaveLength(2);
+    expect(mocks.panels[1].webview.html).not.toContain('Pick a table to compare with');
+  });
+});
 
 describe('DiffPanelManager cross-type statistics', () => {
   beforeEach(() => { mocks.panels.length = 0; });
