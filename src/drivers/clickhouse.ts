@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { createClient, type ClickHouseClient } from '@clickhouse/client';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
-import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo } from '../types/schema';
+import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, DatabaseStatistics, DatabaseStatsOptions, TopTableEntry } from '../types/schema';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
 
@@ -358,6 +359,80 @@ export class ClickHouseDriver implements DatabaseDriver {
       { key: 'metadata_modified', label: 'Metadata modified', value: row?.metadata_modification_time ?? null, unit: 'date' },
       { key: 'last_modified', label: 'Latest active part write', value: lastModified, unit: 'date' },
     ];
+  }
+
+  async getDatabaseStatistics(options: DatabaseStatsOptions = {}): Promise<DatabaseStatistics> {
+    const database = this.database ?? 'default';
+    const hidden = options.hiddenSchemas ?? options.hiddenSchemasByDatabase?.[database] ?? [];
+    if (options.hiddenDatabases?.includes(database) || hidden.includes(database)) throw new Error('Database is hidden.');
+    const limit = Math.floor(Math.max(1, Math.min(options.topTablesLimit ?? 50, 500)));
+    const dbParams = { db: database };
+    const toNumber = (value: unknown): number | null => {
+      const number = value == null ? NaN : Number(value);
+      return Number.isFinite(number) ? number : null;
+    };
+    const overviewRes = await this.client!.query({
+      query: `SELECT countIf(NOT endsWith(engine, 'View')) AS tables,
+                     countIf(endsWith(engine, 'View')) AS views,
+                     sum(total_bytes) AS bytes
+              FROM system.tables WHERE database = {db:String}`,
+      format: 'JSONEachRow',
+      query_params: dbParams,
+    });
+    const [overview] = await overviewRes.json<{ tables: string; views: string; bytes: string | null }[]>();
+    const tableRes = await this.client!.query({
+      query: `SELECT name, total_rows, total_bytes
+              FROM system.tables
+              WHERE database = {db:String} AND NOT endsWith(engine, 'View')
+              ORDER BY total_bytes DESC NULLS LAST, name
+              LIMIT {limit:UInt32}`,
+      format: 'JSONEachRow',
+      query_params: { ...dbParams, limit },
+    });
+    const tables = await tableRes.json<{ name: string; total_rows: string | null; total_bytes: string | null }[]>();
+    const topTables: TopTableEntry[] = tables.map(row => ({
+      name: row.name,
+      schema: database,
+      rowCount: toNumber(row.total_rows),
+      sizeBytes: toNumber(row.total_bytes),
+      indexesSizeBytes: null,
+      deadTuplesPct: null,
+      lastVacuum: null,
+    }));
+
+    const counter = async (query: string, queryId?: string) => {
+      try {
+        const response = await this.client!.query({
+          query,
+          format: 'JSONEachRow',
+          query_id: queryId,
+          query_params: queryId ? { ...dbParams, queryId } : dbParams,
+        });
+        const [row] = await response.json<{ value: string | number }[]>();
+        return toNumber(row?.value);
+      } catch { return null; }
+    };
+
+    const activeParts = await counter('SELECT count() AS value FROM system.parts WHERE active AND database = {db:String}');
+    const runningQueries = await counter(
+      'SELECT count() AS value FROM system.processes WHERE current_database = {db:String} AND query_id != {queryId:String}',
+      randomUUID(),
+    );
+
+    return {
+      databaseName: database,
+      overview: [
+        { key: 'db_name', label: 'Database', value: database, unit: 'text' },
+        { key: 'db_size', label: 'Total size (compressed)', value: toNumber(overview?.bytes), unit: 'bytes' },
+        { key: 'table_count', label: 'Tables', value: toNumber(overview?.tables), unit: 'count' },
+        { key: 'view_count', label: 'Views', value: toNumber(overview?.views), unit: 'count' },
+      ],
+      topTables,
+      connectionLevel: [
+        { key: 'active_parts', label: 'Active parts', value: activeParts, unit: 'count' },
+        { key: 'running_queries', label: 'Running queries', value: runningQueries, unit: 'count' },
+      ],
+    };
   }
 
   async getCompletions(): Promise<CompletionItem[]> {

@@ -73,6 +73,23 @@ describeIf(isDockerAvailable)('ClickHouse Driver E2E', () => {
   // Shared interface tests
   runDriverInterfaceTests(() => driver, 'events', 'testdb');
 
+
+  it('ranks only tables and reports scoped metrics on ClickHouse 24', async () => {
+    const created = await driver.execute('CREATE VIEW testdb.stats_fixture_view AS SELECT id FROM testdb.events');
+    expect(created.error).toBeUndefined();
+    try {
+      const stats = await driver.getDatabaseStatistics({ topTablesLimit: 2 });
+      expect(stats.databaseName).toBe('testdb');
+      expect(stats.overview.find(metric => metric.key === 'view_count')?.value).toBe(1);
+      expect(stats.topTables.map(table => table.name).sort()).toEqual(['events', 'metrics']);
+      expect(stats.topTables.every(table => table.schema === 'testdb' && table.lastVacuum === null)).toBe(true);
+      expect(stats.connectionLevel.find(metric => metric.key === 'active_parts')?.value).toBeGreaterThan(0);
+      expect(stats.connectionLevel.find(metric => metric.key === 'running_queries')?.value).toBe(0);
+    } finally {
+      await driver.execute('DROP VIEW IF EXISTS testdb.stats_fixture_view');
+    }
+  });
+
   it('execute DDL returns OK status', async () => {
     const result = await driver.execute(`
       CREATE TABLE IF NOT EXISTS testdb.temp_test (x UInt8) ENGINE = Memory

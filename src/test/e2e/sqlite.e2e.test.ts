@@ -127,6 +127,43 @@ describe('SQLite Driver E2E', () => {
   // Shared interface tests
   runDriverInterfaceTests(() => driver, 'users');
 
+
+  it('uses whole-table SQLite counts when an analyzed partial index covers fewer rows', async () => {
+    try {
+      const setup = await driver.execute(`
+        CREATE TABLE sqlitex (id INTEGER PRIMARY KEY, value TEXT);
+        INSERT INTO sqlitex VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE INDEX sqlitex_partial ON sqlitex(value) WHERE id = 1;
+        ANALYZE sqlitex;
+      `);
+      expect(setup.error).toBeUndefined();
+      const stats = await driver.getDatabaseStatistics({ topTablesLimit: 40 });
+      const table = stats.topTables.find(row => row.name === 'sqlitex');
+      expect(table?.rowCount).toBe(3);
+      expect(table?.sizeBytes).toBeGreaterThan(0);
+      expect(table?.indexesSizeBytes).toBeGreaterThan(0);
+    } finally {
+      await driver.execute('DROP TABLE IF EXISTS sqlitex');
+    }
+  });
+
+  it('keeps statistics available without scanning sizes above the SQLite budget', async () => {
+    const large = new SqliteDriver();
+    await large.connect({ ...config, database: ':memory:' });
+    try {
+      const create = await large.execute('CREATE TABLE large_stats (payload BLOB)');
+      expect(create.error).toBeUndefined();
+      const insert = await large.execute('INSERT INTO large_stats VALUES (zeroblob(67108864))');
+      expect(insert.error).toBeUndefined();
+      const stats = await large.getDatabaseStatistics();
+      expect(stats.tableSizeRanked).toBe(false);
+      expect(stats.overview.find(metric => metric.key === 'db_size')?.value).toBeGreaterThan(67_108_864);
+      expect(stats.topTables).toMatchObject([{ name: 'large_stats', sizeBytes: null, rowCount: null }]);
+    } finally {
+      await large.disconnect();
+    }
+  });
+
   it('execute SELECT returns correct rows and columns', async () => {
     const result = await driver.execute('SELECT * FROM users ORDER BY id');
     expect(result.error).toBeUndefined();

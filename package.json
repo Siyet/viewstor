@@ -346,6 +346,12 @@
         "icon": "$(diff)"
       },
       {
+        "command": "viewstor.showDatabaseStatistics",
+        "title": "%command.showDatabaseStatistics%",
+        "category": "Viewstor",
+        "icon": "$(graph)"
+      },
+      {
         "command": "viewstor.showOnMap",
         "title": "%command.showOnMap%",
         "category": "Viewstor",
@@ -468,6 +474,11 @@
           "command": "viewstor.showAllSchemas",
           "when": "view == viewstor.connections && viewItem =~ /^connection-/",
           "group": "3_manage"
+        },
+        {
+          "command": "viewstor.showDatabaseStatistics",
+          "when": "view == viewstor.connections && viewItem =~ /^(connection-connected|database)$/",
+          "group": "2_data"
         },
         {
           "command": "viewstor.disconnect",
@@ -607,6 +618,20 @@
           "minimum": 100,
           "maximum": 100000,
           "description": "%config.diffRowLimit.description%"
+        },
+        "viewstor.databaseStats.topTablesLimit": {
+          "type": "number",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "%config.databaseStats.topTablesLimit.description%"
+        },
+        "viewstor.databaseStats.autoRefreshSeconds": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "%config.databaseStats.autoRefreshSeconds.description%"
         },
         "viewstor.standaloneMcp.allowAddConnection": {
           "type": "string",

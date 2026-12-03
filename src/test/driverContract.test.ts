@@ -62,6 +62,7 @@ const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
   'getEstimatedRowCount',
   'getTableObjects',
   'getTableStatistics',
+  'getDatabaseStatistics',
   'getForeignKeys',
 ];
 
@@ -87,6 +88,7 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getEstimatedRowCount',
       'getTableObjects',
       'getTableStatistics',
+      'getDatabaseStatistics',
       'getForeignKeys',
     ],
   },
@@ -110,6 +112,7 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getEstimatedRowCount',
       'getTableObjects',
       'getTableStatistics',
+      'getDatabaseStatistics',
     ],
   },
   {
@@ -124,6 +127,7 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getEstimatedRowCount',
       'getTableObjects',
       'getTableStatistics',
+      'getDatabaseStatistics',
       'getForeignKeys',
     ],
   },

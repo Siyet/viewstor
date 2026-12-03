@@ -2,7 +2,7 @@ import type BetterSqlite3 from 'better-sqlite3';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
-import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, ForeignKeyInfo } from '../types/schema';
+import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, ForeignKeyInfo, DatabaseStatistics, DatabaseStatsOptions, TopTableEntry } from '../types/schema';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
 
@@ -443,6 +443,107 @@ export class SqliteDriver implements DatabaseDriver {
       { key: 'trigger_count', label: 'Trigger count', value: triggerCount.cnt, unit: 'count' },
       { key: 'last_modified', label: 'Last modified', value: null, unit: 'date' },
     ];
+  }
+
+  async getDatabaseStatistics(options: DatabaseStatsOptions = {}): Promise<DatabaseStatistics> {
+    const db = this.db!;
+    const limit = Math.floor(Math.max(1, Math.min(options.topTablesLimit ?? 50, 500)));
+    const objects = db.prepare(
+      `SELECT
+         count(*) FILTER (WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*') AS tables,
+         count(*) FILTER (WHERE type = 'view') AS views,
+         count(*) FILTER (WHERE type = 'index' AND lower(name) NOT GLOB 'sqlite_*') AS indexes
+       FROM sqlite_schema`,
+    ).get() as { tables: number; views: number; indexes: number };
+
+    type CatalogRow = { name: string; bytes: number | null; index_bytes: number | null };
+    const pageCount = db.pragma('page_count', { simple: true }) as number;
+    const pageSize = db.pragma('page_size', { simple: true }) as number;
+    const databaseBytes = pageCount * pageSize;
+    const maxStatisticsScanBytes = 64 * 1024 * 1024;
+    let tables: CatalogRow[] | undefined;
+    if (databaseBytes <= maxStatisticsScanBytes) {
+      try {
+        tables = db.prepare(
+          `WITH pages AS MATERIALIZED (SELECT name, pgsize FROM dbstat('main', 1)),
+           indexes AS (
+             SELECT i.tbl_name, sum(p.pgsize) AS bytes FROM sqlite_schema i
+             JOIN pages p ON i.name = p.name WHERE i.type = 'index' GROUP BY i.tbl_name
+           )
+           SELECT t.name, p.pgsize AS bytes,
+                  CASE WHEN p.pgsize IS NOT NULL THEN COALESCE(i.bytes, 0) END AS index_bytes
+           FROM sqlite_schema t
+           LEFT JOIN pages p ON p.name = t.name
+           LEFT JOIN indexes i ON i.tbl_name = t.name
+           WHERE t.type = 'table' AND lower(t.name) NOT GLOB 'sqlite_*'
+           ORDER BY p.pgsize DESC NULLS LAST, t.name
+           LIMIT ?`,
+        ).all(limit) as CatalogRow[];
+      } catch { /* dbstat is an optional SQLite build feature. */ }
+    }
+    const tableSizeRanked = tables !== undefined;
+    if (!tables) {
+      tables = db.prepare(
+        `SELECT name, NULL AS bytes, NULL AS index_bytes FROM sqlite_schema
+         WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*' ORDER BY name LIMIT ?`,
+      ).all(limit) as CatalogRow[];
+    }
+
+    let estimates = new Map<string, number>();
+    if (db.prepare('SELECT name FROM sqlite_schema WHERE name = \'sqlite_stat1\'').get()) {
+      const rows = db.prepare(
+        `SELECT s.tbl, s.stat FROM sqlite_stat1 s
+         WHERE s.tbl IN (SELECT value FROM json_each(?))
+           AND (s.idx IS NULL OR s.idx = s.tbl OR EXISTS (
+             SELECT 1 FROM pragma_index_list(s.tbl) i WHERE i.name = s.idx AND i.partial = 0
+           ))
+         ORDER BY s.idx IS NULL`,
+      ).all(JSON.stringify(tables.map(table => table.name))) as { tbl: string; stat: string }[];
+      estimates = new Map(rows.flatMap(row => {
+        const value = Number.parseInt(row.stat, 10);
+        return Number.isSafeInteger(value) && value >= 0 ? [[row.tbl, value] as const] : [];
+      }));
+    }
+    // Prefer collected estimates. Bound the extra scans for small, unanalyzed tables.
+    let scanBudget = 8 * 1024 * 1024;
+    const topTables: TopTableEntry[] = tables.map(table => {
+      let rowCount = estimates.get(table.name) ?? null;
+      if (rowCount === null && table.bytes !== null && table.bytes <= scanBudget) {
+        scanBudget -= table.bytes;
+        try {
+          const row = db.prepare(`SELECT count(*) AS count FROM ${quoteIdentifier(table.name)}`).get() as { count: number };
+          rowCount = row.count;
+        } catch { /* The row estimate remains unavailable. */ }
+      }
+      return {
+        name: table.name,
+        rowCount,
+        sizeBytes: table.bytes,
+        indexesSizeBytes: table.index_bytes,
+        deadTuplesPct: null,
+        lastVacuum: null,
+      };
+    });
+
+    const freelist = db.pragma('freelist_count', { simple: true }) as number;
+    const journalMode = db.pragma('journal_mode', { simple: true }) as string;
+
+    return {
+      tableSizeRanked,
+      overview: [
+        { key: 'db_size', label: 'Database size (pages)', value: databaseBytes, unit: 'bytes' },
+        { key: 'table_count', label: 'Tables', value: objects.tables, unit: 'count' },
+        { key: 'view_count', label: 'Views', value: objects.views, unit: 'count' },
+        { key: 'index_count', label: 'Indexes', value: objects.indexes, unit: 'count' },
+      ],
+      topTables,
+      connectionLevel: [
+        { key: 'page_count', label: 'Page count', value: pageCount, unit: 'count' },
+        { key: 'page_size', label: 'Page size', value: pageSize, unit: 'bytes' },
+        { key: 'free_pages', label: 'Free pages', value: freelist, unit: 'count', badWhen: 'higher' },
+        { key: 'journal_mode', label: 'Journal mode', value: journalMode, unit: 'text' },
+      ],
+    };
   }
 
   // --- Private helpers ---

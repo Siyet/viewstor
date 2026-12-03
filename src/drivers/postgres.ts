@@ -3,7 +3,7 @@ import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
 import { CompletionItem } from '../types/driver';
-import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo, ForeignKeyInfo } from '../types/schema';
+import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo, ForeignKeyInfo, DatabaseStatistics, DatabaseStatsOptions, TopTableEntry } from '../types/schema';
 import { createSSHTunnel, createSocks5Connection, TunnelInfo } from '../connections/tunnel';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
@@ -925,6 +925,125 @@ export class PostgresDriver implements DatabaseDriver {
       { key: 'tup_deleted', label: 'Tuples deleted', value: toNumber(stat.n_tup_del), unit: 'count' },
       { key: 'last_modified', label: 'Last modified', value: null, unit: 'date' },
     ];
+  }
+
+  async getDatabaseStatistics(options: DatabaseStatsOptions = {}): Promise<DatabaseStatistics> {
+    const client = this.client!;
+    const database = client.database;
+    if (database && options.hiddenDatabases?.includes(database)) throw new Error('Database is hidden.');
+    const hiddenSchemas = options.hiddenSchemas ?? options.hiddenSchemasByDatabase?.[database ?? ''] ?? options.defaultHiddenSchemas ?? [];
+    const limit = Math.floor(Math.max(1, Math.min(options.topTablesLimit ?? 50, 500)));
+    const toNumber = (value: unknown) => {
+      const number = value == null ? NaN : Number(value);
+      return Number.isFinite(number) ? number : null;
+    };
+
+    const visibleCatalog = `n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')
+         AND n.nspname !~ '^pg_(temp|toast_temp)_' AND n.nspname <> ALL($1::text[])`;
+    const overviewRes = await client.query(
+      `WITH visible AS (
+         SELECT c.oid, c.relkind, c.relispartition
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${visibleCatalog}
+       )
+       SELECT current_database() AS db_name, pg_database_size(current_database()) AS db_size,
+              count(*) FILTER (WHERE v.relkind IN ('r','p') AND (
+                NOT v.relispartition OR NOT EXISTS (
+                  SELECT 1 FROM pg_inherits i JOIN visible parent ON parent.oid = i.inhparent WHERE i.inhrelid = v.oid
+                )
+              )) AS table_count,
+              count(*) FILTER (WHERE v.relkind IN ('v','m')) AS view_count,
+              count(*) FILTER (WHERE v.relkind IN ('i','I')) AS index_count
+       FROM visible v`,
+      [hiddenSchemas],
+    );
+    const overview = overviewRes.rows[0];
+    const topRes = await client.query(
+      `WITH RECURSIVE visible AS (
+         SELECT c.oid, c.relkind, c.relispartition, c.reltuples, c.relname AS name, n.nspname AS schema
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r','p')
+           AND ${visibleCatalog}
+       ), roots AS (
+         SELECT v.* FROM visible v
+         WHERE NOT v.relispartition OR NOT EXISTS (
+           SELECT 1 FROM pg_inherits i JOIN visible parent ON parent.oid = i.inhparent WHERE i.inhrelid = v.oid
+         )
+       ), members(root, member) AS (
+         SELECT oid, oid FROM roots
+         UNION ALL
+         SELECT m.root, i.inhrelid
+         FROM members m
+         JOIN pg_inherits i ON i.inhparent = m.member
+         JOIN visible child ON child.oid = i.inhrelid AND child.relispartition
+       ), sizes AS (
+         SELECT m.root, sum(pg_table_size(v.oid)) AS size_bytes
+         FROM members m JOIN visible v ON v.oid = m.member AND v.relkind = 'r'
+         GROUP BY m.root
+       ), ranked AS (
+         SELECT r.oid, r.name, r.schema, s.size_bytes
+         FROM roots r LEFT JOIN sizes s ON s.root = r.oid
+         ORDER BY s.size_bytes DESC NULLS LAST, r.schema, r.name LIMIT $2
+       ), metrics AS (
+         SELECT m.root,
+                CASE WHEN bool_and(v.reltuples >= 0) THEN sum(v.reltuples::bigint) END AS est_rows,
+                sum(pg_indexes_size(v.oid)) AS indexes_size,
+                sum(st.n_live_tup) AS live_tup,
+                sum(st.n_dead_tup) AS dead_tup,
+                max(GREATEST(st.last_vacuum, st.last_autovacuum)) AS last_vacuum
+         FROM ranked r JOIN members m ON m.root = r.oid
+         JOIN visible v ON v.oid = m.member AND v.relkind = 'r'
+         LEFT JOIN pg_stat_user_tables st ON st.relid = v.oid
+         GROUP BY m.root
+       )
+       SELECT r.name, r.schema, r.size_bytes, m.est_rows, m.indexes_size,
+              m.live_tup, m.dead_tup, m.last_vacuum
+       FROM ranked r LEFT JOIN metrics m ON m.root = r.oid
+       ORDER BY r.size_bytes DESC NULLS LAST, r.schema, r.name`,
+      [hiddenSchemas, limit],
+    );
+    const topTables: TopTableEntry[] = topRes.rows.map(row => {
+      const live = toNumber(row.live_tup);
+      const dead = toNumber(row.dead_tup);
+      return {
+        name: row.name,
+        schema: row.schema,
+        rowCount: toNumber(row.est_rows),
+        sizeBytes: toNumber(row.size_bytes),
+        indexesSizeBytes: toNumber(row.indexes_size),
+        deadTuplesPct: live !== null && dead !== null && live + dead > 0
+          ? Math.round(10000 * dead / (live + dead)) / 100 : null,
+        lastVacuum: row.last_vacuum instanceof Date ? row.last_vacuum.toISOString() : row.last_vacuum ?? null,
+      };
+    });
+
+    let metrics: { numbackends?: number; cache_hit?: string; deadlocks?: string; xact_commit?: string; xact_rollback?: string } = {};
+    try {
+      const result = await client.query(
+        `SELECT numbackends, round(100 * blks_hit::numeric / NULLIF(blks_hit + blks_read, 0), 2) AS cache_hit,
+                deadlocks, xact_commit, xact_rollback
+         FROM pg_stat_database WHERE datname = current_database()`,
+      );
+      metrics = result.rows[0] ?? {};
+    } catch { /* Statistics may be restricted by database permissions. */ }
+
+    return {
+      databaseName: overview.db_name ?? database,
+      overview: [
+        { key: 'db_name', label: 'Database', value: overview.db_name ?? null, unit: 'text' },
+        { key: 'db_size', label: 'Database size', value: toNumber(overview.db_size), unit: 'bytes' },
+        { key: 'table_count', label: 'Tables', value: toNumber(overview.table_count), unit: 'count' },
+        { key: 'view_count', label: 'Views', value: toNumber(overview.view_count), unit: 'count' },
+        { key: 'index_count', label: 'Indexes', value: toNumber(overview.index_count), unit: 'count' },
+      ],
+      topTables,
+      connectionLevel: [
+        { key: 'active_connections', label: 'Connected sessions', value: toNumber(metrics.numbackends), unit: 'count' },
+        { key: 'cache_hit_ratio', label: 'Cache hit ratio', value: toNumber(metrics.cache_hit), unit: 'percent', badWhen: 'lower' },
+        { key: 'deadlocks', label: 'Deadlocks', value: toNumber(metrics.deadlocks), unit: 'count', badWhen: 'higher' },
+        { key: 'txn_commit', label: 'Transactions committed', value: toNumber(metrics.xact_commit), unit: 'count' },
+        { key: 'txn_rollback', label: 'Transactions rolled back', value: toNumber(metrics.xact_rollback), unit: 'count', badWhen: 'higher' },
+      ],
+    };
   }
 
   async getCompletions(): Promise<CompletionItem[]> {

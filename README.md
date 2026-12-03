@@ -179,6 +179,15 @@ Compare data between tables — even across different connections (dev vs stagin
 
 Also available via Command Palette: `Viewstor: Compare Data`.
 
+### Database Statistics
+
+Open **Show Database Statistics** from a connected PostgreSQL, ClickHouse, or SQLite connection, a database node, or the Command Palette. Choose a database if the connection has several visible databases.
+
+- **Overview** shows the database size and object counts. Hidden databases and schemas are excluded from the corresponding lists and object counts.
+- **Top tables** shows sortable sizes and row estimates. Select a table name to open its data. PostgreSQL groups visible partitions under their parent. SQLite lists tables by name when DBSTAT is unavailable or the logical database exceeds 64 MiB.
+- **Connection metrics** shows connected sessions and cache statistics in PostgreSQL, active parts and running queries in ClickHouse, or page and journal information in SQLite.
+- **Refresh** updates statistics on demand. `viewstor.databaseStats.topTablesLimit` defaults to 50 (max 500). `viewstor.databaseStats.autoRefreshSeconds` defaults to 0 (off) and refreshes only while the panel is visible.
+
 ### Map View
 
 Plot geographic data on an interactive map — powered by [Leaflet](https://leafletjs.com/) with CARTO basemap tiles (© OpenStreetMap contributors, © CARTO), light/dark variant picked to match your VS Code theme:

@@ -129,6 +129,34 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
   // Shared interface tests
   runDriverInterfaceTests(() => driver, 'users', 'public');
 
+
+  it('aggregates visible partitions and reports unknown PostgreSQL row counts', async () => {
+    try {
+      const setup = await driver.execute(`
+        CREATE SCHEMA stats_hidden;
+        CREATE TABLE stats_hidden.hidden_stats (id integer);
+        CREATE TABLE stats_partition_root (id integer) PARTITION BY RANGE (id);
+        CREATE TABLE stats_partition_leaf PARTITION OF stats_partition_root FOR VALUES FROM (0) TO (100);
+        CREATE TABLE stats_never_analyzed (id integer);
+        INSERT INTO stats_partition_root VALUES (1), (2), (3), (4);
+        ANALYZE stats_partition_leaf;
+      `);
+      expect(setup.error).toBeUndefined();
+      const size = await driver.execute('SELECT pg_table_size(\'stats_partition_leaf\') AS bytes');
+      const stats = await driver.getDatabaseStatistics({ topTablesLimit: 40, hiddenSchemasByDatabase: { pilot_pg: ['stats_hidden'] } });
+      expect(stats.databaseName).toBe('pilot_pg');
+      expect(stats.topTables.find(table => table.name === 'stats_partition_root')).toMatchObject({
+        schema: 'public', rowCount: 4, sizeBytes: Number(size.rows[0].bytes),
+      });
+      expect(stats.topTables.find(table => table.name === 'stats_never_analyzed')?.rowCount).toBeNull();
+      expect(stats.topTables.every(table => table.schema !== 'stats_hidden' && table.name !== 'stats_partition_leaf')).toBe(true);
+      const implicit = await driver.getDatabaseStatistics({ defaultHiddenSchemas: ['stats_hidden'] });
+      expect(implicit.topTables.every(table => table.schema !== 'stats_hidden')).toBe(true);
+    } finally {
+      await driver.execute('DROP TABLE IF EXISTS stats_partition_root, stats_never_analyzed; DROP SCHEMA IF EXISTS stats_hidden CASCADE');
+    }
+  });
+
   it('getTableStatistics exposes every normalized key without a negative row count', async () => {
     const stats = await driver.getTableStatistics!('users', 'public');
     const byKey = new Map(stats.map(stat => [stat.key, stat]));
