@@ -1,4 +1,4 @@
-import { Client, types } from 'pg';
+import { Client, QueryResult as PgQueryResult, types } from 'pg';
 import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -7,7 +7,7 @@ import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, Inde
 import { createSSHTunnel, createSocks5Connection, TunnelInfo } from '../connections/tunnel';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
-import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, PGVECTOR_SCHEMA_COMPLETIONS, pgVectorCompletionItems } from './pgvector';
+import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, POSTGRES_COMPLETION_OBJECTS, pgVectorCompletionItems } from './pgvector';
 
 // Return raw strings for bigint, numeric, etc. instead of JS number
 types.setTypeParser(20, (val: string) => val); // int8
@@ -930,44 +930,44 @@ export class PostgresDriver implements DatabaseDriver {
   async getCompletions(): Promise<CompletionItem[]> {
     const items: CompletionItem[] = [];
 
-    const schemasRes = await this.client!.query<{ label: string; is_pgvector: boolean }>(PGVECTOR_SCHEMA_COMPLETIONS);
+    // A batch of static catalog reads returns one result per statement.
+    const [objects, columns, enums] = await this.client!.query(`
+      ${POSTGRES_COMPLETION_OBJECTS};
+      SELECT table_name, column_name, data_type, udt_name
+      FROM information_schema.columns
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY table_name, ordinal_position;
+      SELECT t.typname, e.enumlabel
+      FROM pg_type t
+      JOIN pg_enum e ON t.oid = e.enumtypid
+      JOIN pg_namespace n ON t.typnamespace = n.oid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY t.typname, e.enumsortorder;
+    `) as unknown as [PgQueryResult<{
+      label: string;
+      kind: 'schema' | 'view' | 'table' | 'pgvector';
+      schema: string | null;
+    }>, PgQueryResult, PgQueryResult];
     const vectorLabels = new Set<string>();
-    for (const row of schemasRes.rows) {
-      if (row.is_pgvector) {
+    for (const row of objects.rows) {
+      if (row.kind === 'pgvector') {
         vectorLabels.add(row.label);
       } else {
-        items.push({ label: row.label, kind: 'schema' });
+        items.push({
+          label: row.label,
+          kind: row.kind,
+          detail: row.schema && row.schema !== 'public' ? row.schema : undefined,
+        });
       }
     }
 
-    // Tables and views
-    const tablesRes = await this.client!.query(
-      'SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_schema, table_name'
-    );
-    for (const r of tablesRes.rows) {
-      items.push({
-        label: r.table_name,
-        kind: r.table_type === 'VIEW' ? 'view' : 'table',
-        detail: r.table_schema !== 'public' ? r.table_schema : undefined,
-      });
-    }
-
-    // Columns
-    const colsRes = await this.client!.query(
-      'SELECT table_name, column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_name, ordinal_position'
-    );
-
-    // Enum values per type (exclude system schemas)
-    const enumRes = await this.client!.query(
-      'SELECT t.typname, e.enumlabel FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid JOIN pg_namespace n ON t.typnamespace = n.oid WHERE n.nspname NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY t.typname, e.enumsortorder'
-    );
     const enumMap = new Map<string, string[]>();
-    for (const r of enumRes.rows) {
+    for (const r of enums.rows) {
       if (!enumMap.has(r.typname)) enumMap.set(r.typname, []);
       enumMap.get(r.typname)!.push(r.enumlabel);
     }
 
-    for (const r of colsRes.rows) {
+    for (const r of columns.rows) {
       items.push({
         label: r.column_name,
         kind: 'column',

@@ -14,34 +14,49 @@ export const PGVECTOR_COLUMN_DIMENSION = `
   ) END
 `;
 
-// Fetch extension members with the schema names in one round trip. Visibility
+// Fetch extension members, schemas, and relations in one round trip. Visibility
 // and privileges depend on the current database session.
-export const PGVECTOR_SCHEMA_COMPLETIONS = `
-  WITH vector_members AS (
-    SELECT t.oid AS type_oid, d.classid, d.objid
+export const POSTGRES_COMPLETION_OBJECTS = `
+  WITH vector_extension AS (
+    SELECT e.oid AS extension_oid, e.extnamespace AS schema_oid, t.oid AS type_oid
     FROM pg_catalog.pg_extension e
     JOIN pg_catalog.pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'vector'
-    JOIN pg_catalog.pg_depend d ON d.refobjid = e.oid
-      AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
     WHERE e.extname = 'vector'
   )
-  SELECT s.schema_name::text AS label, false AS is_pgvector
+  SELECT s.schema_name::text AS label, 'schema' AS kind, NULL::text AS schema, 0 AS sort_group
   FROM information_schema.schemata s
   WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   UNION ALL
-  SELECT o.oprname::text, true
-  FROM vector_members m
-  JOIN pg_catalog.pg_operator o ON m.classid = 'pg_catalog.pg_operator'::regclass AND o.oid = m.objid
-  WHERE o.oprleft = m.type_oid AND o.oprright = m.type_oid
+  SELECT t.table_name::text,
+         CASE WHEN t.table_type = 'VIEW' THEN 'view' ELSE 'table' END,
+         t.table_schema::text, 1
+  FROM information_schema.tables t
+  WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
+  UNION ALL
+  SELECT o.oprname::text, 'pgvector', NULL, 2
+  FROM vector_extension v
+  JOIN pg_catalog.pg_operator o
+    ON o.oprnamespace = v.schema_oid AND o.oprleft = v.type_oid AND o.oprright = v.type_oid
+  JOIN pg_catalog.pg_depend d
+    ON d.classid = 'pg_catalog.pg_operator'::regclass AND d.objid = o.oid
+    AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = v.extension_oid AND d.deptype = 'e'
+  WHERE o.oprname = ANY (ARRAY['<->', '<#>', '<=>', '<+>']::name[])
     AND pg_catalog.pg_operator_is_visible(o.oid)
     AND pg_catalog.has_function_privilege(o.oprcode, 'EXECUTE')
   UNION ALL
-  SELECT p.proname::text, true
-  FROM vector_members m
-  JOIN pg_catalog.pg_proc p ON m.classid = 'pg_catalog.pg_proc'::regclass AND p.oid = m.objid
-  WHERE p.proargtypes[0] = m.type_oid AND pg_catalog.pg_function_is_visible(p.oid)
+  SELECT p.proname::text, 'pgvector', NULL, 2
+  FROM vector_extension v
+  JOIN pg_catalog.pg_proc p ON p.pronamespace = v.schema_oid AND p.proargtypes[0] = v.type_oid
+  JOIN pg_catalog.pg_depend d
+    ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
+    AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = v.extension_oid AND d.deptype = 'e'
+  WHERE p.proname = ANY (ARRAY[
+    'l2_distance', 'l1_distance', 'cosine_distance', 'inner_product',
+    'vector_dims', 'vector_norm', 'l2_normalize'
+  ]::name[])
+    AND pg_catalog.pg_function_is_visible(p.oid)
     AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
-  ORDER BY label
+  ORDER BY sort_group, schema, label
 `;
 
 export function formatVectorType(udtName: string | null | undefined, typmod: number | null | undefined): string | null {
