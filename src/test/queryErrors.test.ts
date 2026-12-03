@@ -464,6 +464,14 @@ describe('buildInsertDefaultSql', () => {
 });
 
 describe('splitStatements', () => {
+  it.each(['"meter;reading"', '`meter;reading`', '`meter``;reading`'])(
+    'keeps the semicolon inside the quoted identifier %s',
+    (column) => {
+      const sql = `SELECT ts, ${column} FROM metrics`;
+      expect(splitStatements(sql).map(({ text }) => text)).toEqual([sql]);
+    },
+  );
+
   it('should split simple statements', () => {
     const stmts = splitStatements('SELECT 1; SELECT 2;');
     expect(stmts.map(s => s.text)).toEqual(['SELECT 1;', 'SELECT 2;']);

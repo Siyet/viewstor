@@ -105,7 +105,7 @@ Query mode → client-side data + export in-memory rows.
 
 `src/chart/chartDataTransform.ts` — pure functions: `buildEChartsOption()` transforms QueryResult + ChartConfig into ECharts option. `suggestChartConfig()` auto-detects best chart type from column types. Builder registry per chart type. No vscode dependency, fully unit-tested.
 
-`src/chart/grafanaExport.ts` — pure functions: `buildGrafanaDashboard()` converts ChartConfig to Grafana JSON (returns null for incompatible types). `pushToGrafana()` POSTs to Grafana HTTP API.
+`src/chart/grafanaExport.ts` builds the classic dashboard JSON for file import, including a datasource picker for supported engines. The MCP tools retain their existing dashboard envelope. Direct push verifies the selected datasource UID and type before creating a new dashboard without overwrite.
 
 Chart types and Grafana mapping:
 - axis charts: line → timeseries, bar → barchart, scatter → xychart, heatmap → heatmap
@@ -118,7 +118,7 @@ Messages: buildOption (webview → host, triggers `buildEChartsOption` or `build
 
 Multi-source: `ChartDataSource` in config, resolved via `PinnedQueryProvider` (injected from `QueryHistoryProvider`). Merge modes: `join` (left join by key column via `joinByColumn()`) and `separate` (independent series). Webview manages data sources list, toolbar "+" button opens pinned query picker → config popup → adds to sidebar.
 
-Settings: `viewstor.grafanaUrl`, `viewstor.grafanaApiKey` for direct Grafana push.
+User settings: `viewstor.grafanaUrl` and `viewstor.grafanaApiKey` configure direct Grafana push.
 
 ### Data Diff
 `src/diff/diffEngine.ts` — pure functions: `computeRowDiff()` matches rows by key columns (PK or user-specified), then compares explicit left/right column mappings, including differently named pairs; callers that omit mappings retain the legacy full-union behavior. Cross-driver comparison normalizes exact numerics, typed boolean↔0/1 flags, and equivalent UTC timestamp representations without coercing arbitrary text/numbers. `computeSchemaDiff()` compares column names, types, nullability, PK status. `computeObjectsDiff()` compares indexes, constraints, triggers, sequences. `computeStatsDiff(left, right, { crossType?, comparableMetrics? })` compares table-level statistics key-by-key, computes numeric delta + percent, and preserves `badWhen` only when both sides agree; cross-type mode deduplicates keys, validates units, and emits only metrics declared semantically comparable (currently row count by default), reporting omitted per-side counts in `summary.leftHiddenCount` / `summary.rightHiddenCount`. `formatStatValue()` formats bytes/count/percent/date. `buildDefaultDiffQuery()` generates the initial `SELECT * FROM <table> LIMIT <rowLimit>` for the editable-query UI. `exportDiffAsCsv()` / `exportDiffAsJson()` for diff export. No vscode dependency, fully unit-tested.

@@ -20,6 +20,8 @@
   // server result drops every column the user wasn't aggregating on (review feedback:
   // tapping the X Axis dropdown after Show full DB data showed only `created_at, count`).
   var serverModeActive = false;
+  var serverDataReady = false;
+  var deferredSyncData = null;
   var serverModeSnapshot = null;
 
   // ---- Multi data source state ----
@@ -72,6 +74,7 @@
     var msg = event.data;
     switch (msg.type) {
       case "setData":
+        closePopup();
         currentColumns = msg.columns || [];
         currentRows = msg.rows || [];
         syncEnabled = msg.syncEnabled !== false;
@@ -83,12 +86,15 @@
         updateSyncUI();
         initChart();
         buildSidebar();
+        updateGrafanaButton();
         updateChart();
         break;
       case "syncData":
-        // Drop result-panel sync while we're showing server-side data — it would clobber
-        // the locked snapshot, and the user already opted into that view explicitly.
-        if (!syncEnabled || serverModeActive) break;
+        if (!syncEnabled) break;
+        if (serverModeActive) {
+          deferredSyncData = msg;
+          break;
+        }
         currentColumns = msg.columns || [];
         currentRows = msg.rows || [];
         rebuildSidebarPreservingConfig();
@@ -104,6 +110,7 @@
           // restored client-side state and we don't want to overwrite it.
           break;
         }
+        serverDataReady = true;
         currentColumns = msg.columns || [];
         currentRows = msg.rows || [];
         showStatus(msg.rowCount + " rows \u00b7 " + msg.executionTimeMs + "ms" + (msg.sql ? " \u00b7 " + truncate(msg.sql, 60) : ""));
@@ -125,7 +132,10 @@
         }
         break;
       case "showGrafanaJson":
-        showGrafanaPopup(msg.json);
+        showGrafanaPopup(msg.json, msg.exportId, msg.canPush);
+        break;
+      case "closeGrafanaJson":
+        if (grafanaExportId === msg.exportId) closePopup();
         break;
     }
   });
@@ -143,7 +153,8 @@
   if (titleInput) titleInput.addEventListener("input", debounce(function () { updateChart(); }, 300));
 
   if (exportGrafanaBtn) exportGrafanaBtn.addEventListener("click", function () {
-    vscode.postMessage({ type: "exportGrafana", config: buildConfig() });
+    if (serverModeActive && !serverDataReady) return;
+    vscode.postMessage({ type: "exportGrafana", config: buildConfig(), serverMode: serverModeActive });
   });
 
   if (addDataSourceBtn) addDataSourceBtn.addEventListener("click", function () {
@@ -384,6 +395,8 @@
       chartType: getChartType(),
     };
     serverModeActive = true;
+    serverDataReady = false;
+    deferredSyncData = null;
     applyServerModeUI(true);
   }
 
@@ -400,8 +413,10 @@
       return;
     }
     var snap = serverModeSnapshot;
-    currentColumns = snap.columns;
-    currentRows = snap.rows;
+    // Resume sync with the latest result without replacing the locked server-side chart.
+    currentColumns = deferredSyncData ? deferredSyncData.columns : snap.columns;
+    currentRows = deferredSyncData ? deferredSyncData.rows : snap.rows;
+    deferredSyncData = null;
     if (chartTypeSelect) chartTypeSelect.value = snap.chartType;
     if (titleInput) titleInput.value = snap.title;
     if (areaFillCheck) areaFillCheck.checked = snap.areaFill;
@@ -701,22 +716,43 @@
   });
 
   // ---- Grafana popup ----
-  function showGrafanaPopup(json) {
+  var grafanaExportId = null;
+  function showGrafanaPopup(json, exportId, canPush) {
     if (!popupOverlay) return;
+    grafanaExportId = exportId;
+    if (pushGrafanaBtn) pushGrafanaBtn.disabled = !canPush;
     var pre = popupOverlay.querySelector(".popup-body pre");
-    if (pre) pre.textContent = JSON.stringify(JSON.parse(json), null, 2);
+    if (pre) pre.textContent = json;
     popupOverlay.classList.add("visible");
   }
-  function closePopup() { if (popupOverlay) popupOverlay.classList.remove("visible"); }
+  function closePopup() {
+    grafanaExportId = null;
+    if (popupOverlay) popupOverlay.classList.remove("visible");
+  }
+  function completeGrafanaExport(type) {
+    if (grafanaExportId === null) return;
+    vscode.postMessage({ type: type, exportId: grafanaExportId });
+    closePopup();
+  }
+  function dismissGrafanaPopup() {
+    if (grafanaExportId !== null) vscode.postMessage({ type: "dismissGrafanaJson", exportId: grafanaExportId });
+    closePopup();
+  }
   var closePopupBtn = document.getElementById("closePopup");
-  if (closePopupBtn) closePopupBtn.addEventListener("click", closePopup);
-  if (popupOverlay) popupOverlay.addEventListener("click", function (e) { if (e.target === popupOverlay) closePopup(); });
+  if (closePopupBtn) closePopupBtn.addEventListener("click", dismissGrafanaPopup);
+  if (popupOverlay) popupOverlay.addEventListener("click", function (e) {
+    if (e.target === popupOverlay) dismissGrafanaPopup();
+  });
   var copyJsonBtn = document.getElementById("copyJsonBtn");
-  if (copyJsonBtn) copyJsonBtn.addEventListener("click", function () { vscode.postMessage({ type: "copyGrafanaJson" }); closePopup(); });
+  if (copyJsonBtn) copyJsonBtn.addEventListener("click", function () { completeGrafanaExport("copyGrafanaJson"); });
   var saveJsonBtn = document.getElementById("saveJsonBtn");
-  if (saveJsonBtn) saveJsonBtn.addEventListener("click", function () { vscode.postMessage({ type: "saveGrafanaJson" }); closePopup(); });
+  if (saveJsonBtn) saveJsonBtn.addEventListener("click", function () { completeGrafanaExport("saveGrafanaJson"); });
   var pushGrafanaBtn = document.getElementById("pushGrafanaBtn");
-  if (pushGrafanaBtn) pushGrafanaBtn.addEventListener("click", function () { vscode.postMessage({ type: "pushToGrafana" }); closePopup(); });
+  if (pushGrafanaBtn) pushGrafanaBtn.addEventListener("click", function () {
+    if (!pushGrafanaBtn.disabled && grafanaExportId !== null) {
+      vscode.postMessage({ type: "pushToGrafana", exportId: grafanaExportId });
+    }
+  });
 
   // ---- Helpers ----
   function getChartType() { return chartTypeSelect ? chartTypeSelect.value : "line"; }

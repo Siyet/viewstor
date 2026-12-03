@@ -573,11 +573,14 @@
         },
         "viewstor.grafanaUrl": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "%config.grafanaUrl.description%"
         },
         "viewstor.grafanaApiKey": {
           "type": "string",
+          "scope": "application",
+          "ignoreSync": true,
           "default": "",
           "description": "%config.grafanaApiKey.description%"
         },

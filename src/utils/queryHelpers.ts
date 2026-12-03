@@ -113,8 +113,11 @@ function maskLiteralsAndComments(sql: string): { masked: string; functionScan: s
     // Backtick-quoted identifier (MySQL-style)
     if (ch === '`') {
       let j = i + 1;
-      while (j < sql.length && sql[j] !== '`') j++;
-      if (j < sql.length) j++;
+      while (j < sql.length) {
+        if (sql[j] === '`' && sql[j + 1] === '`') { j += 2; continue; }
+        if (sql[j] === '`') { j++; break; }
+        j++;
+      }
       appendSpaces(j - i);
       i = j;
       continue;
@@ -405,18 +408,19 @@ export function splitStatements(sql: string): StatementRange[] {
       else { current += sql.substring(index, end + 2); index = end + 2; }
       continue;
     }
-    // String literal (single-quoted, with '' escaping)
-    if (ch === '\'') {
+    // Strings and quoted identifiers can both contain semicolons and doubled delimiters.
+    if (ch === '\'' || ch === '"' || ch === '`') {
       let j = index + 1;
       while (j < sql.length) {
-        if (sql[j] === '\'' && sql[j + 1] === '\'') { j += 2; continue; }
-        if (sql[j] === '\'') { j++; break; }
+        if (sql[j] === ch && sql[j + 1] === ch) { j += 2; continue; }
+        if (sql[j] === ch) { j++; break; }
         j++;
       }
       current += sql.substring(index, j);
       index = j;
       continue;
     }
+
     // Dollar-quoted string (PostgreSQL)
     if (ch === '$') {
       const tagMatch = sql.substring(index).match(/^\$([a-zA-Z_]*)\$/);
