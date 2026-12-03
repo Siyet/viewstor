@@ -184,7 +184,7 @@ describe('buildAggregationQuery — real-world scenarios', () => {
       'events', 'default', 'event_time', ['user_id'], 'count', undefined,
       { function: 'count', timeBucketPreset: 'minute' }, 'clickhouse',
     );
-    expect(sql).toContain('toStartOfMinute("event_time")');
+    expect(sql).toContain('toStartOfMinute("chart_source"."event_time") AS "event_time"');
     expect(sql).toContain('COUNT(*)');
   });
 
@@ -234,7 +234,24 @@ describe('ResultPanelManager — chart notifier', () => {
       'test-panel',
       [{ name: 'x', dataType: 'integer' }],
       [{ x: 1 }],
+      undefined,
     );
+  });
+
+  it('forwards the custom SQL and clears it when standard table data returns', () => {
+    const manager = new ResultPanelManager(createMockContext());
+    const notify = vi.fn();
+    const update = { type: 'updateData', columns: [], rows: [] };
+    const query = 'SELECT ts, value FROM metrics WHERE value > 2';
+
+    manager.setChartNotifier(notify);
+    manager.postMessage('panel', update, query);
+    manager.postMessage('panel', update, null);
+
+    expect(notify.mock.calls).toEqual([
+      ['panel', [], [], query],
+      ['panel', [], [], null],
+    ]);
   });
 
   it('postMessage with non-updateData type does not trigger notifier', () => {

@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -24,10 +24,6 @@
   const testResult = $('testResult');
   const connColor = $('connColor');
   const connColorPicker = $('connColorPicker');
-  const colorSwatchFill = $('colorSwatchFill');
-  const colorSwatchPreview = $('colorSwatchPreview');
-  const btnClearColor = $('btnClearColor');
-  const btnRandomColor = $('btnRandomColor');
   const readonlyMode = $('readonlyMode');
   const advancedSection = $('advancedSection');
 
@@ -42,38 +38,54 @@
   const proxyType = $('proxyType');
   const sshFields = $('sshFields');
   const proxyFields = $('proxyFields');
+  const sshHop2Enabled = $('sshHop2Enabled');
+  const sshHop2Fields = $('sshHop2Fields');
 
   const sqliteFileField = $('sqliteFileField');
   const sqliteFile = $('sqliteFile');
 
   function $(id) { return document.getElementById(id); }
 
-  function setColorSwatch(color) {
-    colorSwatchFill.style.background = color || 'transparent';
-  }
+  const colorPicker = window.ViewstorColorPicker.attach({
+    textEl: connColor,
+    pickerEl: connColorPicker,
+    swatchEl: $('colorSwatchFill'),
+    clearBtn: $('btnClearColor'),
+    randomBtn: $('btnRandomColor'),
+    paletteEl: $('colorPalette'),
+  });
 
   function updateFieldVisibility() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
-    const isNetworkDb = !isRedis && !isSqlite;
-    authFields.style.display = isNetworkDb ? 'block' : 'none';
-    dbFields.style.display = isNetworkDb ? 'block' : 'none';
+    const isKafka = dbType.value === 'kafka';
+    // Kafka uses host/port + optional SASL creds (username/password) but has no
+    // SQL-style "databases" — topics live under a single cluster.
+    const showDbChips = !isRedis && !isSqlite && !isKafka;
+    const showAuth = !isRedis && !isSqlite;
+    authFields.style.display = showAuth ? 'block' : 'none';
+    dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
     redisDbField.classList.toggle('hidden', !isRedis);
     sqliteFileField.classList.toggle('hidden', !isSqlite);
+    const kafkaHint = $('kafkaHint');
+    if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
+    $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = isSqlite ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
-    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = isSqlite ? 'none' : '';
+    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
     updateProxyVisibility();
   }
 
   function updateProxyVisibility() {
-    const pt = proxyType.value;
+    const pt = dbType.value === 'kafka' || dbType.value === 'sqlite' ? 'none' : proxyType.value;
     sshFields.classList.toggle('hidden', pt !== 'ssh');
     proxyFields.classList.toggle('hidden', pt !== 'socks5' && pt !== 'http');
+    sshHop2Fields.classList.toggle('hidden', pt !== 'ssh' || !sshHop2Enabled.checked);
   }
   proxyType.addEventListener('change', updateProxyVisibility);
+  sshHop2Enabled.addEventListener('change', updateProxyVisibility);
 
   let portManuallyChanged = false;
   dbType.addEventListener('change', function () {
@@ -86,79 +98,6 @@
 
   port.addEventListener('input', function () { portManuallyChanged = true; });
 
-  // Color picker — clicking the swatch fires the native color input behind it
-  connColorPicker.addEventListener('input', function () {
-    connColor.value = connColorPicker.value;
-    setColorSwatch(connColorPicker.value);
-  });
-
-  connColor.addEventListener('input', function () {
-    const v = connColor.value;
-    if (/^#[0-9a-fA-F]{6}$/.test(v)) {
-      connColorPicker.value = v;
-      setColorSwatch(v);
-    } else if (v.startsWith('var(')) {
-      setColorSwatch(v);
-    }
-  });
-
-  btnClearColor.addEventListener('click', function () {
-    connColor.value = '';
-    connColorPicker.value = '#1e1e1e';
-    setColorSwatch('');
-  });
-
-  btnRandomColor.addEventListener('click', function () {
-    const h = Math.floor(Math.random() * 360);
-    const s = 60 + Math.floor(Math.random() * 30);
-    const l = 45 + Math.floor(Math.random() * 20);
-    const hex = hslToHex(h, s, l);
-    connColor.value = hex;
-    connColorPicker.value = hex;
-    setColorSwatch(hex);
-  });
-
-  function hslToHex(h, s, l) {
-    s /= 100; l /= 100;
-    const a = s * Math.min(l, 1 - l);
-    function f(n) {
-      const k = (n + h / 30) % 12;
-      const c = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
-      return Math.round(255 * c).toString(16).padStart(2, '0');
-    }
-    return '#' + f(0) + f(8) + f(4);
-  }
-
-  // Color palette
-  const palette = $('colorPalette');
-  const themeColors = [
-    { label: 'Red', css: 'var(--vscode-terminal-ansiRed)' },
-    { label: 'Green', css: 'var(--vscode-terminal-ansiGreen)' },
-    { label: 'Yellow', css: 'var(--vscode-terminal-ansiYellow)' },
-    { label: 'Blue', css: 'var(--vscode-terminal-ansiBlue)' },
-    { label: 'Magenta', css: 'var(--vscode-terminal-ansiMagenta)' },
-    { label: 'Cyan', css: 'var(--vscode-terminal-ansiCyan)' },
-    { label: 'Bright Red', css: 'var(--vscode-terminal-ansiBrightRed)' },
-    { label: 'Bright Green', css: 'var(--vscode-terminal-ansiBrightGreen)' },
-    { label: 'Bright Yellow', css: 'var(--vscode-terminal-ansiBrightYellow)' },
-    { label: 'Bright Blue', css: 'var(--vscode-terminal-ansiBrightBlue)' },
-    { label: 'Bright Magenta', css: 'var(--vscode-terminal-ansiBrightMagenta)' },
-    { label: 'Bright Cyan', css: 'var(--vscode-terminal-ansiBrightCyan)' },
-  ];
-  themeColors.forEach(function (tc) {
-    const swatch = document.createElement('button');
-    swatch.type = 'button';
-    swatch.className = 'color-swatch';
-    swatch.title = tc.label;
-    swatch.style.background = tc.css;
-    swatch.addEventListener('click', function () {
-      connColor.value = tc.css;
-      setColorSwatch(tc.css);
-    });
-    palette.appendChild(swatch);
-  });
-
-  setColorSwatch(connColor.value || connColorPicker.value);
   updateFieldVisibility();
 
   // Databases chips
@@ -309,7 +248,11 @@
   // Scope hint
   const scopeEl = $('scope');
   const scopeHint = $('scopeHint');
-  function updateScopeHint() { scopeHint.classList.toggle('hidden', scopeEl.value !== 'project'); }
+  function updateScopeHint() {
+    const isProject = scopeEl.value === 'project';
+    scopeHint.classList.toggle('hidden', !isProject);
+    $('agentWriteApproval').disabled = isProject;
+  }
   scopeEl.addEventListener('change', updateScopeHint);
   updateScopeHint();
 
@@ -318,6 +261,7 @@
   function getFormData() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
+    const isKafka = dbType.value === 'kafka';
     return {
       id: connId.value || '',
       name: valueOf(connName).trim(),
@@ -326,25 +270,38 @@
       port: valueOf(port),
       username: valueOf(username).trim(),
       password: valueOf(password),
-      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : database.value.trim(),
-      databases: (isRedis || isSqlite) ? '' : databases.value.trim(),
+      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka ? '' : database.value.trim(),
+      databases: (isRedis || isSqlite || isKafka) ? '' : databases.value.trim(),
+      saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
-      color: valueOf(connColor).trim(),
+      color: colorPicker.getValue(),
       readonly: readonlyMode.checked ? 'true' : 'false',
       folderId: folderId.value || '',
       scope: scopeEl.value,
       safeMode: $('safeMode').value,
-      proxyType: proxyType.value,
+      agentAccess: $('agentAccess').value,
+      agentWriteApproval: $('agentWriteApproval').value,
+      proxyType: isKafka ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
       sshPassword: valueOf($('sshPassword')),
       sshPrivateKey: valueOf($('sshPrivateKey')).trim(),
+      sshPassphrase: valueOf($('sshPassphrase')),
+      sshHop2Enabled: sshHop2Enabled.checked ? 'true' : 'false',
+      sshHop2Host: valueOf($('sshHop2Host')).trim(),
+      sshHop2Port: valueOf($('sshHop2Port')),
+      sshHop2Username: valueOf($('sshHop2Username')).trim(),
+      sshHop2Password: valueOf($('sshHop2Password')),
+      sshHop2PrivateKey: valueOf($('sshHop2PrivateKey')).trim(),
+      sshHop2Passphrase: valueOf($('sshHop2Passphrase')),
       proxyHost: valueOf($('proxyHost')).trim(),
       proxyPort: valueOf($('proxyPort')),
       proxyUsername: valueOf($('proxyUsername')).trim(),
       proxyPassword: valueOf($('proxyPassword')),
       hiddenSchemas: valueOf($('hiddenSchemas')).trim(),
+      agentAnonymization: $('agentAnonymization').value,
+      agentAnonymizationStrategy: $('agentAnonymizationStrategy').value,
     };
   }
 
@@ -416,14 +373,18 @@
           if (c.type === 'sqlite') sqliteFile.value = c.database || '';
           initChips();
           ssl.checked = !!c.ssl;
-          connColor.value = c.color || '';
-          connColorPicker.value = c.color && /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : '#1e1e1e';
-          setColorSwatch(c.color || '');
+          colorPicker.setValue(c.color || '');
           readonlyMode.checked = !!c.readonly;
           folderId.value = c.folderId || '';
           scopeEl.value = c.scope || 'user';
           $('safeMode').value = c.safeMode || '';
+          $('agentAccess').value = c.agentAccess || '';
+          $('agentWriteApproval').value = c.agentWriteApproval || '';
+          updateScopeHint();
+          $('agentAnonymization').value = c.agentAnonymization || '';
+          $('agentAnonymizationStrategy').value = c.agentAnonymizationStrategy || '';
           $('hiddenSchemas').value = c.hiddenSchemas ? Object.values(c.hiddenSchemas).flat().join(', ') : '';
+          $('saslMechanism').value = c.options?.saslMechanism || 'plain';
           proxyType.value = c.proxy?.type || 'none';
           if (c.proxy) {
             $('sshHost').value = c.proxy.sshHost || '';
@@ -431,6 +392,15 @@
             $('sshUsername').value = c.proxy.sshUsername || '';
             $('sshPassword').value = c.proxy.sshPassword || '';
             $('sshPrivateKey').value = c.proxy.sshPrivateKey || '';
+            $('sshPassphrase').value = c.proxy.sshPassphrase || '';
+            const hop2 = c.proxy.sshHops && c.proxy.sshHops[0];
+            sshHop2Enabled.checked = !!hop2;
+            $('sshHop2Host').value = (hop2 && hop2.host) || '';
+            $('sshHop2Port').value = String((hop2 && hop2.port) || 22);
+            $('sshHop2Username').value = (hop2 && hop2.username) || '';
+            $('sshHop2Password').value = (hop2 && hop2.password) || '';
+            $('sshHop2PrivateKey').value = (hop2 && hop2.privateKey) || '';
+            $('sshHop2Passphrase').value = (hop2 && hop2.passphrase) || '';
             $('proxyHost').value = c.proxy.proxyHost || '';
             $('proxyPort').value = String(c.proxy.proxyPort || 1080);
             $('proxyUsername').value = c.proxy.proxyUsername || '';

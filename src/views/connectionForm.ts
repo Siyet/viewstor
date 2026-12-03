@@ -1,8 +1,11 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { ConnectionConfig, DatabaseType, DEFAULT_PORTS } from '../types/connection';
+import { ConnectionConfig, DatabaseType, DEFAULT_PORTS, isKafkaSaslMechanism } from '../types/connection';
+import { parseAgentAccess } from '../mcp/agentAccess';
 import { ConnectionManager } from '../connections/connectionManager';
+import { parseAgentWriteApproval } from '../mcp/queryRisk';
 import { createDriver } from '../drivers';
+import { wrapError } from '../utils/errors';
 
 export interface ConnectionFormDefaults {
   folderId?: string;
@@ -49,10 +52,11 @@ export class ConnectionFormPanel {
     const styleUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'styles', 'connection-form.css'));
     const shellUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'scripts', 'webview-shell.js'));
     const elementsUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'scripts', 'vscode-elements.js'));
+    const colorPickerUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'scripts', 'color-picker.js'));
     const scriptUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'scripts', 'connection-form.js'));
 
     this.panel.webview.html = this.buildHtml(
-      { tokensUri, codiconUri, styleUri, shellUri, elementsUri, scriptUri },
+      { tokensUri, codiconUri, styleUri, shellUri, elementsUri, colorPickerUri, scriptUri },
       config,
       folderDefaults,
     );
@@ -88,6 +92,7 @@ export class ConnectionFormPanel {
     const existing = this.connectionManager.get(config.id);
 
     if (existing) {
+      config.agentCreated = existing.config.agentCreated;
       await this.connectionManager.update(config);
       vscode.window.showInformationMessage(vscode.l10n.t('Connection "{0}" updated.', config.name));
     } else {
@@ -113,7 +118,7 @@ export class ConnectionFormPanel {
       this.panel?.webview.postMessage({
         type: 'testResult',
         status: 'failure',
-        message: err instanceof Error ? err.message : String(err),
+        message: wrapError(err),
       });
     }
   }
@@ -143,6 +148,8 @@ export class ConnectionFormPanel {
   }
 
   private parseFormData(data: Record<string, string>): ConnectionConfig {
+    const kafka = data.type === 'kafka';
+    const mechanism = isKafkaSaslMechanism(data.saslMechanism) ? data.saslMechanism : 'plain';
     return {
       id: data.id || generateId(),
       name: data.name,
@@ -151,27 +158,41 @@ export class ConnectionFormPanel {
       port: parseInt(data.port, 10) || DEFAULT_PORTS[data.type as DatabaseType],
       username: data.username || undefined,
       password: data.password || undefined,
-      database: data.database || undefined,
-      databases: data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
+      database: kafka ? undefined : data.database || undefined,
+      databases: !kafka && data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
+      options: kafka ? { saslMechanism: mechanism } : undefined,
       ssl: data.ssl === 'true',
       color: data.color || undefined,
       readonly: data.readonly === 'true' ? true : undefined,
       folderId: data.folderId || undefined,
       scope: (data.scope as 'user' | 'project') || 'user',
       safeMode: data.safeMode ? (data.safeMode as 'off' | 'warn' | 'block') : undefined,
-      proxy: data.proxyType && data.proxyType !== 'none' ? {
+      agentAccess: data.agentAccess ? parseAgentAccess(data.agentAccess) : undefined,
+      agentWriteApproval: data.scope === 'project' ? undefined : parseAgentWriteApproval(data.agentWriteApproval),
+      agentAnonymization: data.agentAnonymization ? (data.agentAnonymization as 'off' | 'heuristic' | 'strict') : undefined,
+      agentAnonymizationStrategy: data.agentAnonymizationStrategy ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted') : undefined,
+      proxy: !kafka && data.proxyType && data.proxyType !== 'none' ? {
         type: data.proxyType as 'ssh' | 'socks5' | 'http',
         sshHost: data.sshHost || undefined,
         sshPort: parseInt(data.sshPort, 10) || 22,
         sshUsername: data.sshUsername || undefined,
         sshPassword: data.sshPassword || undefined,
         sshPrivateKey: data.sshPrivateKey || undefined,
+        sshPassphrase: data.sshPassphrase || undefined,
+        sshHops: data.sshHop2Enabled === 'true' && data.sshHop2Host ? [{
+          host: data.sshHop2Host,
+          port: parseInt(data.sshHop2Port, 10) || 22,
+          username: data.sshHop2Username || undefined,
+          password: data.sshHop2Password || undefined,
+          privateKey: data.sshHop2PrivateKey || undefined,
+          passphrase: data.sshHop2Passphrase || undefined,
+        }] : undefined,
         proxyHost: data.proxyHost || undefined,
         proxyPort: parseInt(data.proxyPort, 10) || 1080,
         proxyUsername: data.proxyUsername || undefined,
         proxyPassword: data.proxyPassword || undefined,
       } : undefined,
-      hiddenSchemas: data.hiddenSchemas ? (() => {
+      hiddenSchemas: !kafka && data.hiddenSchemas ? (() => {
         const schemas = data.hiddenSchemas.split(',').map((s: string) => s.trim()).filter(Boolean);
         if (schemas.length === 0) return undefined;
         const db = data.database || 'default';
@@ -187,6 +208,7 @@ export class ConnectionFormPanel {
       styleUri: vscode.Uri;
       shellUri: vscode.Uri;
       elementsUri: vscode.Uri;
+      colorPickerUri: vscode.Uri;
       scriptUri: vscode.Uri;
     },
     config?: ConnectionConfig,
@@ -204,7 +226,7 @@ export class ConnectionFormPanel {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource} 'unsafe-inline'; font-src ${cspSource}; script-src ${cspSource};">
-  <link rel="stylesheet" href="${uris.codiconUri}">
+  <link id="vscode-codicon-stylesheet" rel="stylesheet" href="${uris.codiconUri}">
   <link rel="stylesheet" href="${uris.tokensUri}">
   <link rel="stylesheet" href="${uris.styleUri}">
   <script src="${uris.shellUri}"></script>
@@ -229,6 +251,7 @@ export class ConnectionFormPanel {
         <vscode-option value="redis"${c?.type === 'redis' ? ' selected' : ''}>Redis</vscode-option>
         <vscode-option value="clickhouse"${c?.type === 'clickhouse' ? ' selected' : ''}>ClickHouse</vscode-option>
         <vscode-option value="sqlite"${c?.type === 'sqlite' ? ' selected' : ''}>SQLite</vscode-option>
+        <vscode-option value="kafka"${c?.type === 'kafka' ? ' selected' : ''}>Apache Kafka</vscode-option>
       </vscode-single-select>
     </div>
 
@@ -243,6 +266,13 @@ export class ConnectionFormPanel {
       </div>
     </div>
 
+    <div id="kafkaHint" class="form-group hidden">
+      <div class="field-hint">
+        For multi-broker clusters, enter a comma-separated bootstrap list in the Host field
+        (e.g. <code>broker1:9092, broker2:9092</code>).
+      </div>
+    </div>
+
     <div id="authFields">
       <div class="form-group">
         <label for="username">Username</label>
@@ -252,6 +282,16 @@ export class ConnectionFormPanel {
       <div class="form-group">
         <label for="password">Password</label>
         <vscode-textfield id="password" type="password" value="${esc(c?.password)}"></vscode-textfield>
+      </div>
+
+      <div id="kafkaSaslGroup" class="form-group hidden">
+        <label for="saslMechanism">Kafka SASL mechanism</label>
+        <vscode-single-select id="saslMechanism">
+          <vscode-option value="plain"${!c?.options?.saslMechanism || c.options.saslMechanism === 'plain' ? ' selected' : ''}>PLAIN</vscode-option>
+          <vscode-option value="scram-sha-256"${c?.options?.saslMechanism === 'scram-sha-256' ? ' selected' : ''}>SCRAM-SHA-256</vscode-option>
+          <vscode-option value="scram-sha-512"${c?.options?.saslMechanism === 'scram-sha-512' ? ' selected' : ''}>SCRAM-SHA-512</vscode-option>
+        </vscode-single-select>
+        <div class="field-hint">Leave Username and Password empty for a broker without SASL.</div>
       </div>
     </div>
 
@@ -314,6 +354,41 @@ export class ConnectionFormPanel {
       <div class="form-group">
         <label for="sshPrivateKey">Private Key (paste content)</label>
         <vscode-textarea id="sshPrivateKey" rows="3" monospace value="${esc(c?.proxy?.sshPrivateKey)}"></vscode-textarea>
+      </div>
+      <div class="form-group">
+        <label for="sshPassphrase">Private Key Passphrase</label>
+        <vscode-textfield id="sshPassphrase" type="password" value="${esc(c?.proxy?.sshPassphrase)}"></vscode-textfield>
+      </div>
+      <div class="form-group checkbox-group">
+        <vscode-checkbox id="sshHop2Enabled"${(c?.proxy?.sshHops && c.proxy.sshHops.length > 0) ? ' checked' : ''}>Connect through a second SSH hop (jump host)</vscode-checkbox>
+      </div>
+      <div id="sshHop2Fields" class="hidden">
+        <div class="form-row">
+          <div class="form-group flex-grow">
+            <label for="sshHop2Host">Host</label>
+            <vscode-textfield id="sshHop2Host" placeholder="db-host.internal" value="${esc(c?.proxy?.sshHops?.[0]?.host)}"></vscode-textfield>
+          </div>
+          <div class="form-group port-field">
+            <label for="sshHop2Port">Port</label>
+            <vscode-textfield id="sshHop2Port" type="number" value="${c?.proxy?.sshHops?.[0]?.port || 22}"></vscode-textfield>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="sshHop2Username">Username</label>
+          <vscode-textfield id="sshHop2Username" value="${esc(c?.proxy?.sshHops?.[0]?.username)}"></vscode-textfield>
+        </div>
+        <div class="form-group">
+          <label for="sshHop2Password">Password</label>
+          <vscode-textfield id="sshHop2Password" type="password" value="${esc(c?.proxy?.sshHops?.[0]?.password)}"></vscode-textfield>
+        </div>
+        <div class="form-group">
+          <label for="sshHop2PrivateKey">Private Key (paste content)</label>
+          <vscode-textarea id="sshHop2PrivateKey" rows="3" monospace value="${esc(c?.proxy?.sshHops?.[0]?.privateKey)}"></vscode-textarea>
+        </div>
+        <div class="form-group">
+          <label for="sshHop2Passphrase">Private Key Passphrase</label>
+          <vscode-textfield id="sshHop2Passphrase" type="password" value="${esc(c?.proxy?.sshHops?.[0]?.passphrase)}"></vscode-textfield>
+        </div>
       </div>
     </div>
 
@@ -382,9 +457,57 @@ export class ConnectionFormPanel {
           </div>
         </div>
 
+        <div class="form-group">
+          <label for="agentAccess">AI agent access</label>
+          <vscode-single-select id="agentAccess">
+            <vscode-option value=""${!c?.agentAccess ? ' selected' : ''}>Default (inherit from folder / settings)</vscode-option>
+            <vscode-option value="full"${c?.agentAccess === 'full' ? ' selected' : ''}>Full — schema + execute queries</vscode-option>
+            <vscode-option value="schema-only"${c?.agentAccess === 'schema-only' ? ' selected' : ''}>Schema only — no query execution</vscode-option>
+            <vscode-option value="none"${c?.agentAccess === 'none' ? ' selected' : ''}>None — hide from AI agents</vscode-option>
+          </vscode-single-select>
+          <div class="field-hint">
+            Controls what VS Code chat and MCP tools can do. Project settings can only narrow access.
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="agentWriteApproval">Agent write approval</label>
+          <vscode-single-select id="agentWriteApproval"${c?.scope === 'project' ? ' disabled' : ''}>
+            <vscode-option value=""${!c?.agentWriteApproval ? ' selected' : ''}>Inherit (ask by default)</vscode-option>
+            <vscode-option value="always"${c?.agentWriteApproval === 'always' ? ' selected' : ''}>Ask for all non-read queries</vscode-option>
+            <vscode-option value="ddl-and-admin"${c?.agentWriteApproval === 'ddl-and-admin' ? ' selected' : ''}>Ask for schema changes, administrative and unclassified queries</vscode-option>
+            <vscode-option value="never"${c?.agentWriteApproval === 'never' ? ' selected' : ''}>Allow non-read queries without prompting</vscode-option>
+          </vscode-single-select>
+          <div class="field-hint">Only user settings can allow writes without confirmation. Standalone MCP requires explicit permission to run non-read queries.</div>
+        </div>
+
         <div class="form-group" id="hiddenSchemasGroup">
           <label for="hiddenSchemas">Hidden schemas <span class="viewstor-meta">(comma-separated)</span></label>
           <vscode-textfield id="hiddenSchemas" placeholder="pg_catalog, information_schema" value="${esc(c?.hiddenSchemas ? Object.values(c.hiddenSchemas).flat().join(', ') : '')}"></vscode-textfield>
+        </div>
+
+        <div class="form-group">
+          <label for="agentAnonymization">Agent anonymization</label>
+          <vscode-single-select id="agentAnonymization">
+            <vscode-option value=""${!c?.agentAnonymization ? ' selected' : ''}>Default (inherit from folder)</vscode-option>
+            <vscode-option value="off"${c?.agentAnonymization === 'off' ? ' selected' : ''}>Off — return raw rows to agents</vscode-option>
+            <vscode-option value="heuristic"${c?.agentAnonymization === 'heuristic' ? ' selected' : ''}>Heuristic — mask by column name</vscode-option>
+            <vscode-option value="strict"${c?.agentAnonymization === 'strict' ? ' selected' : ''}>Strict — mask all text columns</vscode-option>
+          </vscode-single-select>
+          <div class="field-hint">
+            Masks PII in rows returned via MCP tools (Claude Code, Cursor, etc.). Heuristic matches column names like <code>email</code>, <code>phone</code>, <code>ssn</code>. Strict masks every text-like column.
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="agentAnonymizationStrategy">Anonymization strategy</label>
+          <vscode-single-select id="agentAnonymizationStrategy">
+            <vscode-option value=""${!c?.agentAnonymizationStrategy ? ' selected' : ''}>Default (inherit from folder)</vscode-option>
+            <vscode-option value="hash"${c?.agentAnonymizationStrategy === 'hash' ? ' selected' : ''}>Hash — deterministic (JOIN-safe)</vscode-option>
+            <vscode-option value="shape"${c?.agentAnonymizationStrategy === 'shape' ? ' selected' : ''}>Shape — preserves format (x@y.z)</vscode-option>
+            <vscode-option value="null"${c?.agentAnonymizationStrategy === 'null' ? ' selected' : ''}>Null — replace with NULL</vscode-option>
+            <vscode-option value="redacted"${c?.agentAnonymizationStrategy === 'redacted' ? ' selected' : ''}>Redacted — empty string</vscode-option>
+          </vscode-single-select>
         </div>
       </div>
     </vscode-collapsible>
@@ -399,6 +522,7 @@ export class ConnectionFormPanel {
     </div>
   </div>
 
+  <script src="${uris.colorPickerUri}"></script>
   <script src="${uris.scriptUri}"></script>
 </body>
 </html>`;

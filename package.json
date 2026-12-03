@@ -2,7 +2,7 @@
   "name": "viewstor",
   "displayName": "Viewstor",
   "description": "%extension.description%",
-  "version": "0.3.2",
+  "version": "0.5.4",
   "publisher": "Siyet",
   "license": "AGPL-3.0",
   "icon": "resources/icon.png",
@@ -11,7 +11,8 @@
     "url": "https://github.com/Siyet/viewstor"
   },
   "engines": {
-    "vscode": "^1.93.0"
+    "vscode": "^1.101.0",
+    "node": "^22.14.0 || >=23.6.0"
   },
   "categories": [
     "Other",
@@ -23,6 +24,7 @@
     "redis",
     "clickhouse",
     "sqlite",
+    "kafka",
     "sql",
     "query",
     "schema"
@@ -51,6 +53,8 @@
     "compile-tests": "tsc -p tsconfig.test.json",
     "compile-vscode-tests": "tsc -p tsconfig.vscode-test.json",
     "test:vscode": "npm run build && npm run compile-vscode-tests && vscode-test",
+    "sync:codex-plugin-version": "node scripts/sync-codex-plugin-version.mjs",
+    "test:codex-plugin": "node scripts/test-codex-plugin.mjs",
     "package": "vsce package"
   },
   "contributes": {
@@ -340,6 +344,24 @@
         "title": "%command.compareData%",
         "category": "Viewstor",
         "icon": "$(diff)"
+      },
+      {
+        "command": "viewstor.showDatabaseStatistics",
+        "title": "%command.showDatabaseStatistics%",
+        "category": "Viewstor",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "viewstor.showOnMap",
+        "title": "%command.showOnMap%",
+        "category": "Viewstor",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "viewstor.showErDiagram",
+        "title": "%command.showErDiagram%",
+        "category": "Viewstor",
+        "icon": "$(type-hierarchy-sub)"
       }
     ],
     "menus": {
@@ -375,7 +397,7 @@
       "view/item/context": [
         {
           "command": "viewstor.showTableData",
-          "when": "view == viewstor.connections && viewItem =~ /^(table|view)$/",
+          "when": "view == viewstor.connections && viewItem =~ /^(table|view|topic)$/",
           "group": "inline"
         },
         {
@@ -395,7 +417,7 @@
         },
         {
           "command": "viewstor.showTableData",
-          "when": "view == viewstor.connections && viewItem =~ /^(table|view)$/",
+          "when": "view == viewstor.connections && viewItem =~ /^(table|view|topic)$/",
           "group": "2_data"
         },
         {
@@ -411,6 +433,11 @@
         {
           "command": "viewstor.compareWith",
           "when": "view == viewstor.connections && viewItem =~ /^(table|view)$/",
+          "group": "2_data"
+        },
+        {
+          "command": "viewstor.showErDiagram",
+          "when": "view == viewstor.connections && viewItem =~ /^(connection-connected|database|schema)$/",
           "group": "2_data"
         },
         {
@@ -447,6 +474,11 @@
           "command": "viewstor.showAllSchemas",
           "when": "view == viewstor.connections && viewItem =~ /^connection-/",
           "group": "3_manage"
+        },
+        {
+          "command": "viewstor.showDatabaseStatistics",
+          "when": "view == viewstor.connections && viewItem =~ /^(connection-connected|database)$/",
+          "group": "2_data"
         },
         {
           "command": "viewstor.disconnect",
@@ -534,6 +566,22 @@
           ],
           "description": "%config.safeMode.description%"
         },
+        "viewstor.defaultAgentAccess": {
+          "type": "string",
+          "scope": "application",
+          "default": "full",
+          "enum": [
+            "full",
+            "schema-only",
+            "none"
+          ],
+          "enumDescriptions": [
+            "Full — agents can read schema and execute queries.",
+            "Schema only — agents can read schema and describe tables, but cannot run queries.",
+            "None — connections are hidden from AI agents entirely."
+          ],
+          "description": "Default AI agent access for VS Code chat and standalone MCP. Project connections cannot grant broader access than this user setting."
+        },
         "viewstor.indexHintThreshold": {
           "type": "number",
           "default": 100000,
@@ -553,11 +601,14 @@
         },
         "viewstor.grafanaUrl": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "%config.grafanaUrl.description%"
         },
         "viewstor.grafanaApiKey": {
           "type": "string",
+          "scope": "application",
+          "ignoreSync": true,
           "default": "",
           "description": "%config.grafanaApiKey.description%"
         },
@@ -567,6 +618,36 @@
           "minimum": 100,
           "maximum": 100000,
           "description": "%config.diffRowLimit.description%"
+        },
+        "viewstor.databaseStats.topTablesLimit": {
+          "type": "number",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "%config.databaseStats.topTablesLimit.description%"
+        },
+        "viewstor.databaseStats.autoRefreshSeconds": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "%config.databaseStats.autoRefreshSeconds.description%"
+        },
+        "viewstor.standaloneMcp.allowAddConnection": {
+          "type": "string",
+          "scope": "application",
+          "default": "restricted",
+          "enum": [
+            "off",
+            "restricted",
+            "unrestricted"
+          ],
+          "enumDescriptions": [
+            "%config.standaloneMcp.allowAddConnection.off%",
+            "%config.standaloneMcp.allowAddConnection.restricted%",
+            "%config.standaloneMcp.allowAddConnection.unrestricted%"
+          ],
+          "description": "%config.standaloneMcp.allowAddConnection.description%"
         }
       }
     },
@@ -610,6 +691,7 @@
     "eslint": "^8.56.0",
     "glob": "^13.0.6",
     "ioredis": "^5.3.0",
+    "kafkajs": "^2.2.4",
     "mocha": "^11.7.5",
     "pg": "^8.11.0",
     "style-loader": "^3.3.4",
@@ -624,8 +706,9 @@
   "dependencies": {
     "@vscode-elements/elements": "^2.5.1",
     "@vscode/codicons": "^0.0.45",
-    "better-sqlite3": "^12.8.0",
+    "better-sqlite3": "^13.2.0",
     "echarts": "^5.6.0",
+    "leaflet": "^1.9.4",
     "ssh2": "^1.17.0"
   }
 }
