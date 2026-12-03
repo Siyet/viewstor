@@ -404,15 +404,25 @@ async function loadAllTables(
 ): Promise<TablePickItem[]> {
   const items: TablePickItem[] = [];
   const allConnections = connectionManager.getAll().filter(state => state.connected);
-  for (const conn of allConnections) {
+  // Read two independent connections at a time without flooding the database pools.
+  const batchSize = 2;
+  for (let i = 0; i < allConnections.length && !aborted(); i += batchSize) {
+    const schemas = await Promise.all(allConnections.slice(i, i + batchSize).map(async conn => {
+      try {
+        return { conn, schema: await connectionManager.getDriver(conn.config.id)?.getSchema() };
+      } catch {
+        return { conn, schema: undefined };
+      }
+    }));
     if (aborted()) break;
-    const driver = connectionManager.getDriver(conn.config.id);
-    if (!driver) continue;
-    try {
-      const schema = await driver.getSchema();
-      if (aborted()) break;
-      if (connectionManager.get(conn.config.id) !== conn || !conn.connected) continue;
-      for (const table of collectComparableTables(schema)) {
+
+    for (const { conn, schema } of schemas) {
+      if (!schema || connectionManager.get(conn.config.id) !== conn || !conn.connected) continue;
+      let tables;
+      try {
+        tables = collectComparableTables(schema);
+      } catch { continue; }
+      for (const table of tables) {
         items.push({
           label: table.tableName,
           description: table.schema
@@ -424,7 +434,7 @@ async function loadAllTables(
           schema: table.schema,
         });
       }
-    } catch { /* skip connections with schema fetch errors */ }
+    }
   }
   return items;
 }

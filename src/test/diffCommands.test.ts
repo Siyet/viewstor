@@ -185,6 +185,56 @@ beforeEach(() => {
 });
 
 describe('Data Diff commands', () => {
+  it('loads two schemas concurrently and lists results in connection order', async () => {
+    const leftSchema: SchemaObject[] = [{ name: 'left', type: 'table' }];
+    const left = makeDriver(leftSchema);
+    const right = makeDriver([{ name: 'right', type: 'table' }]);
+    const later = makeDriver([{ name: 'later', type: 'table' }]);
+    let finishFirst!: (schema: SchemaObject[]) => void;
+    vi.mocked(left.getSchema).mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+    const { diffPanelManager } = setup([
+      { id: 'left', name: 'Left', type: 'sqlite', driver: left },
+      { id: 'right', name: 'Right', type: 'postgresql', driver: right },
+      { id: 'later', name: 'Later', type: 'sqlite', driver: later },
+    ]);
+    mocks.pickerPlans.push({ connectionId: 'right', tableName: 'right' });
+
+    const comparing = command('viewstor.compareWith')({
+      connectionId: 'left', schemaObject: leftSchema[0],
+    });
+    expect(right.getSchema).toHaveBeenCalledOnce();
+    expect(later.getSchema).not.toHaveBeenCalled();
+    finishFirst(leftSchema);
+    await comparing;
+
+    expect(mocks.pickerItems[0].map(item => item.connectionId)).toEqual(['left', 'right', 'later']);
+    expect(diffPanelManager.show).toHaveBeenCalledOnce();
+  });
+
+  it('does not start another schema batch after dismissing the table picker', async () => {
+    const leftSchema: SchemaObject[] = [{ name: 'left', type: 'table' }];
+    const left = makeDriver(leftSchema);
+    const right = makeDriver([]);
+    const later = makeDriver([]);
+    let finishFirst!: (schema: SchemaObject[]) => void;
+    vi.mocked(left.getSchema).mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+    const { diffPanelManager } = setup([
+      { id: 'left', name: 'Left', type: 'sqlite', driver: left },
+      { id: 'right', name: 'Right', type: 'postgresql', driver: right },
+      { id: 'later', name: 'Later', type: 'sqlite', driver: later },
+    ]);
+    mocks.pickerPlans.push({ cancel: true });
+
+    await command('viewstor.compareWith')({ connectionId: 'left', schemaObject: leftSchema[0] });
+    finishFirst(leftSchema);
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(left.getSchema).toHaveBeenCalledOnce();
+    expect(later.getSchema).not.toHaveBeenCalled();
+    expect(mocks.pickerItems).toEqual([]);
+    expect(diffPanelManager.show).not.toHaveBeenCalled();
+  });
+
   it('drops a comparison that is closed while driver calls are pending', async () => {
     const left = makeDriver([{ name: 'items', type: 'table' }]);
     const right = makeDriver([{ name: 'items', type: 'table' }]);
