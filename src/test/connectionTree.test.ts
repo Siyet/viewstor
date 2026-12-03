@@ -77,6 +77,7 @@ function createMockConnectionManager(connections: Map<string, { config: Record<s
       if (state) state.connected = true;
     },
     getConnectionColor: () => undefined,
+    getAgentAccess: () => 'full',
     isConnectionReadonly: () => false,
     getAllFolders: () => [],
     getFolder: () => undefined,

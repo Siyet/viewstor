@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { CommandContext, clearQueryDecorations, showQueryResult, logQueryToOutput, logAndShowError, generateId, incrementQueryResultCounter, getOutputChannel, getRequiredDriver, wrapError } from './shared';
 import { enhanceColumnError, getStatementAtOffset, firstSqlTokenOffset, parseTablesFromQuery, splitStatements } from '../utils/queryHelpers';
 import { dbg } from '../utils/debug';
-import { authorizeAgentQuery, connectAgentDriver, connectionChanged } from '../mcp/queryApproval';
+import { agentResultWithheld, authorizeAgentQuery, connectAgentDriver, connectionChanged } from '../mcp/queryApproval';
 import { classifyAgentQuery } from '../mcp/queryRisk';
 import { anonymizeRows, scrubErrorMessage } from '../mcp/anonymizer';
 
@@ -190,6 +190,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       try {
         const explainCmd = dbType === 'sqlite' ? 'EXPLAIN QUERY PLAN ' : 'EXPLAIN ';
         const explainResult = await driver.execute(explainCmd + finalQuery);
+        if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
         const plan = explainResult.rows.map(r => Object.values(r).join(' ')).join('\n');
         const limitMatch = finalQuery.match(/\bLIMIT\s+(\d+)/i);
         const limitValue = limitMatch ? parseInt(limitMatch[1], 10) : Infinity;
@@ -213,7 +214,9 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
               seeExplainBtn, cancelBtn
             );
             if (action === seeExplainBtn) {
+              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
               const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
+              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
               await vscode.window.showTextDocument(doc, { preview: true });
             }
             return;
@@ -226,7 +229,9 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
               runAnywayBtn, seeExplainBtn2, cancelBtn2
             );
             if (action === seeExplainBtn2) {
+              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
               const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
+              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
               await vscode.window.showTextDocument(doc, { preview: true });
               return;
             }
@@ -254,6 +259,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
         },
       );
       if (!result) return approval && connectionChanged(approval.classification);
+      if (approval && !approval.unchanged()) return agentResultWithheld(approval.classification);
       if (agentRun) {
         const policy = connectionManager.getAnonymizationPolicy(connectionId);
         result.rows = anonymizeRows(result.columns, result.rows, policy);

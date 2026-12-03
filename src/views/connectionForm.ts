@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConnectionConfig, DatabaseType, DEFAULT_PORTS, isKafkaSaslMechanism } from '../types/connection';
+import { parseAgentAccess } from '../mcp/agentAccess';
 import { ConnectionManager } from '../connections/connectionManager';
 import { parseAgentWriteApproval } from '../mcp/queryRisk';
 import { createDriver } from '../drivers';
@@ -166,6 +167,7 @@ export class ConnectionFormPanel {
       folderId: data.folderId || undefined,
       scope: (data.scope as 'user' | 'project') || 'user',
       safeMode: data.safeMode ? (data.safeMode as 'off' | 'warn' | 'block') : undefined,
+      agentAccess: data.agentAccess ? parseAgentAccess(data.agentAccess) : undefined,
       agentWriteApproval: data.scope === 'project' ? undefined : parseAgentWriteApproval(data.agentWriteApproval),
       agentAnonymization: data.agentAnonymization ? (data.agentAnonymization as 'off' | 'heuristic' | 'strict') : undefined,
       agentAnonymizationStrategy: data.agentAnonymizationStrategy ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted') : undefined,
@@ -452,6 +454,19 @@ export class ConnectionFormPanel {
           </vscode-single-select>
           <div id="scopeHint" class="field-hint hidden">
             Password is not saved to the project file for security. You will be prompted on connect.
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="agentAccess">AI agent access</label>
+          <vscode-single-select id="agentAccess">
+            <vscode-option value=""${!c?.agentAccess ? ' selected' : ''}>Default (inherit from folder / settings)</vscode-option>
+            <vscode-option value="full"${c?.agentAccess === 'full' ? ' selected' : ''}>Full — schema + execute queries</vscode-option>
+            <vscode-option value="schema-only"${c?.agentAccess === 'schema-only' ? ' selected' : ''}>Schema only — no query execution</vscode-option>
+            <vscode-option value="none"${c?.agentAccess === 'none' ? ' selected' : ''}>None — hide from AI agents</vscode-option>
+          </vscode-single-select>
+          <div class="field-hint">
+            Controls what VS Code chat and MCP tools can do. Project settings can only narrow access.
           </div>
         </div>
 

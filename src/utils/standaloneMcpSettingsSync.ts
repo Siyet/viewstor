@@ -7,24 +7,24 @@ export interface StandaloneMcpSettingsState {
   update(key: string, value: unknown): PromiseLike<void>;
 }
 
-const EXPLICIT_SETTING_MARKER = 'viewstor.standaloneMcp.allowAddConnectionExplicit';
-
 /**
  * Synchronize explicit VS Code user settings without touching a hand-edited standalone config.
  * A persistent marker distinguishes Reset Setting from a value that was never explicit, including
  * across extension reloads. It is cleared only after the safe default was persisted successfully.
  */
-export function createStandaloneMcpSettingsSync(
-  write: (value: StandaloneMcpSetting) => boolean,
+export function createStandaloneMcpSettingsSync<T = StandaloneMcpSetting>(
+  write: (value: T) => boolean,
   state: StandaloneMcpSettingsState,
-): (value: StandaloneMcpSetting | undefined) => Promise<void> {
+  setting: { marker: string; resetValue: T },
+): (value: T | undefined) => Promise<void> {
+  const { marker, resetValue } = setting;
   return async value => {
     if (value !== undefined) {
-      if (write(value)) await state.update(EXPLICIT_SETTING_MARKER, true);
+      if (write(value)) await state.update(marker, true);
       return;
     }
-    if (state.get(EXPLICIT_SETTING_MARKER) !== true) return;
-    if (!write('restricted')) return;
-    await state.update(EXPLICIT_SETTING_MARKER, undefined);
+    if (state.get(marker) !== true) return;
+    if (!write(resetValue)) return;
+    await state.update(marker, undefined);
   };
 }

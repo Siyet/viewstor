@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConnectionFolder } from '../types/connection';
+import { parseAgentAccess } from '../mcp/agentAccess';
 import { ConnectionManager } from '../connections/connectionManager';
 import { parseAgentWriteApproval } from '../mcp/queryRisk';
 
@@ -71,7 +72,7 @@ export class FolderFormPanel {
     data: {
       name: string; color: string; readonly: string; scope: string;
       agentAnonymization?: string; agentAnonymizationStrategy?: string;
-      agentWriteApproval?: string;
+      agentWriteApproval?: string; agentAccess?: string;
     },
     existing?: ConnectionFolder,
     parentFolderId?: string,
@@ -88,7 +89,8 @@ export class FolderFormPanel {
       ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted')
       : undefined;
 
-    const policies = { agentWriteApproval, agentAnonymization, agentAnonymizationStrategy };
+    const agentAccess = data.agentAccess ? parseAgentAccess(data.agentAccess) : undefined;
+    const policies = { agentAccess, agentWriteApproval, agentAnonymization, agentAnonymizationStrategy };
     if (existing) {
       await this.connectionManager.updateFolder(existing.id, { name, color, readonly, ...policies });
       vscode.window.showInformationMessage(vscode.l10n.t('Folder "{0}" updated.', name));
@@ -158,6 +160,19 @@ export class FolderFormPanel {
 
     <div class="form-group checkbox-group">
       <vscode-checkbox id="readonlyMode"${f?.readonly ? ' checked' : ''}>Read-only (default for new connections in this folder)</vscode-checkbox>
+    </div>
+
+    <div class="form-group">
+      <label for="agentAccess">AI agent access</label>
+      <vscode-single-select id="agentAccess">
+        <vscode-option value=""${!f?.agentAccess ? ' selected' : ''}>Default (inherit from parent / settings)</vscode-option>
+        <vscode-option value="full"${f?.agentAccess === 'full' ? ' selected' : ''}>Full — schema + execute queries</vscode-option>
+        <vscode-option value="schema-only"${f?.agentAccess === 'schema-only' ? ' selected' : ''}>Schema only — no query execution</vscode-option>
+        <vscode-option value="none"${f?.agentAccess === 'none' ? ' selected' : ''}>None — hide from AI agents</vscode-option>
+      </vscode-single-select>
+      <div class="field-hint">
+        Default for connections in this folder and its subfolders. Project settings can only narrow access.
+      </div>
     </div>
 
     <div class="form-group">

@@ -22,6 +22,15 @@ export function connectionChanged(classification: QueryRisk): AgentApprovalError
   return { error: 'Connection or access settings changed. Submit the query again.', kind: 'connection_changed', classification };
 }
 
+export function agentResultWithheld(classification: QueryRisk): AgentApprovalError {
+  if (classification.kind === 'read') return connectionChanged(classification);
+  return {
+    error: 'The query was dispatched, but access changed before the result was returned. Verify the outcome before retrying.',
+    kind: 'result_withheld',
+    classification,
+  };
+}
+
 export async function authorizeAgentQuery(
   cm: ConnectionManager,
   connectionId: string,
@@ -29,6 +38,8 @@ export async function authorizeAgentQuery(
   database?: string,
   readOnlyTool = false,
 ): Promise<AgentAuthorization | AgentApprovalError> {
+  const denied = cm.getAgentAccessError(connectionId, 'data-read');
+  if (denied) return denied;
   const state = cm.get(connectionId);
   if (!state) return { error: 'Connection not found.', kind: 'connection_not_found' };
   const { config } = state;
@@ -43,7 +54,7 @@ export async function authorizeAgentQuery(
   const readonly = cm.isConnectionReadonly(connectionId);
   const mode = cm.getAgentWriteApproval(connectionId);
   const unchanged = () => cm.get(connectionId) === state &&
-    cm.isConnectionReadonly(connectionId) === readonly && cm.getAgentWriteApproval(connectionId) === mode;
+    cm.getAgentAccess(connectionId) === 'full' && cm.isConnectionReadonly(connectionId) === readonly && cm.getAgentWriteApproval(connectionId) === mode;
 
   if (classification.kind !== 'read' && (readonly || readOnlyTool)) {
     return { error: 'This operation only accepts read-only queries.', kind: 'readonly_blocked', classification };

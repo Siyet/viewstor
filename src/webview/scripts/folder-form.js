@@ -8,6 +8,7 @@
   const folderColorPicker = $('folderColorPicker');
   const readonlyMode = $('readonlyMode');
   const scopeEl = $('scope');
+  const agentAccessEl = $('agentAccess');
 
   function updateWriteApproval() {
     $('agentWriteApproval').disabled = scopeEl.value === 'project';
@@ -40,6 +41,7 @@
         color: colorPicker.getValue(),
         readonly: readonlyMode.checked ? 'true' : 'false',
         scope: scopeEl.value,
+        agentAccess: agentAccessEl.value || '',
         agentWriteApproval: $('agentWriteApproval').value,
         agentAnonymization: $('agentAnonymization').value,
         agentAnonymizationStrategy: $('agentAnonymizationStrategy').value,

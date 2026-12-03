@@ -12,10 +12,15 @@ function createState(): StandaloneMcpSettingsState {
   };
 }
 
+const setting = {
+  marker: 'viewstor.standaloneMcp.allowAddConnectionExplicit',
+  resetValue: 'restricted',
+} as const;
+
 describe('createStandaloneMcpSettingsSync', () => {
   it('does not touch standalone JSON when no explicit global value exists', async () => {
     const write = vi.fn(() => true);
-    const sync = createStandaloneMcpSettingsSync(write, createState());
+    const sync = createStandaloneMcpSettingsSync(write, createState(), setting);
 
     await sync(undefined);
     await sync(undefined);
@@ -25,7 +30,7 @@ describe('createStandaloneMcpSettingsSync', () => {
 
   it.each(['off', 'restricted', 'unrestricted'] as const)('writes an explicit %s value', async value => {
     const write = vi.fn(() => true);
-    const sync = createStandaloneMcpSettingsSync(write, createState());
+    const sync = createStandaloneMcpSettingsSync(write, createState(), setting);
 
     await sync(value);
 
@@ -35,10 +40,10 @@ describe('createStandaloneMcpSettingsSync', () => {
   it.each(['off', 'unrestricted'] as const)('restores restricted after resetting explicit %s across a reload', async value => {
     const write = vi.fn(() => true);
     const state = createState();
-    const firstActivation = createStandaloneMcpSettingsSync(write, state);
+    const firstActivation = createStandaloneMcpSettingsSync(write, state, setting);
     await firstActivation(value);
 
-    const secondActivation = createStandaloneMcpSettingsSync(write, state);
+    const secondActivation = createStandaloneMcpSettingsSync(write, state, setting);
     await secondActivation(undefined);
     await secondActivation(undefined);
 
@@ -48,12 +53,12 @@ describe('createStandaloneMcpSettingsSync', () => {
   it('retains the reset marker after a failed write and retries on the next activation', async () => {
     const write = vi.fn(() => true);
     const state = createState();
-    await createStandaloneMcpSettingsSync(write, state)('unrestricted');
+    await createStandaloneMcpSettingsSync(write, state, setting)('unrestricted');
 
     write.mockReturnValue(false);
-    await createStandaloneMcpSettingsSync(write, state)(undefined);
+    await createStandaloneMcpSettingsSync(write, state, setting)(undefined);
     write.mockReturnValue(true);
-    const retry = createStandaloneMcpSettingsSync(write, state);
+    const retry = createStandaloneMcpSettingsSync(write, state, setting);
     await retry(undefined);
     await retry(undefined);
 

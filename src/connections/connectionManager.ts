@@ -3,7 +3,8 @@ import { DEFAULT_AGENT_WRITE_APPROVAL, resolveAgentWriteApproval } from '../mcp/
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ConnectionConfig, ConnectionState, ConnectionFolder, ProxyConfig, SshHop, DEFAULT_PORTS, StandaloneMcpSettings } from '../types/connection';
+import { ConnectionConfig, ConnectionState, ConnectionFolder, ProxyConfig, SshHop, DEFAULT_PORTS, StandaloneMcpSettings, AgentAccessMode } from '../types/connection';
+import { agentAccessError, parseAgentAccess, resolveAgentAccess, type AgentOp } from '../mcp/agentAccess';
 import { DatabaseDriver } from '../types/driver';
 import { SchemaObject } from '../types/schema';
 import { createDriver } from '../drivers';
@@ -28,7 +29,7 @@ function stripSecretsForProjectFile(config: ConnectionConfig): ConnectionConfig 
   const CONFIG_KEYS: ReadonlyArray<Exclude<keyof ConnectionConfig, 'password' | 'agentWriteApproval'>> = [
     'id', 'name', 'type', 'host', 'port', 'username', 'database', 'databases', 'ssl',
     'options', 'folderId', 'color', 'readonly', 'hiddenSchemas', 'hiddenDatabases',
-    'safeMode', 'scope', 'agentAnonymization', 'agentAnonymizationStrategy', 'agentCreated', 'proxy',
+    'safeMode', 'scope', 'agentAccess', 'agentAnonymization', 'agentAnonymizationStrategy', 'agentCreated', 'proxy',
   ];
   const PROXY_KEYS: ReadonlyArray<Exclude<keyof ProxyConfig, 'sshPassword' | 'sshPrivateKey' | 'sshPassphrase' | 'proxyPassword'>> = [
     'type', 'sshHost', 'sshPort', 'sshUsername', 'sshHops', 'proxyHost', 'proxyPort', 'proxyUsername',
@@ -180,6 +181,8 @@ export class ConnectionManager {
   private projectLoadPending = false;
   private projectLoadGeneration = 0;
 
+  private defaultAgentAccess: AgentAccessMode = 'full';
+
   constructor(private readonly context: vscode.ExtensionContext) {
     this.loadConnections();
     this.loadFolders();
@@ -209,15 +212,20 @@ export class ConnectionManager {
       // fs imported at top level
       if (!fs.existsSync(USER_CONFIG_FILE)) return;
       const raw = fs.readFileSync(USER_CONFIG_FILE, 'utf8');
-      const data: ProjectData = JSON.parse(raw);
+      const data: UserConfigData = JSON.parse(raw);
+      if (data.settings?.defaultAgentAccess !== undefined) {
+        this.defaultAgentAccess = parseAgentAccess(data.settings.defaultAgentAccess);
+      }
       for (const config of data.connections || []) {
-        config.scope = config.scope || 'user';
-        if (!this.connections.has(config.id)) {
-          this.connections.set(config.id, { config, connected: false });
-        }
+        config.scope = 'user';
+        const existing = this.connections.get(config.id);
+        if (existing) existing.config.agentAccess = config.agentAccess;
+        else this.connections.set(config.id, { config, connected: false });
       }
       for (const folder of data.folders || []) {
-        if (!this.folders.has(folder.id)) this.folders.set(folder.id, { ...folder, scope: 'user' });
+        const existing = this.folders.get(folder.id);
+        if (existing) existing.agentAccess = folder.agentAccess;
+        else this.folders.set(folder.id, { ...folder, scope: 'user' });
       }
     } catch { /* file doesn't exist or invalid — ok */ }
   }
@@ -349,16 +357,28 @@ export class ConnectionManager {
         data.folders = Array.from(this.folders.values()).filter(folder => folder.scope !== 'project');
       }
       this.writeUserConfigData(data);
-    } catch { /* ignore write errors */ }
+    } catch { this.warnStandaloneProfileWrite(); }
+  }
+
+  private warnStandaloneProfileWrite() {
+    void vscode.window.showWarningMessage(vscode.l10n.t(
+      'Unable to update the user connection file. Standalone MCP may still use the previous agent access settings.',
+    ));
   }
 
   /** Sync an explicit VS Code value and report whether persistence succeeded. */
-  syncStandaloneMcpSettings(allowAddConnection: StandaloneMcpSettings['allowAddConnection']): boolean {
-    if (allowAddConnection === undefined) return true;
+  syncStandaloneMcpSettings<K extends keyof StandaloneMcpSettings>(
+    key: K, value: StandaloneMcpSettings[K],
+  ): boolean {
+    if (value === undefined) return true;
+    if (key === 'defaultAgentAccess') {
+      this.defaultAgentAccess = parseAgentAccess(value);
+      this._onDidChange.fire();
+    }
     try {
       const data = this.readUserConfigData();
-      if (data.settings?.allowAddConnection === allowAddConnection) return true;
-      data.settings = { ...data.settings, allowAddConnection };
+      if (data.settings?.[key] === value) return true;
+      data.settings = { ...data.settings, [key]: value };
       this.writeUserConfigData(data);
       return true;
     } catch {
@@ -376,7 +396,7 @@ export class ConnectionManager {
       const data = this.readUserConfigData();
       data.folders = Array.from(this.folders.values()).filter(folder => folder.scope !== 'project');
       this.writeUserConfigData(data);
-    } catch { /* ignore write errors */ }
+    } catch { this.warnStandaloneProfileWrite(); }
     await this.saveProjectData();
   }
 
@@ -676,7 +696,7 @@ export class ConnectionManager {
     color?: string,
     readonly?: boolean,
     parentFolderId?: string,
-    settings?: Pick<ConnectionFolder, 'scope' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>,
+    settings?: Pick<ConnectionFolder, 'scope' | 'agentAccess' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>,
   ): Promise<ConnectionFolder> {
     const id = Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
     const sortOrder = this.folders.size;
@@ -703,7 +723,7 @@ export class ConnectionManager {
     this._onDidChange.fire();
   }
 
-  async updateFolder(id: string, updates: Partial<Pick<ConnectionFolder, 'name' | 'color' | 'readonly' | 'sortOrder' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>>): Promise<void> {
+  async updateFolder(id: string, updates: Partial<Pick<ConnectionFolder, 'name' | 'color' | 'readonly' | 'sortOrder' | 'agentAccess' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>>): Promise<void> {
     const folder = this.folders.get(id);
     if (!folder) return;
     Object.assign(folder, updates);
@@ -771,6 +791,15 @@ export class ConnectionManager {
     const state = this.connections.get(id);
     if (!state) return { mode: 'off', strategy: 'hash' };
     return resolveAnonymizationPolicy(state.config, fid => this.folders.get(fid));
+  }
+
+  getAgentAccess(id: string): AgentAccessMode {
+    const state = this.connections.get(id);
+    return state ? resolveAgentAccess(state.config, folderId => this.folders.get(folderId), this.defaultAgentAccess) : 'none';
+  }
+
+  getAgentAccessError(id: string, operation: AgentOp) {
+    return agentAccessError(this.getAgentAccess(id), operation);
   }
 
   dispose() {

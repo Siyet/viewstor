@@ -138,11 +138,13 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
       tableName?: string;
       schema?: string;
       resultPanelKey?: string;
+      agentInitiated?: boolean;
     }) => {
       if (!data?.columns || !data?.rows) {
         vscode.window.showWarningMessage(vscode.l10n.t('No data to visualize.'));
         return;
       }
+      if (data.agentInitiated && data.connectionId && connectionManager.getAgentAccessError(data.connectionId, 'data-read')) return;
       const result: QueryResult = {
         columns: data.columns,
         rows: data.rows,
@@ -162,6 +164,7 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
         tableName: data.tableName,
         schema: data.schema,
         resultPanelKey: data.resultPanelKey,
+        agentInitiated: data.agentInitiated,
       });
     }),
 
@@ -175,6 +178,7 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
     vscode.commands.registerCommand('viewstor._openQueryFromMcp', async (
       connectionId: string, query: string, databaseName?: string,
     ) => {
+      if (connectionManager.getAgentAccessError(connectionId, 'ui-open')) return;
       return queryEditorProvider.openNewQuery(connectionId, databaseName, query);
     }),
   );

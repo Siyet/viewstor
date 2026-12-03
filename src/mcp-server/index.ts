@@ -6,7 +6,8 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { ConnectionStore } from './connectionStore';
+import { ConnectionStore, reloadAccessRequired } from './connectionStore';
+import type { AgentOp } from '../mcp/agentAccess';
 import { handleAddConnection, resolveAddConnectionMode, toolDefinitionsForMode, type ToolDef } from './addConnection';
 import { handleBuildChart, handleExecuteQuery, type BuildChartInput } from './queryExecutor';
 import { ChartConfig, EChartsChartType, isGrafanaCompatible } from '../types/chart';
@@ -28,7 +29,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   const tools: ToolDef[] = [
     {
       name: 'list_connections',
-      description: 'List all configured database connections with their status. The "databases" field shows additional databases on the same server that can be queried via the "database" parameter of other tools.',
+      description: 'List database connections available to the agent and their status. The "databases" field shows additional databases on the same server that can be queried via the "database" parameter of other tools.',
       inputSchema: { type: 'object' as const, properties: {} },
     },
     {
@@ -143,43 +144,91 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
 // --- Tool handlers ---
 
+let lastList: { version: number; response: ReturnType<typeof jsonResponse> } | undefined;
+
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+  if (name === 'list_connections') {
+    if (!store.isListAccessCurrent()) return deniedResponse(reloadAccessRequired);
+    const version = store.versionOfConnectionList;
+    if (lastList?.version === version) return lastList.response;
+    const result = store.getVisibleConnections().map(({ config, access }) => ({
+      id: config.id,
+      name: config.name,
+      type: config.type,
+      host: config.host,
+      port: config.port,
+      database: config.database,
+      databases: config.databases,
+      connected: !!store.getDriver(config.id),
+      readonly: config.readonly,
+      agentAccess: access,
+    }));
+    const response = jsonResponse(result, 0);
+    lastList = { version, response };
+    return response;
+  }
+
+
+  const connectionId = (args as { connectionId?: string } | undefined)?.connectionId;
+  const operation: AgentOp = name === 'get_schema' || name === 'get_table_info' ? 'schema-read' : 'data-read';
+  const config = connectionId ? store.get(connectionId) : undefined;
+  let initiallyAllowed = false;
+  const guard = () => {
+    if (connectionId === undefined) {
+      return store.isAccessConfigCurrent() ? undefined : reloadAccessRequired;
+    }
+    const sameConnection = store.get(connectionId) === config;
+    if (initiallyAllowed && sameConnection) {
+      return store.isConnectionAccessCurrent(config) ? undefined : reloadAccessRequired;
+    }
+    const denied = store.getAgentAccessError(connectionId, operation);
+    if (denied?.kind === 'connection_not_found') return denied;
+    if (!store.isConnectionAccessCurrent(config)) return reloadAccessRequired;
+    if (denied) return denied;
+    if (!sameConnection) return reloadAccessRequired;
+    initiallyAllowed = true;
+    return undefined;
+  };
+  const getCachedDriver = (connectionId: string, database?: string) =>
+    !database || database === config?.database ? store.getDriver(connectionId) : undefined;
 
   try {
+    if (name !== 'reload_connections') {
+      const denied = guard();
+      if (denied) return deniedResponse(denied);
+    }
     switch (name) {
-      case 'list_connections': {
-        const all = store.getAll();
-        const result = all.map(c => ({
-          id: c.id,
-          name: c.name,
-          type: c.type,
-          host: c.host,
-          port: c.port,
-          database: c.database,
-          databases: c.databases,
-          connected: !!store.getDriver(c.id),
-          readonly: c.readonly,
-        }));
-        return jsonResponse(result);
-      }
-
       case 'get_schema': {
         const { connectionId, database } = args as { connectionId: string; database?: string };
-        const driver = await resolveDriver(connectionId, database);
-        return jsonResponse(flattenSchema(await driver.getSchema()));
+        const cached = getCachedDriver(connectionId, database);
+        const driver = cached ?? await resolveDriver(connectionId, database);
+        if (!cached) {
+          const denied = guard();
+          if (denied) return deniedResponse(denied);
+        }
+        const schema = await driver.getSchema();
+        const after = guard();
+        return after ? deniedResponse(after) : jsonResponse(flattenSchema(schema), 0);
       }
 
       case 'execute_query':
-        return await handleExecuteQuery(store, args as { connectionId: string; query: string; database?: string });
+        return await handleExecuteQuery(store, args as { connectionId: string; query: string; database?: string }, guard);
 
       case 'get_table_data': {
         const { connectionId, tableName, schema, limit, database } = args as {
           connectionId: string; tableName: string; schema?: string; limit?: number; database?: string;
         };
         const policy = store.getAnonymizationPolicy(connectionId);
-        const driver = await resolveDriver(connectionId, database);
+        const cached = getCachedDriver(connectionId, database);
+        const driver = cached ?? await resolveDriver(connectionId, database);
+        if (!cached) {
+          const denied = guard();
+          if (denied) return deniedResponse(denied);
+        }
         const result = await driver.getTableData(tableName, schema, limit || 100);
+        const after = guard();
+        if (after) return deniedResponse(after);
         const payload = formatTableData(result);
         payload.rows = anonymizeRows(result.columns, result.rows, policy);
         return jsonResponse(payload);
@@ -190,8 +239,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           connectionId: string; tableName: string; schema?: string; database?: string;
         };
         const policy = store.getAnonymizationPolicy(connectionId);
-        const driver = await resolveDriver(connectionId, database);
-        const payload = formatTableInfo(await driver.getTableInfo(tableName, schema));
+        const cached = getCachedDriver(connectionId, database);
+        const driver = cached ?? await resolveDriver(connectionId, database);
+        if (!cached) {
+          const denied = guard();
+          if (denied) return deniedResponse(denied);
+        }
+        const info = await driver.getTableInfo(tableName, schema);
+        const after = guard();
+        if (after) return deniedResponse(after);
+        const payload = formatTableInfo(info);
         for (const col of payload.columns) {
           if (col.defaultValue) col.defaultValue = scrubErrorMessage(col.defaultValue, policy);
         }
@@ -205,12 +262,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const disconnecting = store.disconnectAll();
         store.reload();
         await disconnecting;
-        const all = store.getAll();
-        return jsonResponse({ message: `Reloaded ${all.length} connection(s)`, connections: all.map(c => c.name) });
+        if (!store.isAccessConfigCurrent()) return deniedResponse(reloadAccessRequired);
+        const all = store.getVisibleConnections();
+        return jsonResponse({ message: `Reloaded ${all.length} connection(s)`, connections: all.map(({ config }) => config.name) });
       }
 
       case 'build_chart':
-        return await handleBuildChart(store, args as unknown as BuildChartInput);
+        return await handleBuildChart(store, args as unknown as BuildChartInput, guard);
 
       case 'export_grafana_dashboard': {
         const { connectionId: grafConnId, query: grafQuery, chartType: grafChartType, title: grafTitle, xColumn: grafX, yColumns: grafY } = args as {
@@ -245,7 +303,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     // The per-case handlers already scrub `result.error`, but exceptions bubble here
     // — without scrubbing, a raw card number or email in an error message would leak
     // via the outer catch for tools like execute_query / get_table_data / build_chart.
-    const connectionId = (args as { connectionId?: string } | undefined)?.connectionId;
+    const denied = guard();
+    if (denied) return deniedResponse(denied);
     const policy = connectionId
       ? store.getAnonymizationPolicy(connectionId)
       : { mode: 'off' as const, strategy: 'hash' as const };
@@ -258,8 +317,12 @@ async function resolveDriver(connectionId: string, database?: string) {
   return store.ensureDriver(connectionId);
 }
 
-function jsonResponse(data: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+function jsonResponse(data: unknown, indent = 2) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, indent) }] };
+}
+
+function deniedResponse(denied: { error: string; kind: string }) {
+  return { ...jsonResponse(denied), isError: true };
 }
 
 function errorResponse(message: string) {

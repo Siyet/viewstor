@@ -24,6 +24,8 @@ import { ErDiagramPanelManager } from './er/erDiagramPanel';
 import { TempFileManager } from './services/tempFileManager';
 import { QueryFileManager } from './services/queryFileManager';
 import { setDebugChannel, dbg } from './utils/debug';
+import { parseAgentAccess } from './mcp/agentAccess';
+import type { AgentAccessMode } from './types/connection';
 import { createStandaloneMcpSettingsSync } from './utils/standaloneMcpSettingsSync';
 
 let connectionManager: ConnectionManager;
@@ -42,25 +44,40 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // Only an explicitly user-scoped VS Code value is synchronized. Defaults and
     // workspace settings must not overwrite the user-owned standalone MCP policy.
-    const syncStandaloneMcpSetting = createStandaloneMcpSettingsSync(
-      value => connectionManager.syncStandaloneMcpSettings(value),
+    const syncAllowAdd = createStandaloneMcpSettingsSync<'off' | 'restricted' | 'unrestricted'>(
+      value => connectionManager.syncStandaloneMcpSettings('allowAddConnection', value),
       context.globalState,
+      { marker: 'viewstor.standaloneMcp.allowAddConnectionExplicit', resetValue: 'restricted' },
     );
-    const syncStandaloneMcpSettings = async () => {
-      const value = vscode.workspace.getConfiguration('viewstor')
-        .inspect<'off' | 'restricted' | 'unrestricted'>('standaloneMcp.allowAddConnection')?.globalValue;
+    const syncAgentAccess = createStandaloneMcpSettingsSync(
+      (value: AgentAccessMode) => {
+        const saved = connectionManager.syncStandaloneMcpSettings('defaultAgentAccess', value);
+        if (!saved) {
+          const message = vscode.l10n.t('Unable to save the AI agent access default for standalone MCP. Check the Viewstor user connection file.');
+          outputChannel.error(message);
+          void vscode.window.showWarningMessage(message);
+        }
+        return saved;
+      },
+      context.globalState,
+      { marker: 'viewstor.standaloneMcp.defaultAgentAccessExplicit', resetValue: 'full' },
+    );
+    const syncStandaloneSettings = async (event?: vscode.ConfigurationChangeEvent) => {
+      const config = vscode.workspace.getConfiguration('viewstor');
       try {
-        await syncStandaloneMcpSetting(value);
+        if (!event || event.affectsConfiguration('viewstor.standaloneMcp.allowAddConnection')) {
+          await syncAllowAdd(config.inspect<'off' | 'restricted' | 'unrestricted'>('standaloneMcp.allowAddConnection')?.globalValue);
+        }
+        if (!event || event.affectsConfiguration('viewstor.defaultAgentAccess')) {
+          const value = config.inspect<unknown>('defaultAgentAccess')?.globalValue;
+          await syncAgentAccess(value === undefined ? undefined : parseAgentAccess(value));
+        }
       } catch (err) {
         outputChannel.error(`Failed to sync standalone MCP settings: ${wrapError(err)}`);
       }
     };
-    await syncStandaloneMcpSettings();
-    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async event => {
-      if (event.affectsConfiguration('viewstor.standaloneMcp.allowAddConnection')) {
-        await syncStandaloneMcpSettings();
-      }
-    }));
+    await syncStandaloneSettings();
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(syncStandaloneSettings));
 
     const connectionTreeProvider = new ConnectionTreeProvider(connectionManager);
     const queryHistoryProvider = new QueryHistoryProvider(context);

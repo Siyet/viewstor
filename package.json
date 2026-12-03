@@ -555,6 +555,22 @@
           ],
           "description": "%config.safeMode.description%"
         },
+        "viewstor.defaultAgentAccess": {
+          "type": "string",
+          "scope": "application",
+          "default": "full",
+          "enum": [
+            "full",
+            "schema-only",
+            "none"
+          ],
+          "enumDescriptions": [
+            "Full — agents can read schema and execute queries.",
+            "Schema only — agents can read schema and describe tables, but cannot run queries.",
+            "None — connections are hidden from AI agents entirely."
+          ],
+          "description": "Default AI agent access for VS Code chat and standalone MCP. Project connections cannot grant broader access than this user setting."
+        },
         "viewstor.indexHintThreshold": {
           "type": "number",
           "default": 100000,

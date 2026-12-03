@@ -216,6 +216,11 @@ Use `LIST TOPICS`, `LIST GROUPS`, `DESCRIBE <topic>`, `CONSUME <topic> [N] [from
 
 ### AI Agent Integration (MCP)
 
+Use **AI agent access** in the connection or folder form to choose **Full**, **Schema only**, or **None**. Full uses the existing read-only and write-approval settings. Schema only allows discovery and schema inspection. None hides the connection from agents. An unset mode inherits the nearest folder choice or your user setting `viewstor.defaultAgentAccess` (Full by default). Workspace connection and folder settings can narrow user access. Manually opening a connection in VS Code is still available.
+
+VS Code saves the user default in the standalone MCP profile. After changing the default, connection, or folder, call `reload_connections` in an already running MCP session. Reload the VS Code window after editing an access mode directly in its user profile JSON.
+
+
 Two MCP interfaces — pick the one that fits your workflow:
 
 **VS Code MCP commands** (for Copilot, Cursor — agents running inside VS Code):

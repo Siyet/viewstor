@@ -29,6 +29,8 @@ export interface BuildChartInput {
   title?: string;
 }
 
+type AccessCheck = () => { error: string; kind: string } | undefined;
+
 type GuardedExecution =
   | { ok: true; result: QueryResult; policy: AnonymizationPolicy; classification: QueryRisk }
   | { ok: false; response: ReturnType<typeof errorResponse> };
@@ -38,7 +40,8 @@ async function executeGuardedQuery(
   store: ConnectionStore,
   connectionId: string,
   query: string,
-  database?: string,
+  database: string | undefined,
+  accessCheck: AccessCheck | undefined,
   readOnlyTool = false,
 ): Promise<GuardedExecution> {
   const config = store.get(connectionId);
@@ -75,17 +78,26 @@ async function executeGuardedQuery(
   const driver = cachedDriver ?? (database
     ? await store.ensureDriverForDatabase(connectionId, database)
     : await store.ensureDriver(connectionId));
+  const denied = cachedDriver ? undefined : accessCheck?.();
+  if (denied) return { ok: false, response: errorResponse(denied.error, { kind: denied.kind }) };
   if (store.get(connectionId) !== config) {
     return { ok: false, response: errorResponse('Connection changed. Submit the query again.', { kind: 'connection_changed' }) };
   }
   if (classification.kind !== 'read' && !store.isUserConfigCurrent()) return reloadRequired(classification);
 
   const policy = store.getAnonymizationPolicy(connectionId);
-  return { ok: true, result: await driver.execute(query), policy, classification };
+  const result = await driver.execute(query);
+  const after = accessCheck?.();
+  if (after) {
+    const response = classification.kind === 'read' ? errorResponse(after.error, { kind: after.kind })
+      : errorResponse('The query was dispatched, but access changed before the result was returned. Verify the outcome before retrying.', { kind: 'result_withheld', classification });
+    return { ok: false, response };
+  }
+  return { ok: true, result, policy, classification };
 }
 
-export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQueryInput) {
-  const executed = await executeGuardedQuery(store, args.connectionId, args.query, args.database);
+export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQueryInput, accessCheck?: AccessCheck) {
+  const executed = await executeGuardedQuery(store, args.connectionId, args.query, args.database, accessCheck);
   if (!executed.ok) return executed.response;
 
   const payload = formatExecuteQuery(executed.result);
@@ -95,7 +107,7 @@ export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQu
   return classification.kind === 'read' ? jsonResponse(payload) : jsonResponse({ ...payload, classification }, 0);
 }
 
-export async function handleBuildChart(store: ConnectionStore, args: BuildChartInput) {
+export async function handleBuildChart(store: ConnectionStore, args: BuildChartInput, accessCheck?: AccessCheck) {
   const {
     connectionId, database, query, tableName, schema, chartType,
     xColumn, yColumns, groupByColumn, nameColumn, valueColumn,
@@ -128,7 +140,7 @@ export async function handleBuildChart(store: ConnectionStore, args: BuildChartI
     return errorResponse('Provide either "query" or "tableName" parameter');
   }
 
-  const executed = await executeGuardedQuery(store, connectionId, effectiveQuery, database, true);
+  const executed = await executeGuardedQuery(store, connectionId, effectiveQuery, database, accessCheck, true);
   if (!executed.ok) return executed.response;
   const { result, policy } = executed;
   if (result.error) return errorResponse(scrubErrorMessage(result.error, policy));

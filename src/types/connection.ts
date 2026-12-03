@@ -9,7 +9,18 @@ export function isKafkaSaslMechanism(value: unknown): value is KafkaSaslMechanis
 
 export interface StandaloneMcpSettings {
   allowAddConnection?: 'off' | 'restricted' | 'unrestricted';
+  defaultAgentAccess?: AgentAccessMode;
 }
+
+/**
+ * Per-connection / per-folder agent access mode, controlling what
+ * AI agents (VS Code chat participant, MCP tools) can do with the connection.
+ *
+ * - `full`        — agents may read schema and execute queries
+ * - `schema-only` — agents may read schema + describe tables, but cannot run queries
+ * - `none`        — connection is hidden from agents entirely
+ */
+export type AgentAccessMode = 'full' | 'schema-only' | 'none';
 
 export interface ConnectionConfig {
   id: string;
@@ -38,6 +49,8 @@ export interface ConnectionConfig {
   safeMode?: 'off' | 'warn' | 'block';
   /** Proxy/tunnel configuration */
   proxy?: ProxyConfig;
+  /** AI agent access mode. If unset, inherits from folder, then from `viewstor.defaultAgentAccess`. */
+  agentAccess?: AgentAccessMode;
   /**
    * Mask PII in rows returned via the MCP boundary (agent-facing tools).
    * `off` — no masking. `heuristic` — mask by column-name patterns.
@@ -89,6 +102,8 @@ export interface ConnectionFolder {
   sortOrder: number;
   parentFolderId?: string;
   scope?: 'user' | 'project';
+  /** AI agent access mode, inherited by child folders + connections. */
+  agentAccess?: AgentAccessMode;
   /** Default anonymization policy for connections in this folder (unless overridden). */
   agentAnonymization?: 'off' | 'heuristic' | 'strict';
   /** Default anonymization strategy for connections in this folder (unless overridden). */

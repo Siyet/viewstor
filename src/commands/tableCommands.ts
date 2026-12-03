@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { CommandContext, logQueryToOutput, logAndShowError, getRequiredDriver, wrapError, customQueryCountCache } from './shared';
 import { SortColumn } from '../types/query';
 import { enhanceColumnError, buildUpdateSql, buildDeleteSql, buildInsertDefaultSql, buildInsertRowSql, splitCustomQueryLimit, isReadOnlyQuery, RowEdit } from '../utils/queryHelpers';
+import { classifyAgentQuery } from '../mcp/queryRisk';
 import { dbg } from '../utils/debug';
 
 export function registerTableCommands(context: vscode.ExtensionContext, ctx: CommandContext) {
@@ -270,16 +271,20 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       });
     }),
 
-    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, _schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, page: number = 0) => {
+    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, _schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, page: number = 0, agentInitiated = false) => {
+      const origin = connectionManager.get(connectionId);
+      const allowed = () => !agentInitiated || (connectionManager.get(connectionId) === origin &&
+        !connectionManager.getAgentAccessError(connectionId, 'data-read'));
+      if (!allowed()) return;
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
-      if (!driver) return;
+      if (!driver || !allowed()) return;
       const state = connectionManager.get(connectionId);
       const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
       try {
         const cleaned = query.trim().replace(/;+\s*$/, '');
 
         // Block anything that mutates data — the table view SQL is for exploration, not DDL/DML
-        if (!isReadOnlyQuery(cleaned)) {
+        if (agentInitiated ? !origin || classifyAgentQuery(origin.config.type, cleaned).kind !== 'read' : !isReadOnlyQuery(cleaned)) {
           logAndShowError(vscode.l10n.t('Only read-only queries (SELECT / WITH / EXPLAIN / SHOW / VALUES) are allowed in the table SQL bar.'));
           resultPanelManager.postMessage(panelKey, { type: 'hideLoading' });
           return;
@@ -315,7 +320,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
             totalCount = cached.count;
           } else {
             try {
+              if (!allowed()) return;
               const countResult = await driver.execute(`SELECT COUNT(*) AS cnt FROM (${baseQuery}) _viewstor_cnt`);
+              if (!allowed()) return;
               if (!countResult.error && countResult.rows.length > 0) {
                 const row = countResult.rows[0] as Record<string, unknown>;
                 const raw = row.cnt ?? Object.values(row)[0];
@@ -336,8 +343,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
         const result = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Running query...') },
-          () => driver.execute(paginatedQuery),
+          () => allowed() ? driver.execute(paginatedQuery) : Promise.resolve(undefined),
         );
+        if (!result || !allowed()) return;
         if (result.error) {
           const shortQ = paginatedQuery.length > 255 ? paginatedQuery.substring(0, 255) + '...' : paginatedQuery;
           const enhanced = await enhanceColumnError(result.error, paginatedQuery, driver);
@@ -397,25 +405,28 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       connectionId: string, tableName: string, schema?: string,
       databaseName?: string, customQuery?: string, execute?: boolean,
     ) => {
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
-      if (!driver) return;
-
       const state = connectionManager.get(connectionId);
+      const allowed = () => connectionManager.get(connectionId) === state &&
+        !connectionManager.getAgentAccessError(connectionId, 'ui-open');
+      if (!allowed()) return;
+      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      if (!driver || !allowed()) return;
+
       const title = `${tableName} — ${state?.config.name}`;
       const color = connectionManager.getConnectionColor(connectionId);
       const readonly = connectionManager.isConnectionReadonly(connectionId);
       const pageSize = 100;
 
-      resultPanelManager.showLoading(title, { color });
-
       try {
         const tableInfo = await driver.getTableInfo(tableName, schema);
+        if (!allowed()) return;
         const pkColumns = tableInfo.columns.filter(c => c.isPrimaryKey).map(c => c.name);
 
         let totalRowCount: number | undefined;
         let isEstimatedCount = false;
         if (driver.getEstimatedRowCount) {
           totalRowCount = await driver.getEstimatedRowCount(tableName, schema);
+          if (!allowed()) return;
           if (totalRowCount !== undefined && totalRowCount < 10000 && driver.getTableRowCount) {
             totalRowCount = await driver.getTableRowCount(tableName, schema);
           } else {
@@ -423,10 +434,11 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           }
         }
 
+        if (!allowed()) return;
         const result = await driver.getTableData(tableName, schema, pageSize, 0);
+        if (!allowed()) return;
         if (result.error) {
           if (state?.config.type === 'kafka') throw new Error(result.error);
-          resultPanelManager.closePanel(title);
           return;
         }
 
@@ -448,14 +460,14 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           const limitMatch = customQuery.match(/LIMIT\s+(\d+)/i);
           const queryPageSize = limitMatch ? Math.min(parseInt(limitMatch[1], 10), 1000) : pageSize;
           await new Promise(resolve => setTimeout(resolve, 200));
+          if (!allowed()) return;
           await vscode.commands.executeCommand(
             'viewstor._runCustomTableQuery',
-            connectionId, tableName, schema, customQuery, queryPageSize, databaseName, title,
+            connectionId, tableName, schema, customQuery, queryPageSize, databaseName, title, 0, true,
           );
         }
       } catch (err) {
-        resultPanelManager.closePanel(title);
-        if (state?.config.type === 'kafka') throw err;
+        if (allowed() && state?.config.type === 'kafka') throw err;
       }
     }),
   );

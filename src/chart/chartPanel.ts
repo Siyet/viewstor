@@ -1,3 +1,4 @@
+import { anonymizeRows, scrubErrorMessage } from '../mcp/anonymizer';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { QueryResult, QueryColumn, QueryHistoryEntry } from '../types/query';
@@ -37,6 +38,7 @@ export interface ChartShowOptions {
   schema?: string;
   /** Key of the result panel this chart was opened from */
   resultPanelKey?: string;
+  agentInitiated?: boolean;
 }
 
 /** Minimal interface for accessing pinned queries */
@@ -476,9 +478,23 @@ export class ChartPanelManager {
       return;
     }
 
+    const { connectionId, agentInitiated } = state.opts;
+    const manager = this.connectionManager;
+    const origin = agentInitiated ? manager.get(connectionId) : undefined;
+    const checkAccess = () => !agentInitiated ||
+      (manager.get(connectionId) === origin && !manager.getAgentAccessError(connectionId, 'data-read'));
+    if (!checkAccess()) {
+      state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+      return;
+    }
+
     const driver = state.opts.databaseName
       ? await this.connectionManager.getDriverForDatabase(state.opts.connectionId, state.opts.databaseName)
       : this.connectionManager.getDriver(state.opts.connectionId);
+    if (!checkAccess()) {
+      state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+      return;
+    }
     if (!driver) {
       state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Driver not available' });
       return;
@@ -524,6 +540,7 @@ export class ChartPanelManager {
       const result = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Running chart query...') },
         async () => {
+          if (!checkAccess()) return undefined;
           state.driverActive = true;
           try {
             return await driver.execute(sql);
@@ -535,6 +552,15 @@ export class ChartPanelManager {
 
       // Drop stale results: a newer click has superseded this run.
       if (runId !== state.queryRunId || state.disposed) return;
+      if (!result || !checkAccess()) {
+        state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+        return;
+      }
+      if (agentInitiated) {
+        const policy = manager.getAnonymizationPolicy(connectionId);
+        result.rows = anonymizeRows(result.columns, result.rows, policy);
+        if (result.error) result.error = scrubErrorMessage(result.error, policy);
+      }
 
       if (result.error) {
         dbg('chartQuery', 'error:', result.error);

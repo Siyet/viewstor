@@ -279,6 +279,7 @@
       folderId: folderId.value || '',
       scope: scopeEl.value,
       safeMode: $('safeMode').value,
+      agentAccess: $('agentAccess').value,
       agentWriteApproval: $('agentWriteApproval').value,
       proxyType: isKafka ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
@@ -377,6 +378,7 @@
           folderId.value = c.folderId || '';
           scopeEl.value = c.scope || 'user';
           $('safeMode').value = c.safeMode || '';
+          $('agentAccess').value = c.agentAccess || '';
           $('agentWriteApproval').value = c.agentWriteApproval || '';
           updateScopeHint();
           $('agentAnonymization').value = c.agentAnonymization || '';

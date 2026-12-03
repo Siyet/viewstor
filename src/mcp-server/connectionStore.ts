@@ -1,7 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ConnectionConfig, ConnectionFolder, StandaloneMcpSettings } from '../types/connection';
+import { AgentAccessMode, ConnectionConfig, ConnectionFolder, StandaloneMcpSettings } from '../types/connection';
+import { agentAccessError, isAgentOpAllowed, parseAgentAccess, resolveAgentAccess, type AgentOp } from '../mcp/agentAccess';
 import { DatabaseDriver } from '../types/driver';
 import { createDriver } from '../drivers';
 import { AnonymizationPolicy, resolveAnonymizationPolicy } from '../mcp/anonymizer';
@@ -9,6 +10,10 @@ import { AnonymizationPolicy, resolveAnonymizationPolicy } from '../mcp/anonymiz
 const USER_CONFIG_DIR = path.join(os.homedir(), '.viewstor');
 const USER_CONFIG_FILE = path.join(USER_CONFIG_DIR, 'connections.json');
 const PROJECT_CONFIG_FILE = '.vscode/viewstor.json';
+type FileSnapshot = fs.BigIntStats | null | undefined;
+const statOptions = { bigint: true, throwIfNoEntry: false } as const;
+
+export const reloadAccessRequired = { error: 'Connection settings changed. Reload connections and try again.', kind: 'reload_required' };
 
 interface ConfigData {
   connections: ConnectionConfig[];
@@ -25,35 +30,48 @@ export class ConnectionStore {
   private dbDriverLocks = new Map<string, Promise<DatabaseDriver>>();
   private settings: StandaloneMcpSettings = {};
   private generation = 0;
-  private userConfigSnapshot: fs.BigIntStats | undefined;
+  private listingVersion = 0;
+  private listDependsOnProject = false;
+
+  get versionOfConnectionList(): number {
+    return this.listingVersion;
+  }
+  private userConfigSnapshot: FileSnapshot;
+  private projectConfigSnapshot: FileSnapshot;
+  private readonly projectFile = path.join(process.cwd(), PROJECT_CONFIG_FILE);
+  private defaultAgentAccess: AgentAccessMode = 'full';
 
   constructor() {
     this.reload();
   }
 
   reload() {
+    this.listingVersion++;
     this.connections.clear();
     this.folders.clear();
     this.settings = {};
-    this.userConfigSnapshot = undefined;
-    // Load user-level config
-    this.loadFile(USER_CONFIG_FILE, 'user');
-
-    // Load project-level config
-    const projectFile = path.join(process.cwd(), PROJECT_CONFIG_FILE);
-    this.loadFile(projectFile, 'project');
+    this.userConfigSnapshot = this.loadFile(USER_CONFIG_FILE, 'user');
+    this.projectConfigSnapshot = this.loadFile(this.projectFile, 'project');
+    this.listDependsOnProject = this.getAll().some(config => !isPersonalWithoutFolder(config));
+    const value = this.settings.defaultAgentAccess;
+    this.defaultAgentAccess = value === undefined ? 'full' : parseAgentAccess(value);
   }
 
   getSettings(): StandaloneMcpSettings {
     return this.settings;
   }
 
-  private loadFile(filePath: string, scope: 'user' | 'project') {
+  private loadFile(filePath: string, scope: 'user' | 'project'): FileSnapshot {
     try {
-      if (!fs.existsSync(filePath)) return;
-      const before = scope === 'user' ? fs.statSync(filePath, { bigint: true }) : undefined;
-      const raw = fs.readFileSync(filePath, 'utf8');
-      const data: ConfigData = JSON.parse(raw);
+      const before = fs.statSync(filePath, statOptions);
+      if (!before) return null;
+      const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!isRecord(parsed) || !validEntries(parsed.connections) || !validEntries(parsed.folders) ||
+          (scope === 'user' && parsed.settings !== undefined && !isRecord(parsed.settings))) return undefined;
+      const data = parsed as ConfigData;
+      const after = fs.statSync(filePath, { bigint: true });
+      if (!sameFileVersion(before, after)) return undefined;
+
       for (const config of data.connections || []) {
         config.scope = scope;
         if (!this.connections.has(config.id)) this.connections.set(config.id, config);
@@ -62,26 +80,52 @@ export class ConnectionStore {
         folder.scope = scope;
         if (!this.folders.has(folder.id)) this.folders.set(folder.id, folder);
       }
-      // Security settings are user-owned: a project file must never be able to
-      // override an `off` / `restricted` policy chosen in the user config.
-      if (scope === 'user') {
-        if (data.settings) this.settings = { ...data.settings };
-        const after = fs.statSync(filePath, { bigint: true });
-        if (before && sameFileVersion(before, after)) this.userConfigSnapshot = after;
-      }
+      if (scope === 'user' && data.settings) this.settings = { ...data.settings };
+      return after;
     } catch {
-      // File doesn't exist or invalid JSON — skip silently
+      return undefined;
     }
   }
 
-  /** Check a persisted write permission against the profile loaded by this process. */
+  /** Writes still require a readable user file with explicit authorization. */
   isUserConfigCurrent(): boolean {
-    if (this.userConfigSnapshot === undefined) return false;
-    try {
-      return sameFileVersion(this.userConfigSnapshot, fs.statSync(USER_CONFIG_FILE, { bigint: true }));
-    } catch {
-      return false;
-    }
+    return !!this.userConfigSnapshot && isFileCurrent(USER_CONFIG_FILE, this.userConfigSnapshot);
+  }
+
+  isAccessConfigCurrent(): boolean {
+    return isFileCurrent(USER_CONFIG_FILE, this.userConfigSnapshot) &&
+      isFileCurrent(this.projectFile, this.projectConfigSnapshot);
+  }
+
+  isListAccessCurrent(): boolean {
+    return this.isScopedAccessCurrent(this.listDependsOnProject);
+  }
+
+  isConnectionAccessCurrent(config: ConnectionConfig | undefined): boolean {
+    return this.isScopedAccessCurrent(!config || !isPersonalWithoutFolder(config));
+  }
+
+  private isScopedAccessCurrent(dependsOnProject: boolean): boolean {
+    // A personal connection without folder ancestry takes policy only from its user file.
+    // Changes to a project are seen when it is explicitly reloaded.
+    return this.projectConfigSnapshot !== undefined &&
+      (dependsOnProject ? this.isAccessConfigCurrent() : isFileCurrent(USER_CONFIG_FILE, this.userConfigSnapshot));
+  }
+
+  getAgentAccess(id: string) {
+    const config = this.connections.get(id);
+    return config ? resolveAgentAccess(config, fid => this.folders.get(fid), this.defaultAgentAccess) : 'none';
+  }
+
+  getAgentAccessError(id: string, operation: AgentOp) {
+    return agentAccessError(this.getAgentAccess(id), operation);
+  }
+
+  getVisibleConnections() {
+    return this.getAll().flatMap(config => {
+      const access = this.getAgentAccess(config.id);
+      return isAgentOpAllowed(access, 'list') ? [{ config, access }] : [];
+    });
   }
 
   getFolder(id: string): ConnectionFolder | undefined {
@@ -122,6 +166,7 @@ export class ConnectionStore {
       throw new Error('Connection changed while connecting. Submit the query again.');
     }
     this.drivers.set(id, driver);
+    this.listingVersion++;
     return driver;
   }
 
@@ -177,7 +222,10 @@ export class ConnectionStore {
 
   async add(config: ConnectionConfig): Promise<void> {
     const project = config.scope === 'project';
-    const targetFile = project ? path.join(process.cwd(), PROJECT_CONFIG_FILE) : USER_CONFIG_FILE;
+    const targetFile = project ? this.projectFile : USER_CONFIG_FILE;
+    const snapshot = project ? this.projectConfigSnapshot : this.userConfigSnapshot;
+    const before = fs.statSync(targetFile, statOptions) ?? null;
+    const updateSnapshot = isFileCurrent(targetFile, snapshot);
 
     // The process may have been running while VS Code or another MCP client changed
     // the file. Merge into a fresh snapshot instead of serializing our stale Map.
@@ -204,14 +252,26 @@ export class ConnectionStore {
       persisted,
     ];
 
+    if (!isFileCurrent(targetFile, before)) throw new Error('Connection file changed before saving. Reload connections and try again.');
     fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-    fs.writeFileSync(targetFile, JSON.stringify(existing, null, 2), 'utf8');
+    const serialized = JSON.stringify(existing, null, 2);
+    fs.writeFileSync(targetFile, serialized, 'utf8');
     // A failed write must not expose a connection that was never persisted.
     this.connections.set(config.id, config);
+    this.listingVersion++;
+    if (!isPersonalWithoutFolder(config)) this.listDependsOnProject = true;
+    if (updateSnapshot) {
+      const next = fs.statSync(targetFile, statOptions);
+      const stable = next && fs.readFileSync(targetFile, 'utf8') === serialized &&
+        isFileCurrent(targetFile, next) ? next : undefined;
+      if (project) this.projectConfigSnapshot = stable;
+      else this.userConfigSnapshot = stable;
+    }
   }
 
   async disconnectAll() {
     this.generation++;
+    this.listingVersion++;
     const drivers = [...this.drivers.values(), ...this.dbDrivers.values()];
     this.drivers.clear();
     this.dbDrivers.clear();
@@ -222,4 +282,28 @@ export class ConnectionStore {
 
 function sameFileVersion(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function isFileCurrent(file: string, snapshot: FileSnapshot): boolean {
+  if (snapshot === undefined) return false;
+  try {
+    const current = fs.statSync(file, statOptions);
+    if (!current || !snapshot) return !current && snapshot === null;
+    return sameFileVersion(current, snapshot);
+  } catch {
+    return false;
+  }
+}
+
+function isPersonalWithoutFolder(config: ConnectionConfig): boolean {
+  return config.scope === 'user' && !config.folderId;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validEntries(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) &&
+    value.every(entry => isRecord(entry) && typeof entry.id === 'string'));
 }

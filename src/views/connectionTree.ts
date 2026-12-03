@@ -248,7 +248,10 @@ export class ConnectionTreeProvider implements vscode.TreeDataProvider<Connectio
     const hostDesc = connected
       ? (config.type === 'sqlite' ? (config.database || ':memory:') : describeEndpoint(config))
       : '';
-    item.description = config.agentCreated ? (hostDesc ? `${hostDesc} · agent` : 'agent') : hostDesc;
+    const access = this.connectionManager.getAgentAccess(config.id);
+    const accessBadge = access === 'full' ? '' : access === 'none' ? '[AI: none]' : '[AI: schema]';
+    item.description = [accessBadge, hostDesc, config.agentCreated ? 'agent' : ''].filter(Boolean).join(' · ');
+    if (accessBadge) item.tooltip = [config.name, `AI agent access: ${access}`, hostDesc].filter(Boolean).join(' · ');
     item.command = { command: 'viewstor._noop', title: '' };
     return item;
   }
