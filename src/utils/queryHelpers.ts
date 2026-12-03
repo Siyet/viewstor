@@ -297,8 +297,12 @@ function pgArrayLiteral(arr: unknown[]): string {
 }
 
 /** Escape a value for SQL, respecting column type */
-export function sqlValue(val: unknown, dataType?: string): string {
+export function sqlValue(val: unknown, dataType?: string, dbType?: string): string {
   if (val === null || val === undefined) return 'NULL';
+  if (dbType === 'mssql') {
+    if (typeof val === 'boolean') return val ? '1' : '0';
+    if (typeof val === 'string') return 'N\'' + val.replace(/'/g, '\'\'') + '\'';
+  }
   // PostgreSQL arrays: dataType starts with _ (e.g. _text, _int4) or contains []
   if (Array.isArray(val)) {
     const str = pgArrayLiteral(val);
@@ -334,16 +338,17 @@ export function buildUpdateSql(
   schema: string | undefined,
   pkColumns: string[],
   edit: RowEdit,
+  dbType?: string,
 ): string {
   const setClauses = Object.entries(edit.changes)
     .map(([col, val]) => {
       const colType = edit.columnTypes?.[col];
-      const cast = colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
-      return `${quoteIdentifier(col)} = ${sqlValue(val, colType)}${cast}`;
+      const cast = dbType !== 'mssql' && colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
+      return `${quoteIdentifier(col)} = ${sqlValue(val, colType, dbType)}${cast}`;
     })
     .join(', ');
   const whereClauses = pkColumns
-    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(edit.pkValues[pk], edit.pkTypes?.[pk])}`)
+    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(edit.pkValues[pk], edit.pkTypes?.[pk], dbType)}`)
     .join(' AND ');
   return `UPDATE ${quoteTable(tableName, schema)} SET ${setClauses} WHERE ${whereClauses}`;
 }
@@ -355,9 +360,10 @@ export function buildDeleteSql(
   pkColumns: string[],
   pkValues: Record<string, unknown>,
   pkTypes?: Record<string, string>,
+  dbType?: string,
 ): string {
   const whereClauses = pkColumns
-    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(pkValues[pk], pkTypes?.[pk])}`)
+    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(pkValues[pk], pkTypes?.[pk], dbType)}`)
     .join(' AND ');
   return `DELETE FROM ${quoteTable(tableName, schema)} WHERE ${whereClauses}`;
 }
@@ -367,8 +373,13 @@ export function buildInsertDefaultSql(
   tableName: string,
   schema: string | undefined,
   columnNames: string[],
+  dbType?: string,
 ): string {
-  return `INSERT INTO ${quoteTable(tableName, schema)} (${columnNames.map(c => quoteIdentifier(c)).join(', ')}) VALUES (${columnNames.map(() => 'DEFAULT').join(', ')}) RETURNING *`;
+  const table = quoteTable(tableName, schema);
+  if (dbType === 'mssql') return `INSERT INTO ${table} DEFAULT VALUES`;
+  const cols = columnNames.map(c => quoteIdentifier(c)).join(', ');
+  const vals = columnNames.map(() => 'DEFAULT').join(', ');
+  return `INSERT INTO ${table} (${cols}) VALUES (${vals}) RETURNING *`;
 }
 
 /** Build INSERT with explicit values (for inline row editing). __DEFAULT__ → DEFAULT keyword. */
@@ -377,14 +388,19 @@ export function buildInsertRowSql(
   schema: string | undefined,
   values: Record<string, unknown>,
   columnTypes: Record<string, string>,
+  dbType?: string,
 ): string {
-  const colNames = Object.keys(values);
+  const table = quoteTable(tableName, schema);
+  const colNames = Object.keys(values).filter(col => dbType !== 'mssql' || values[col] !== '__DEFAULT__');
+  if (dbType === 'mssql' && colNames.length === 0) return `INSERT INTO ${table} DEFAULT VALUES`;
   const sqlValues = colNames.map(col => {
     const val = values[col];
     if (val === '__DEFAULT__') return 'DEFAULT';
-    return sqlValue(val, columnTypes[col]);
+    return sqlValue(val, columnTypes[col], dbType);
   });
-  return `INSERT INTO ${quoteTable(tableName, schema)} (${colNames.map(c => quoteIdentifier(c)).join(', ')}) VALUES (${sqlValues.join(', ')}) RETURNING *`;
+  const cols = colNames.map(c => quoteIdentifier(c)).join(', ');
+  const returning = dbType === 'mssql' ? '' : ' RETURNING *';
+  return `INSERT INTO ${table} (${cols}) VALUES (${sqlValues.join(', ')})${returning}`;
 }
 
 export interface StatementRange {

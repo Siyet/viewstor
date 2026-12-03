@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { splitCustomQueryLimit, isReadOnlyQuery } from '../utils/queryHelpers';
+import { splitCustomQueryLimit, isReadOnlyQuery, buildInsertDefaultSql, buildInsertRowSql } from '../utils/queryHelpers';
 
 describe('splitCustomQueryLimit', () => {
   it('returns query unchanged when no LIMIT present', () => {
@@ -259,5 +259,31 @@ describe('isReadOnlyQuery — false-positive avoidance (literals/identifiers)', 
     expect(isReadOnlyQuery('SELECT \'U&"\\0073et_config"(\' AS label')).toBe(true);
     expect(isReadOnlyQuery('SELECT 1 /* U&"nextval"( */')).toBe(true);
     expect(isReadOnlyQuery('SELECT $body$U&"nextval"($body$')).toBe(true);
+  });
+});
+
+describe('buildInsertDefaultSql', () => {
+  it('uses RETURNING * for non-MSSQL', () => {
+    const sql = buildInsertDefaultSql('users', 'public', ['name', 'email']);
+    expect(sql).toContain('RETURNING *');
+    expect(sql).not.toContain('OUTPUT');
+  });
+
+  it('uses DEFAULT VALUES for MSSQL, leaving generated columns to the engine', () => {
+    expect(buildInsertDefaultSql('items', 'dbo', ['id', 'label'], 'mssql'))
+      .toBe('INSERT INTO dbo.items DEFAULT VALUES');
+  });
+});
+
+describe('buildInsertRowSql', () => {
+  it('uses RETURNING * for non-MSSQL', () => {
+    const sql = buildInsertRowSql('users', 'public', { name: 'Alice' }, { name: 'text' });
+    expect(sql).toContain('RETURNING *');
+    expect(sql).not.toContain('OUTPUT');
+  });
+
+  it('preserves Unicode without requesting an OUTPUT recordset on MSSQL', () => {
+    expect(buildInsertRowSql('items', 'dbo', { id: '__DEFAULT__', label: '汉\'字' }, {}, 'mssql'))
+      .toBe('INSERT INTO dbo.items (label) VALUES (N\'汉\'\'字\')');
   });
 });

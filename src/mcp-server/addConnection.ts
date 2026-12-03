@@ -14,12 +14,12 @@ export interface ToolDef {
 
 export const ADD_CONNECTION_TOOL: ToolDef = {
   name: 'add_connection',
-  description: 'Add a new database connection. Restricted mode supports PostgreSQL, ClickHouse, Kafka, and file-backed SQLite; Redis and in-memory/temporary SQLite require unrestricted mode. For SQLite set database="/path/to/file.db" (or ":memory:" in unrestricted mode); host and port are ignored.',
+  description: 'Add a new database connection. Restricted mode supports PostgreSQL, ClickHouse, Kafka, and file-backed SQLite; SQL Server, Redis and in-memory/temporary SQLite require unrestricted mode. For SQLite set database="/path/to/file.db" (or ":memory:" in unrestricted mode); host and port are ignored.',
   inputSchema: {
     type: 'object',
     properties: {
       name: { type: 'string', description: 'Display name' },
-      type: { type: 'string', enum: ['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka'], description: 'Database type' },
+      type: { type: 'string', enum: ['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka', 'mssql'], description: 'Database type' },
       host: { type: 'string', description: 'Host (ignored for SQLite)' },
       port: { type: 'number', description: 'Port (ignored for SQLite)' },
       username: { type: 'string', description: 'Username' },
@@ -140,6 +140,9 @@ export async function handleAddConnection(store: ConnectionStore, args: unknown)
   let input: AddConnectionInput;
   try {
     input = parseAddConnectionInput(args);
+    if (mode === 'restricted' && input.type === 'mssql') {
+      throw new Error('Adding SQL Server connections requires unrestricted mode.');
+    }
     if (mode === 'restricted' && input.type === 'redis') {
       throw new Error('Redis is not supported in restricted mode because read-only command enforcement is unavailable.');
     }
@@ -196,8 +199,8 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
   if (typeof value.name !== 'string' || !value.name.trim()) {
     throw new Error('name must be a non-empty string');
   }
-  if (!['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka'].includes(String(value.type))) {
-    throw new Error('type must be postgresql, redis, clickhouse, sqlite, or kafka');
+  if (!['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka', 'mssql'].includes(String(value.type))) {
+    throw new Error('type must be postgresql, redis, clickhouse, sqlite, kafka, or mssql');
   }
   for (const key of ['username', 'password', 'database'] as const) {
     if (value[key] !== undefined && typeof value[key] !== 'string') {

@@ -75,9 +75,16 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
         const result = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Exporting {0}...', tableName), cancellable: false },
           () => customQuery
-            ? driver.execute(customQuery.replace(/LIMIT\s+\d+/i, 'LIMIT 100000'))
+            ? (driver.exportQuery
+              ? driver.exportQuery(customQuery, 100000)
+              : driver.execute(customQuery.replace(/LIMIT\s+\d+/i, 'LIMIT 100000')))
             : driver.getTableData(tableName, schema, 100000, 0, orderBy),
         );
+
+        if (result.error) throw new Error(result.error);
+        if (result.truncated) {
+          void vscode.window.showWarningMessage(vscode.l10n.t('The export includes only the first {0} rows.', result.rows.length));
+        }
 
         const formatLabels: Record<string, string> = {
           csv: 'CSV', tsv: 'TSV', 'csv-semicolon': 'CSV (semicolon)', json: 'JSON', markdown: 'Markdown Table',

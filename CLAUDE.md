@@ -4,7 +4,7 @@ Guidance for Claude Code when working with this repository.
 
 ## What is Viewstor
 
-VS Code extension for database management. Supports PostgreSQL, Redis, ClickHouse, SQLite. Free, open-source (AGPL-3.0) alternative to DBeaver/DataGrip. Follows [ZeroVer](https://0ver.org) — version 0.x until API is stable.
+VS Code extension for database management. Supports PostgreSQL, Redis, ClickHouse, SQLite, SQL Server. Free, open-source (AGPL-3.0) alternative to DBeaver/DataGrip. Follows [ZeroVer](https://0ver.org) — version 0.x until API is stable.
 
 ## Commands
 
@@ -34,7 +34,7 @@ Required methods: `connect`, `disconnect`, `ping`, `execute`, `getSchema`, `getT
 Optional: `getTableRowCount`, `getEstimatedRowCount` (pg_class.reltuples / system.tables), `getDDL`, `cancelQuery` (PG: pg_cancel_backend, CH: AbortController), `getCompletions` (structured: table/view/column/schema with parent), `getIndexedColumns` (pg_index query), `getTableObjects` (indexes, constraints, triggers, sequences — used by data diff), `getTableStatistics` (row count, sizes, vacuum info, scan counters — used by stats diff tab; PG uses `pg_table_size`/`pg_indexes_size` + `pg_stat_user_tables`, CH uses `system.tables` + `system.parts`, SQLite uses `COUNT(*)` + optional `dbstat` vtable, Redis uses `MEMORY USAGE` + type-specific cardinality commands). All four drivers emit the normalized presence contract `COMMON_STAT_KEYS` (`row_count`, `total_size`, `last_modified`), with unavailable values as `null`; cross-type comparison still requires the separate semantic allowlist because storage metrics differ between engines.
 Optional: `getForeignKeys` returns schema-qualified source/target tables and ordered column pairs for ER diagrams. PostgreSQL uses `information_schema.referential_constraints` + paired `key_column_usage`; SQLite groups `PRAGMA foreign_key_list()` rows by FK id.
 
-Drivers: `postgres.ts` (pg), `redis.ts` (ioredis), `clickhouse.ts` (@clickhouse/client), `sqlite.ts` (better-sqlite3), `kafka.ts` (kafkajs).
+Drivers: `postgres.ts` (pg), `redis.ts` (ioredis), `clickhouse.ts` (@clickhouse/client), `sqlite.ts` (better-sqlite3), `kafka.ts` (kafkajs), `mssql.ts` (mssql/tedious).
 
 Kafka topics are message streams. The driver loads KafkaJS at connection time and supports multiple bootstrap brokers, TLS, SASL PLAIN, and SASL SCRAM. The schema tree groups topics and consumer groups. Topic browsing uses a bounded offset window per partition, reads a snapshot, and leaves offsets uncommitted. The command parser handles LIST, DESCRIBE, CONSUME, and PRODUCE. The shared MCP gate treats PRODUCE as a data write and opens topic snapshots as read-only results. User-scoped connections retain authentication settings across restarts.
 

@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <b>PostgreSQL + Redis + ClickHouse + SQLite + Kafka in one extension.<br>Free. Open source. No paywalls.</b>
+  <b>PostgreSQL + Redis + ClickHouse + SQLite + Kafka + SQL Server in one extension.<br>Free. Open source. No paywalls.</b>
 </p>
 
 ---
@@ -24,13 +24,13 @@
 
 Database extensions for VS Code are either locked to one database, or freemium with crippled free tiers (limited connections, no export, closed source). Switching between DBeaver and VS Code breaks flow. DataGrip costs money.
 
-Viewstor is a free, open-source extension that covers PostgreSQL, Redis, ClickHouse, SQLite, and Apache Kafka in a single tool — with features you won't find elsewhere:
+Viewstor is a free, open-source extension that covers PostgreSQL, Redis, ClickHouse, SQLite, Apache Kafka, and SQL Server in a single tool — with features you won't find elsewhere:
 
 | | Viewstor | Database Client | SQLTools | DBCode |
 |---|---|---|---|---|
 | **Price** | Free forever | Freemium | Free | Freemium |
 | **Open source** | AGPL-3.0 | Closed (since v4.7) | MIT | Closed |
-| **PG + Redis + CH + SQLite + Kafka** | All free | Free tier limits | No Redis / no Kafka | Redis/CH paid |
+| **PG + Redis + CH + SQLite + Kafka + SQL Server** | All free | Free tier limits | No Redis / no Kafka | Redis/CH paid |
 | **Safe mode** | Block / Warn / Off | No | No | No |
 | **Copilot Chat participant** | `@viewstor` | No | No | No |
 | **MCP for AI agents** | Built-in, free | No | No | Paid tier |
@@ -76,7 +76,7 @@ Production databases deserve guardrails. Safe mode runs `EXPLAIN` before every `
 | **Warn** | Warning with "Run Anyway" / "See EXPLAIN" / "Cancel" |
 | **Off** | No checks |
 
-Supports PostgreSQL (`Seq Scan`), SQLite (`SCAN TABLE` via `EXPLAIN QUERY PLAN`), and ClickHouse. Set globally in settings or per connection. Auto-adds `LIMIT` to SELECTs that don't have one.
+Supports PostgreSQL (`Seq Scan`), SQLite (`SCAN TABLE` via `EXPLAIN QUERY PLAN`), ClickHouse, and SQL Server (estimated plans via `SET SHOWPLAN_TEXT ON`). Set globally in settings or per connection. Viewstor preserves SQL Server statements as entered. Add `TOP` or `OFFSET/FETCH` in T-SQL when you want a bounded result.
 
 ### Read-only Mode
 
@@ -311,6 +311,11 @@ All shortcuts use physical key codes — work on any keyboard layout.
 | ClickHouse | HTTP | [@clickhouse/client](https://www.npmjs.com/package/@clickhouse/client) |
 | SQLite | File | [better-sqlite3](https://www.npmjs.com/package/better-sqlite3) |
 | Apache Kafka | TCP | [kafkajs](https://www.npmjs.com/package/kafkajs) |
+| SQL Server | TDS | [mssql](https://www.npmjs.com/package/mssql) (wraps tedious) |
+
+SQL Server connections use SQL authentication with a host and TCP port. Use SQL Server 2022 or later for preset chart time buckets. The table browser pages ordinary table reads using `OFFSET/FETCH`. When you enter custom T-SQL in its SQL bar, Viewstor runs the statement as written and displays a single result page.
+
+The SQL Server E2E suite uses a disposable local SQL Server 2022 instance. Set `VIEWSTOR_MSSQL_TEST_PASSWORD` to its `sa` password and `VIEWSTOR_MSSQL_TEST_PORT` if the instance uses a port other than 1433. Tests create and drop a dedicated schema in `tempdb`.
 
 ## Development
 
@@ -341,7 +346,7 @@ npm run package      # .vsix package
 |---|---|---|
 | Unit tests | [vitest](https://vitest.dev/) | Pure logic: diff engine, chart transforms, query helpers, export/import, ConnectionManager, driver contracts, workflows |
 | VS Code tests | Mocha + `@vscode/test-cli` | Extension activation, command registration, CodeLens, query editor |
-| E2E tests | vitest + [testcontainers](https://www.npmjs.com/package/testcontainers) | Real PG/Redis/CH/SQLite drivers (Docker required, auto-skipped otherwise) |
+| E2E tests | vitest + [testcontainers](https://www.npmjs.com/package/testcontainers) | Real PostgreSQL, Redis, ClickHouse, SQLite, Kafka, and SQL Server drivers. Docker-backed suites skip when Docker is unavailable. |
 
 ### CI/CD
 
