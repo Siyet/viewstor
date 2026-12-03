@@ -206,6 +206,7 @@ export function buildAggregationQuery(
   databaseType?: string,
   limit?: number,
   sourceQuery?: string,
+  options?: { asDerivedTable?: boolean },
 ): string {
   const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
   // ClickHouse can resolve an unqualified input name to the SELECT alias.
@@ -270,7 +271,10 @@ export function buildAggregationQuery(
     sql += ` GROUP BY ${groupParts.join(', ')}`;
   }
 
-  sql += ` ORDER BY ${xExpr}`;
+  // SQL Server permits ORDER BY inside a derived table when it selects a TOP subset.
+  if (!options?.asDerivedTable || databaseType !== 'mssql' || topClause) {
+    sql += ` ORDER BY ${xExpr}`;
+  }
   if (limit && databaseType !== 'mssql') sql += ` LIMIT ${limit}`;
 
   return sql;

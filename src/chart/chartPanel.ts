@@ -75,6 +75,7 @@ export interface ChartState {
   sourceColumns?: QueryColumn[];
   serverColumns?: QueryColumn[];
   serverQuery?: string;
+  serverQueryForTimeSeries?: string;
   grafanaExportId?: number;
   grafanaExport?: { config: ChartConfig; json: string; pushing?: boolean };
 }
@@ -124,6 +125,7 @@ export class ChartPanelManager {
       state.panel.reveal();
       state.opts = opts || {};
       state.serverQuery = undefined;
+      state.serverQueryForTimeSeries = undefined;
       state.serverColumns = undefined;
       state.sourceColumns = result.columns;
       state.grafanaExportId = undefined;
@@ -296,7 +298,9 @@ export class ChartPanelManager {
 
           const { tableName, schema, query, connectionId, databaseName, databaseType } = state.opts;
           const { axis, aggregation } = msg.config;
-          const selectedQuery = (msg.serverMode ? state.serverQuery : query)?.trim();
+          const timeSeries = msg.config.chartType === 'line' && hasGrafanaDatasource(databaseType);
+          const serverQuery = timeSeries ? state.serverQueryForTimeSeries ?? state.serverQuery : state.serverQuery;
+          const selectedQuery = (msg.serverMode ? serverQuery : query)?.trim();
           let exportQuery = selectedQuery;
           let exportAxis = axis;
           const aggregationMode = pickChartQueryType(msg.config) === 'aggregation';
@@ -321,9 +325,10 @@ export class ChartPanelManager {
             exportQuery = buildAggregationQuery(
               tableName || '', schema, axis.xColumn, axis.yColumns, aggregation.function,
               axis.groupByColumn, aggregation, databaseType, undefined, selectedQuery ? sql : undefined,
+              { asDerivedTable: timeSeries },
             );
           }
-          if (msg.config.chartType === 'line' && hasGrafanaDatasource(databaseType)) {
+          if (timeSeries) {
             const columns = (msg.serverMode ? state.serverColumns : state.sourceColumns) ?? state.columns;
             const x = columns.find((column) => column.name === axis?.xColumn);
             if (!axis || (axis.xColumn !== 'time' && !(aggregationMode && aggregation.timeBucketPreset)
@@ -511,6 +516,7 @@ export class ChartPanelManager {
 
     try {
       let sql: string;
+      let sqlForTimeSeries: string | undefined;
       if (msg.queryType === 'fullData') {
         // Keep all columns available to the chart sidebar after switching to Full Data.
         sql = buildFullDataQuery(state.opts.tableName || '', state.opts.schema, []);
@@ -522,7 +528,7 @@ export class ChartPanelManager {
           // queryActive reset is handled by the finally block.
           return;
         }
-        sql = buildAggregationQuery(
+        const aggregationArgs = [
           state.opts.tableName || '',
           state.opts.schema,
           axis.xColumn,
@@ -531,7 +537,11 @@ export class ChartPanelManager {
           axis.groupByColumn,
           msg.config.aggregation,
           state.opts.databaseType,
-        );
+        ] as const;
+        sql = buildAggregationQuery(...aggregationArgs);
+        if (state.opts.databaseType === 'mssql') {
+          sqlForTimeSeries = buildAggregationQuery(...aggregationArgs, undefined, undefined, { asDerivedTable: true });
+        }
       }
 
       dbg('chartQuery', 'SQL:', sql);
@@ -571,6 +581,7 @@ export class ChartPanelManager {
       }
 
       state.serverQuery = sql;
+      state.serverQueryForTimeSeries = sqlForTimeSeries;
       state.serverColumns = result.columns;
       state.columns = result.columns;
       state.rows = result.rows;
