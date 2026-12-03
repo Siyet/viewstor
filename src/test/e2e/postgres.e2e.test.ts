@@ -142,7 +142,7 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
         ANALYZE stats_partition_leaf;
       `);
       expect(setup.error).toBeUndefined();
-      const size = await driver.execute("SELECT pg_table_size('stats_partition_leaf') AS bytes");
+      const size = await driver.execute('SELECT pg_table_size(\'stats_partition_leaf\') AS bytes');
       const stats = await driver.getDatabaseStatistics({ topTablesLimit: 40, hiddenSchemasByDatabase: { pilot_pg: ['stats_hidden'] } });
       expect(stats.databaseName).toBe('pilot_pg');
       expect(stats.topTables.find(table => table.name === 'stats_partition_root')).toMatchObject({

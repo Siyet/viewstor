@@ -490,7 +490,7 @@ export class SqliteDriver implements DatabaseDriver {
     }
 
     let estimates = new Map<string, number>();
-    if (db.prepare("SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'").get()) {
+    if (db.prepare('SELECT name FROM sqlite_schema WHERE name = \'sqlite_stat1\'').get()) {
       const rows = db.prepare(
         `SELECT s.tbl, s.stat FROM sqlite_stat1 s
          WHERE s.tbl IN (SELECT value FROM json_each(?))
