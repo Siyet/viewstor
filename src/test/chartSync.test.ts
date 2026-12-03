@@ -10,7 +10,7 @@ vi.mock('vscode', () => ({
       webview: {
         html: '',
         asWebviewUri: (uri: unknown) => uri,
-        onDidReceiveMessage: () => ({ dispose: () => {} }),
+        onDidReceiveMessage: vi.fn(() => ({ dispose: () => {} })),
         postMessage: vi.fn(),
       },
       onDidDispose: () => ({ dispose: () => {} }),
@@ -19,6 +19,7 @@ vi.mock('vscode', () => ({
     }),
     withProgress: async (_opts: unknown, task: () => Promise<unknown>) => task(),
     showSaveDialog: async () => undefined,
+    showInputBox: async () => 'Measurements',
     showWarningMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     showErrorMessage: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock('vscode', () => ({
     joinPath: (...parts: unknown[]) => parts.join('/'),
   },
   workspace: {
-    getConfiguration: () => ({ get: () => '' }),
+    getConfiguration: () => ({ get: () => '', inspect: () => undefined }),
     fs: { writeFile: async () => {} },
   },
   env: { clipboard: { writeText: async () => {} } },
@@ -47,6 +48,8 @@ vi.mock('vscode', () => ({
 
 import { ChartPanelManager } from '../chart/chartPanel';
 import { QueryColumn } from '../types/query';
+import type { GrafanaDashboard } from '../chart/grafanaExport';
+import type { ConnectionManager } from '../connections/connectionManager';
 
 function createMockContext() {
   return {
@@ -61,6 +64,53 @@ describe('ChartPanelManager', () => {
 
   beforeEach(() => {
     manager = new ChartPanelManager(createMockContext());
+  });
+
+  describe('Grafana export of a SQL Server line chart', () => {
+    const result = {
+      columns: [{ name: 'stamp', dataType: 'datetime2' }, { name: 'value', dataType: 'int' }],
+      rows: [],
+      rowCount: 0,
+      executionTimeMs: 0,
+    };
+    const config = {
+      chartType: 'line',
+      axis: { xColumn: 'stamp', yColumns: ['value'] },
+      aggregation: { function: 'sum' },
+    };
+
+    it.each([
+      { serverMode: false, query: undefined },
+      { serverMode: false, query: 'SELECT TOP (10) stamp, value FROM dbo.measurements ORDER BY value DESC' },
+      { serverMode: false, query: 'SELECT stamp, value FROM dbo.measurements ORDER BY value DESC OFFSET 1 ROWS FETCH NEXT 10 ROWS ONLY' },
+      { serverMode: true, query: undefined },
+    ])('sorts only the outer time series in $serverMode server mode, source: $query', async ({ serverMode, query }) => {
+      const execute = vi.fn(async () => result);
+      manager.setConnectionManager({ getDriver: () => ({ execute }) } as unknown as ConnectionManager);
+      manager.show(result, 'Measurements', {
+        tableName: 'measurements', schema: 'dbo', connectionId: 'fixture', databaseType: 'mssql', query,
+      });
+      const { webview } = manager.getChartStatesForTesting()[0].panel;
+      const receive = vi.mocked(webview.onDidReceiveMessage).mock.calls[0][0];
+      if (serverMode) {
+        await receive({ type: 'executeChartQuery', queryType: 'aggregation', config });
+        expect(execute).toHaveBeenCalledWith(expect.stringMatching(/ORDER BY "stamp"$/));
+      }
+
+      await receive({ type: 'exportGrafana', config, serverMode });
+
+      const exported = vi.mocked(webview.postMessage).mock.calls
+        .map(([message]) => message).find(message => message.type === 'showGrafanaJson');
+      expect(exported).toBeDefined();
+      const dashboard: GrafanaDashboard = JSON.parse(exported.json);
+      const target = dashboard.panels[0].targets[0];
+      const source = query ? `(\n${query}\n) AS "chart_source"` : '"dbo"."measurements"';
+      expect(target).toMatchObject({
+        datasource: { type: 'mssql' },
+        format: 'time_series',
+        rawSql: `SELECT stamp AS "time", value FROM (\nSELECT "stamp" AS "stamp", SUM("value") AS "value" FROM ${source} GROUP BY "stamp"\n) AS "chart_data" ORDER BY "time"`,
+      });
+    });
   });
 
   describe('show()', () => {
@@ -199,10 +249,6 @@ describe('buildAggregationQuery — real-world scenarios', () => {
 // ============================================================
 // ResultPanel chart notifier
 // ============================================================
-
-vi.mock('../utils/queryHelpers', () => ({
-  quoteIdentifier: (name: string) => `"${name}"`,
-}));
 
 import { ResultPanelManager } from '../views/resultPanel';
 
