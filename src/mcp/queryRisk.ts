@@ -296,6 +296,8 @@ const KIND_SEVERITY: Record<QueryRiskKind, number> = {
  * input is always treated as dangerous.
  */
 export function classifyQuery(sql: string): QueryRisk {
+  if (!sql.includes(';')) return classifyStatement(sql);
+
   const statements = splitStatements(sql);
   if (statements.length === 0) return { kind: 'unknown' };
   let worst: QueryRisk = classifyStatement(statements[0]);
@@ -328,9 +330,9 @@ export function classifyAgentQuery(type: ConnectionConfig['type'], query: string
     return verb && REDIS_READ_COMMANDS.has(verb) ? { kind: 'read', verb } : { kind: 'unknown' };
   }
 
-  if (isReadOnlyQuery(query)) {
-    const token = /^\s*([A-Z]+)/i.exec(query)?.[1] ?? query.slice(firstSqlTokenOffset(query)).match(/^[A-Z]+/i)?.[0];
-    const verb = token?.toUpperCase();
+  const token = /^\s*([A-Z]+)/i.exec(query)?.[1].toUpperCase();
+  if ((!token || READ_VERBS.has(token) || token === 'VALUES' || token === 'TABLE') && isReadOnlyQuery(query)) {
+    const verb = token ?? query.slice(firstSqlTokenOffset(query)).match(/^[A-Z]+/i)?.[0].toUpperCase();
     return verb ? { kind: 'read', verb } : { kind: 'unknown' };
   }
 

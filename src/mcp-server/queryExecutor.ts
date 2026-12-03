@@ -56,6 +56,7 @@ async function executeGuardedQuery(
     return { ok: false, response: errorResponse(message, { kind: 'readonly_blocked', classification }) };
   }
 
+  const cachedDriver = !database || database === config.database ? store.getDriver(connectionId) : undefined;
   if (classification.kind !== 'read') {
     const approvalMode = resolveAgentWriteApproval(config, id => store.getFolder(id));
     if (approvalMode !== 'never') {
@@ -63,12 +64,14 @@ async function executeGuardedQuery(
         kind: 'approval_required', classification, approvalMode,
       }) };
     }
-    if (!store.isUserConfigCurrent()) return reloadRequired(classification);
+    if (!cachedDriver && !store.isUserConfigCurrent()) {
+      return reloadRequired(classification);
+    }
   }
 
-  const driver = database
+  const driver = cachedDriver ?? (database
     ? await store.ensureDriverForDatabase(connectionId, database)
-    : await store.ensureDriver(connectionId);
+    : await store.ensureDriver(connectionId));
   if (store.get(connectionId) !== config) {
     return { ok: false, response: errorResponse('Connection changed. Submit the query again.', { kind: 'connection_changed' }) };
   }
@@ -86,7 +89,7 @@ export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQu
   payload.rows = anonymizeRows(executed.result.columns, executed.result.rows, executed.policy);
   if (payload.error) payload.error = scrubErrorMessage(payload.error, executed.policy);
   const { classification } = executed;
-  return jsonResponse(classification.kind === 'read' ? payload : { ...payload, classification });
+  return classification.kind === 'read' ? jsonResponse(payload) : jsonResponse({ ...payload, classification }, 0);
 }
 
 export async function handleBuildChart(store: ConnectionStore, args: BuildChartInput) {
@@ -160,8 +163,8 @@ function reloadRequired(classification: QueryRisk): GuardedExecution {
   };
 }
 
-function jsonResponse(data: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+function jsonResponse(data: unknown, indent = 2) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, indent) }] };
 }
 
 function errorResponse(message: string, details?: { kind: string; classification?: QueryRisk; approvalMode?: string }) {

@@ -25,7 +25,7 @@ export class ConnectionStore {
   private dbDriverLocks = new Map<string, Promise<DatabaseDriver>>();
   private settings: StandaloneMcpSettings = {};
   private generation = 0;
-  private userConfigSnapshot: string | undefined;
+  private userConfigSnapshot: fs.BigIntStats | undefined;
 
   constructor() {
     this.reload();
@@ -51,6 +51,7 @@ export class ConnectionStore {
   private loadFile(filePath: string, scope: 'user' | 'project') {
     try {
       if (!fs.existsSync(filePath)) return;
+      const before = scope === 'user' ? fs.statSync(filePath, { bigint: true }) : undefined;
       const raw = fs.readFileSync(filePath, 'utf8');
       const data: ConfigData = JSON.parse(raw);
       for (const config of data.connections || []) {
@@ -65,7 +66,8 @@ export class ConnectionStore {
       // override an `off` / `restricted` policy chosen in the user config.
       if (scope === 'user') {
         if (data.settings) this.settings = { ...data.settings };
-        this.userConfigSnapshot = raw;
+        const after = fs.statSync(filePath, { bigint: true });
+        if (before && sameFileVersion(before, after)) this.userConfigSnapshot = after;
       }
     } catch {
       // File doesn't exist or invalid JSON — skip silently
@@ -76,7 +78,7 @@ export class ConnectionStore {
   isUserConfigCurrent(): boolean {
     if (this.userConfigSnapshot === undefined) return false;
     try {
-      return fs.readFileSync(USER_CONFIG_FILE, 'utf8') === this.userConfigSnapshot;
+      return sameFileVersion(this.userConfigSnapshot, fs.statSync(USER_CONFIG_FILE, { bigint: true }));
     } catch {
       return false;
     }
@@ -216,4 +218,8 @@ export class ConnectionStore {
     this.dbDriverLocks.clear();
     await Promise.allSettled(drivers.map(driver => driver.disconnect()));
   }
+}
+
+function sameFileVersion(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }

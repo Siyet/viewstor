@@ -138,7 +138,7 @@ suite('PR #97 MCP anonymization (vscode-api e2e)', function () {
         SELECT v FROM (VALUES ('alice.johnson@example.com'), ('bob.martinez@example.com')) AS t(v)
         WHERE NOT EXISTS (SELECT 1 FROM customers_scratch WHERE email = t.v);
     `;
-    const seedRes = await exec(setup);
+    const seedRes = await (await cm.ensureDriver(PG_CONN_ID)).execute(setup);
     assert.ok(!seedRes.error, `seed failed: ${seedRes.error}`);
   });
 
