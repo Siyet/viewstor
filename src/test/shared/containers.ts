@@ -160,38 +160,71 @@ async function startRedis(): Promise<{ container: StartedTestContainer; info: Re
 }
 
 async function startKafka(): Promise<{ container: StartedTestContainer; info: KafkaInfo }> {
-  // KRaft single-node. Advertised listener needs to point at host:mappedPort, so we start with
-  // a placeholder and we expose the resolved broker through `brokers`.
-  let builder = new GenericContainer('bitnami/kafka:3.7')
+  // Kafka advertises its broker address after bootstrap. Discover the mapped port before
+  // starting Kafka so subsequent requests use the same reachable listener.
+  const marker = '/tmp/viewstor-kafka-advertised';
+  const waiting = 'Viewstor Kafka waiting for advertised listener';
+  const container = await new GenericContainer('apache/kafka:3.8.0')
     .withExposedPorts(9092)
+    .withEntrypoint(['/bin/sh', '-c'])
+    .withCommand([
+      `echo '${waiting}'; while [ ! -s '${marker}' ]; do sleep 0.1; done; ` +
+      `export KAFKA_ADVERTISED_LISTENERS="$(cat '${marker}')"; exec /etc/kafka/docker/run`,
+    ])
     .withEnvironment({
-      KAFKA_CFG_NODE_ID: '1',
-      KAFKA_CFG_PROCESS_ROLES: 'broker,controller',
-      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
-      KAFKA_CFG_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093',
-      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT',
-      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
-      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT',
-      // Advertise on localhost; the mapped port matches 9092 from the test host's POV
-      // because testcontainers sets up 127.0.0.1:<mapped>->container:9092 forwarding.
-      KAFKA_CFG_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092',
-      ALLOW_PLAINTEXT_LISTENER: 'yes',
-      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: 'true',
+      KAFKA_NODE_ID: '1',
+      KAFKA_PROCESS_ROLES: 'broker,controller',
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
+      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093',
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT',
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT',
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false',
     })
-    .withWaitStrategy(Wait.forLogMessage(/Kafka Server started/))
-    .withStartupTimeout(180_000);
+    .withWaitStrategy(Wait.forLogMessage(waiting))
+    .withStartupTimeout(180_000)
+    .start();
 
-  if (REUSE) {
-    builder = builder.withReuse();
+  const broker = `${container.getHost()}:${container.getMappedPort(9092)}`;
+  try {
+    await container.copyContentToContainer([{ content: `PLAINTEXT://${broker}`, target: marker }]);
+    const { Kafka, logLevel } = await import('kafkajs');
+    const probe = new Kafka({
+      brokers: [broker],
+      logLevel: logLevel.NOTHING,
+      connectionTimeout: 1000,
+      requestTimeout: 2500,
+      retry: { retries: 0 },
+    }).admin();
+
+    const deadline = Date.now() + 90_000;
+    try {
+      for (;;) {
+        try {
+          await probe.connect();
+          const cluster = await probe.describeCluster();
+          if (!cluster.brokers.some(node => `${node.host}:${node.port}` === broker)) {
+            throw new Error('Kafka advertised the wrong broker address');
+          }
+          await probe.listTopics();
+          break;
+        } catch (err) {
+          if (Date.now() >= deadline) throw err;
+          await new Promise(resolve => setTimeout(resolve, 400));
+        }
+      }
+    } finally {
+      await probe.disconnect().catch(() => {});
+    }
+    return { container, info: { brokers: [broker] } };
+  } catch (err) {
+    await container.stop().catch(() => {});
+    throw err;
   }
-
-  const container = await builder.start();
-  const host = container.getHost();
-  const port = container.getMappedPort(9092);
-  return {
-    container,
-    info: { brokers: [`${host}:${port}`] },
-  };
 }
 
 /**

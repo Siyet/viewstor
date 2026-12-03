@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <b>PostgreSQL + Redis + ClickHouse + SQLite in one extension.<br>Free. Open source. No paywalls.</b>
+  <b>PostgreSQL + Redis + ClickHouse + SQLite + Kafka in one extension.<br>Free. Open source. No paywalls.</b>
 </p>
 
 ---
@@ -24,13 +24,13 @@
 
 Database extensions for VS Code are either locked to one database, or freemium with crippled free tiers (limited connections, no export, closed source). Switching between DBeaver and VS Code breaks flow. DataGrip costs money.
 
-Viewstor is a free, open-source extension that covers PostgreSQL, Redis, ClickHouse, and SQLite in a single tool — with features you won't find elsewhere:
+Viewstor is a free, open-source extension that covers PostgreSQL, Redis, ClickHouse, SQLite, and Apache Kafka in a single tool — with features you won't find elsewhere:
 
 | | Viewstor | Database Client | SQLTools | DBCode |
 |---|---|---|---|---|
 | **Price** | Free forever | Freemium | Free | Freemium |
 | **Open source** | AGPL-3.0 | Closed (since v4.7) | MIT | Closed |
-| **PG + Redis + CH + SQLite** | All free | Free tier limits | No Redis | Redis/CH paid |
+| **PG + Redis + CH + SQLite + Kafka** | All free | Free tier limits | No Redis / no Kafka | Redis/CH paid |
 | **Safe mode** | Block / Warn / Off | No | No | No |
 | **Copilot Chat participant** | `@viewstor` | No | No | No |
 | **MCP for AI agents** | Built-in, free | No | No | Paid tier |
@@ -206,6 +206,14 @@ Ask questions about your database in natural language:
 
 Schema context is injected automatically from the active connection. Slash commands: `/schema`, `/query`, `/describe`, `/chart`. Requires GitHub Copilot.
 
+### Apache Kafka
+
+Enter bootstrap brokers as a comma-separated list of hostnames or IPv4 addresses. A broker without an explicit port uses the port from the connection form. Select PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512 when using SASL credentials. Enable SSL for TLS listeners. Use a user connection to keep SASL credentials available after restarting VS Code or when connecting through standalone MCP.
+
+Expand the Kafka connection to browse topics, partitions, and consumer groups. Opening a topic shows a read-only snapshot of recent retained offsets from its partitions, capped at 1,000 messages. Offset gaps can yield fewer messages. JSON messages can be opened in a separate editor. Non-UTF-8 keys and values display as Base64.
+
+Use `LIST TOPICS`, `LIST GROUPS`, `DESCRIBE <topic>`, `CONSUME <topic> [N] [from-beginning]`, and `PRODUCE <topic> [key] <value>` in a query tab or through MCP. `CONSUME` defaults to listening for new messages. Use `from-beginning` to sample retained history. Quote text with spaces or pass a JSON object or array as one value. Publish to an existing topic. The usual agent write approval applies to `PRODUCE`.
+
 ### AI Agent Integration (MCP)
 
 Two MCP interfaces — pick the one that fits your workflow:
@@ -288,6 +296,7 @@ All shortcuts use physical key codes — work on any keyboard layout.
 | Redis | TCP | [ioredis](https://www.npmjs.com/package/ioredis) |
 | ClickHouse | HTTP | [@clickhouse/client](https://www.npmjs.com/package/@clickhouse/client) |
 | SQLite | File | [better-sqlite3](https://www.npmjs.com/package/better-sqlite3) |
+| Apache Kafka | TCP | [kafkajs](https://www.npmjs.com/package/kafkajs) |
 
 ## Development
 

@@ -106,10 +106,10 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
       },
     ) => {
       try {
-        // If aggregation or timeBucket specified and tableName available, build server-side query
+        const state = connectionManager.get(connectionId);
         let effectiveQuery = query;
-        if (chartConfig?.tableName && chartConfig?.xColumn && chartConfig?.aggregation && chartConfig.aggregation !== 'none') {
-          const state = connectionManager.get(connectionId);
+        if (state?.config.type !== 'kafka' && chartConfig?.tableName && chartConfig?.xColumn &&
+            chartConfig?.aggregation && chartConfig.aggregation !== 'none') {
           effectiveQuery = buildAggregationQuery(
             chartConfig.tableName,
             chartConfig.schema,
@@ -133,11 +133,11 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
         vscode.commands.executeCommand('viewstor.visualizeResults', {
           columns: result.columns,
           rows: maskedRows,
-          query: effectiveQuery,
-          connectionId,
+          query: config.type === 'kafka' ? undefined : effectiveQuery,
+          connectionId: config.type === 'kafka' ? undefined : connectionId,
           databaseName: config.database,
           databaseType: config.type,
-          tableName: chartConfig?.tableName,
+          tableName: config.type === 'kafka' ? undefined : chartConfig?.tableName,
           schema: chartConfig?.schema,
         });
 
@@ -189,6 +189,9 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
       if (!connectionId || !tableName) return { error: 'connectionId and tableName are required' };
       const state = connectionManager.get(connectionId);
       if (!state) return { error: `Connection "${connectionId}" not found` };
+      if (state.config.type === 'kafka' && (options?.query !== undefined || options?.databaseName !== undefined)) {
+        return { error: 'Open the Kafka topic without a custom query or database name.', kind: 'unsupported_topic_options' };
+      }
 
       // Auto-connect
       if (!state.connected) {
@@ -196,11 +199,14 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
         catch (err) { return { error: `Connection failed: ${wrapError(err)}` }; }
       }
 
-      // Open table data view
-      await vscode.commands.executeCommand(
-        'viewstor._openTableDataFromMcp',
-        connectionId, tableName, options?.schema, options?.databaseName, options?.query, options?.execute,
-      );
+      try {
+        await vscode.commands.executeCommand(
+          'viewstor._openTableDataFromMcp',
+          connectionId, tableName, options?.schema, options?.databaseName, options?.query, options?.execute,
+        );
+      } catch (err) {
+        return { error: scrubErrorMessage(wrapError(err), connectionManager.getAnonymizationPolicy(connectionId)) };
+      }
 
       return {
         success: true,

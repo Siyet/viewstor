@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { DEFAULT_PORTS, type ConnectionConfig, type DatabaseType, type StandaloneMcpSettings } from '../types/connection';
+import { DEFAULT_PORTS, isKafkaSaslMechanism, type ConnectionConfig, type DatabaseType, type KafkaSaslMechanism, type StandaloneMcpSettings } from '../types/connection';
 import type { ConnectionStore } from './connectionStore';
 
 export type AddConnectionMode = NonNullable<StandaloneMcpSettings['allowAddConnection']>;
@@ -14,18 +14,19 @@ export interface ToolDef {
 
 export const ADD_CONNECTION_TOOL: ToolDef = {
   name: 'add_connection',
-  description: 'Add a new database connection. Restricted mode supports PostgreSQL, ClickHouse, and file-backed SQLite; Redis and in-memory/temporary SQLite require unrestricted mode. For SQLite set database="/path/to/file.db" (or ":memory:" in unrestricted mode); host and port are ignored.',
+  description: 'Add a new database connection. Restricted mode supports PostgreSQL, ClickHouse, Kafka, and file-backed SQLite; Redis and in-memory/temporary SQLite require unrestricted mode. For SQLite set database="/path/to/file.db" (or ":memory:" in unrestricted mode); host and port are ignored.',
   inputSchema: {
     type: 'object',
     properties: {
       name: { type: 'string', description: 'Display name' },
-      type: { type: 'string', enum: ['postgresql', 'redis', 'clickhouse', 'sqlite'], description: 'Database type' },
+      type: { type: 'string', enum: ['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka'], description: 'Database type' },
       host: { type: 'string', description: 'Host (ignored for SQLite)' },
       port: { type: 'number', description: 'Port (ignored for SQLite)' },
       username: { type: 'string', description: 'Username' },
       password: { type: 'string', description: 'Password' },
       database: { type: 'string', description: 'Database name, or file path for SQLite (e.g. "/tmp/test.db", ":memory:")' },
       ssl: { type: 'boolean', description: 'Use SSL' },
+      saslMechanism: { type: 'string', enum: ['plain', 'scram-sha-256', 'scram-sha-512'], description: 'Kafka authentication mechanism when a username is set' },
       readonly: { type: 'boolean', description: 'Read-only mode' },
     },
     required: ['name', 'type'],
@@ -42,6 +43,7 @@ export interface AddConnectionInput {
   database?: string;
   ssl?: boolean;
   readonly?: boolean;
+  saslMechanism?: KafkaSaslMechanism;
 }
 
 export interface AddConnectionWarning {
@@ -85,6 +87,7 @@ export function resolveAddConnection(
     password: input.password,
     database: input.database,
     ssl: input.ssl,
+    ...(input.saslMechanism ? { options: { saslMechanism: input.saslMechanism } } : {}),
   };
 
   if (mode === 'restricted') {
@@ -193,8 +196,8 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
   if (typeof value.name !== 'string' || !value.name.trim()) {
     throw new Error('name must be a non-empty string');
   }
-  if (!['postgresql', 'redis', 'clickhouse', 'sqlite'].includes(String(value.type))) {
-    throw new Error('type must be postgresql, redis, clickhouse, or sqlite');
+  if (!['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka'].includes(String(value.type))) {
+    throw new Error('type must be postgresql, redis, clickhouse, sqlite, or kafka');
   }
   for (const key of ['username', 'password', 'database'] as const) {
     if (value[key] !== undefined && typeof value[key] !== 'string') {
@@ -214,6 +217,13 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
   }
 
   const type = value.type as DatabaseType;
+  const saslMechanism = value.saslMechanism;
+  if (saslMechanism !== undefined && (type !== 'kafka' || !isKafkaSaslMechanism(saslMechanism))) {
+    throw new Error('saslMechanism must be plain, scram-sha-256, or scram-sha-512 on a Kafka connection');
+  }
+  if (type === 'kafka' && value.database !== undefined) {
+    throw new Error('Omit the database argument for Kafka');
+  }
   return {
     name: value.name,
     type,
@@ -224,6 +234,7 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
     database: value.database as string | undefined,
     ssl: value.ssl as boolean | undefined,
     readonly: value.readonly as boolean | undefined,
+    ...(isKafkaSaslMechanism(saslMechanism) ? { saslMechanism } : {}),
   };
 }
 

@@ -325,7 +325,7 @@
     // Server-side execute button — also used to pull the full table (SELECT *) when no aggregation is set.
     // Clicking again while a query is running cancels the previous one on the host side.
     // Reset button is rendered next to it and only made visible while server mode is active.
-    if (tableName) {
+    if (tableName && databaseType !== "kafka") {
       html += '<div class="field" style="margin-top:8px">';
       html += '<vscode-button id="showFullDbDataBtn" class="sidebar-btn" title="' + escapeHtml(TT.showFullDbData || "") + '">Show full DB data</vscode-button>';
       html += '<vscode-button id="resetServerModeBtn" class="sidebar-btn" secondary style="display:none;margin-top:6px" title="Restore client-side rendering and unlock controls">Reset</vscode-button>';
@@ -620,6 +620,7 @@
   // ---- Grafana button state ----
   function updateGrafanaButton() {
     if (!exportGrafanaBtn) return;
+    exportGrafanaBtn.style.display = databaseType === "kafka" ? "none" : "";
     var chartType = getChartType();
     exportGrafanaBtn.disabled = !GRAFANA_COMPATIBLE.has(chartType);
     exportGrafanaBtn.title = GRAFANA_COMPATIBLE.has(chartType) ? "Export to Grafana" : "This chart type has no Grafana equivalent";

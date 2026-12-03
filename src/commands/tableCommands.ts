@@ -425,6 +425,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
         const result = await driver.getTableData(tableName, schema, pageSize, 0);
         if (result.error) {
+          if (state?.config.type === 'kafka') throw new Error(result.error);
           resultPanelManager.closePanel(title);
           return;
         }
@@ -443,7 +444,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           query: customQuery,
         });
 
-        if (customQuery && execute) {
+        if (customQuery && execute && state?.config.type !== 'kafka') {
           const limitMatch = customQuery.match(/LIMIT\s+(\d+)/i);
           const queryPageSize = limitMatch ? Math.min(parseInt(limitMatch[1], 10), 1000) : pageSize;
           await new Promise(resolve => setTimeout(resolve, 200));
@@ -454,6 +455,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         }
       } catch (err) {
         resultPanelManager.closePanel(title);
+        if (state?.config.type === 'kafka') throw err;
       }
     }),
   );

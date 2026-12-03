@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { ConnectionManager } from '../connections/connectionManager';
 import { createDriver } from '../drivers';
+import { parseBrokerList } from '../drivers/kafka';
 import type { ConnectionConfig } from '../types/connection';
 import { classifyAgentQuery, describeRisk, isRedisDatabaseSelection, needsApproval, type QueryRisk } from './queryRisk';
 
@@ -31,6 +32,9 @@ export async function authorizeAgentQuery(
   const state = cm.get(connectionId);
   if (!state) return { error: 'Connection not found.', kind: 'connection_not_found' };
   const { config } = state;
+  if (config.type === 'kafka' && database !== undefined) {
+    return { error: 'Kafka commands use the broker cluster and topic. Omit the database argument.', kind: 'invalid_database' };
+  }
 
   const classification = classifyAgentQuery(config.type, query);
   if (classification.kind === 'unknown' && isRedisDatabaseSelection(config.type, query)) {
@@ -55,10 +59,14 @@ export async function authorizeAgentQuery(
       sqlite: ':memory:',
       redis: '0',
       clickhouse: 'default',
+      kafka: vscode.l10n.t('Kafka cluster'),
       postgresql: process.env.PGDATABASE || config.username || process.env.PGUSER || fallback,
     }[config.type];
     const target = redisDatabase || database || config.database || configuredDefault || vscode.l10n.t('Connection default');
-    const endpoint = config.type === 'sqlite' ? config.name : `${config.name} (${config.host}:${config.port})`;
+    const address = config.type === 'kafka'
+      ? parseBrokerList(config.host, config.port).join(', ')
+      : `${config.host}:${config.port}`;
+    const endpoint = config.type === 'sqlite' ? config.name : `${config.name} (${address})`;
     const detail = vscode.l10n.t('Connection: {0}\nDatabase: {1}\nClassification: {2}\n\n{3}',
       endpoint, target, describeRisk(classification), query);
     const run = vscode.l10n.t('Run Query');

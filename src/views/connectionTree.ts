@@ -243,7 +243,8 @@ export class ConnectionTreeProvider implements vscode.TreeDataProvider<Connectio
     item.itemType = 'connection';
     item.contextValue = connected ? 'connection-connected' : 'connection-disconnected';
     const iconColor = colorToThemeColor(this.connectionManager.getConnectionColor(config.id));
-    item.iconPath = new vscode.ThemeIcon(`viewstor-${config.type}`, iconColor);
+    const iconId = config.type === 'kafka' ? 'broadcast' : `viewstor-${config.type}`;
+    item.iconPath = new vscode.ThemeIcon(iconId, iconColor);
     const hostDesc = connected
       ? (config.type === 'sqlite' ? (config.database || ':memory:') : describeEndpoint(config))
       : '';

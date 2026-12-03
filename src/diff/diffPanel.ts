@@ -41,6 +41,7 @@ const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
   postgresql: 'PostgreSQL',
   clickhouse: 'ClickHouse',
   sqlite: 'SQLite',
+  kafka: 'Apache Kafka',
   redis: 'Redis',
 };
 

@@ -43,6 +43,9 @@ async function executeGuardedQuery(
 ): Promise<GuardedExecution> {
   const config = store.get(connectionId);
   if (!config) return { ok: false, response: errorResponse('Connection not found.') };
+  if (config.type === 'kafka' && database !== undefined) {
+    return { ok: false, response: errorResponse('Kafka commands use the broker cluster and topic. Omit the database argument.', { kind: 'invalid_database' }) };
+  }
 
   const classification = classifyAgentQuery(config.type, query);
   if (classification.kind === 'unknown' && isRedisDatabaseSelection(config.type, query)) {
@@ -99,9 +102,12 @@ export async function handleBuildChart(store: ConnectionStore, args: BuildChartI
     aggregation: aggFunc, timeBucket, title,
   } = args;
 
+  const conn = store.get(connectionId);
   let effectiveQuery: string;
-  if (tableName && xColumn && aggFunc && aggFunc !== 'none') {
-    const conn = store.get(connectionId);
+  if (conn?.type === 'kafka') {
+    if (!query) return errorResponse('Provide a Kafka read command in the query argument.');
+    effectiveQuery = query;
+  } else if (tableName && xColumn && aggFunc && aggFunc !== 'none') {
     effectiveQuery = buildAggregationQuery(
       tableName, schema, xColumn, yColumns || ['*'],
       aggFunc as ChartConfig['aggregation']['function'],

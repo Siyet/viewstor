@@ -3,6 +3,7 @@ import { CommandContext, clearQueryDecorations, showQueryResult, logQueryToOutpu
 import { enhanceColumnError, getStatementAtOffset, firstSqlTokenOffset, parseTablesFromQuery, splitStatements } from '../utils/queryHelpers';
 import { dbg } from '../utils/debug';
 import { authorizeAgentQuery, connectAgentDriver, connectionChanged } from '../mcp/queryApproval';
+import { classifyAgentQuery } from '../mcp/queryRisk';
 import { anonymizeRows, scrubErrorMessage } from '../mcp/anonymizer';
 
 export interface AgentQueryRun {
@@ -102,6 +103,9 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     } else if (!selection.isEmpty) {
       query = editor.document.getText(selection);
       queryStartLine = selection.start.line;
+    } else if (connectionManager.get(connectionId)?.config.type === 'kafka') {
+      query = fullText;
+      queryStartLine = editor.document.positionAt(editor.document.getText().length - fullText.length).line;
     } else {
       const cursorOffset = editor.document.offsetAt(editor.selection.active);
       const rawText = editor.document.getText();
@@ -121,7 +125,8 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     if (!query.trim()) return;
 
     const state = connectionManager.get(connectionId);
-    if (agentRun && state?.config.type !== 'redis') {
+    const type = state?.config.type;
+    if (agentRun && type !== 'redis' && type !== 'kafka') {
       const statements = splitStatements(query).filter(({ text }) => {
         const statement = text.slice(firstSqlTokenOffset(text)).trim();
         return statement !== '' && statement !== ';';
@@ -137,7 +142,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
 
     // Auto-add LIMIT if missing on SELECT queries
     {
-      const trimmed = query.trim().replace(/;+\s*$/, '');
+      const trimmed = type === 'kafka' ? query.trim() : query.trim().replace(/;+\s*$/, '');
       const upper = trimmed.toUpperCase();
       if (upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
         const autoLimit = Math.max(
@@ -148,6 +153,12 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       } else {
         finalQuery = trimmed;
       }
+    }
+
+    const manualKafkaWrite = !agentRun && type === 'kafka' && classifyAgentQuery(type, finalQuery).kind === 'write';
+    if (manualKafkaWrite && connectionManager.isConnectionReadonly(connectionId)) {
+      logAndShowError(vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection'));
+      return;
     }
 
     const approval = agentRun ? await authorizeAgentQuery(connectionManager, connectionId, finalQuery, databaseName) : undefined;
@@ -233,6 +244,12 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
         { location: vscode.ProgressLocation.Notification, title: `Running: ${shortQuery}` },
         () => {
           if (approval && !approval.unchanged()) return Promise.resolve(undefined);
+          if (manualKafkaWrite) {
+            if (connectionManager.get(connectionId) !== state) throw new Error('Kafka connection changed. Run the query again.');
+            if (connectionManager.isConnectionReadonly(connectionId)) {
+              throw new Error(vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection'));
+            }
+          }
           return driver.execute(finalQuery);
         },
       );

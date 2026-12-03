@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { ConnectionConfig, DatabaseType, DEFAULT_PORTS } from '../types/connection';
+import { ConnectionConfig, DatabaseType, DEFAULT_PORTS, isKafkaSaslMechanism } from '../types/connection';
 import { ConnectionManager } from '../connections/connectionManager';
 import { parseAgentWriteApproval } from '../mcp/queryRisk';
 import { createDriver } from '../drivers';
@@ -147,6 +147,8 @@ export class ConnectionFormPanel {
   }
 
   private parseFormData(data: Record<string, string>): ConnectionConfig {
+    const kafka = data.type === 'kafka';
+    const mechanism = isKafkaSaslMechanism(data.saslMechanism) ? data.saslMechanism : 'plain';
     return {
       id: data.id || generateId(),
       name: data.name,
@@ -155,8 +157,9 @@ export class ConnectionFormPanel {
       port: parseInt(data.port, 10) || DEFAULT_PORTS[data.type as DatabaseType],
       username: data.username || undefined,
       password: data.password || undefined,
-      database: data.database || undefined,
-      databases: data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
+      database: kafka ? undefined : data.database || undefined,
+      databases: !kafka && data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
+      options: kafka ? { saslMechanism: mechanism } : undefined,
       ssl: data.ssl === 'true',
       color: data.color || undefined,
       readonly: data.readonly === 'true' ? true : undefined,
@@ -166,7 +169,7 @@ export class ConnectionFormPanel {
       agentWriteApproval: data.scope === 'project' ? undefined : parseAgentWriteApproval(data.agentWriteApproval),
       agentAnonymization: data.agentAnonymization ? (data.agentAnonymization as 'off' | 'heuristic' | 'strict') : undefined,
       agentAnonymizationStrategy: data.agentAnonymizationStrategy ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted') : undefined,
-      proxy: data.proxyType && data.proxyType !== 'none' ? {
+      proxy: !kafka && data.proxyType && data.proxyType !== 'none' ? {
         type: data.proxyType as 'ssh' | 'socks5' | 'http',
         sshHost: data.sshHost || undefined,
         sshPort: parseInt(data.sshPort, 10) || 22,
@@ -187,7 +190,7 @@ export class ConnectionFormPanel {
         proxyUsername: data.proxyUsername || undefined,
         proxyPassword: data.proxyPassword || undefined,
       } : undefined,
-      hiddenSchemas: data.hiddenSchemas ? (() => {
+      hiddenSchemas: !kafka && data.hiddenSchemas ? (() => {
         const schemas = data.hiddenSchemas.split(',').map((s: string) => s.trim()).filter(Boolean);
         if (schemas.length === 0) return undefined;
         const db = data.database || 'default';
@@ -246,6 +249,7 @@ export class ConnectionFormPanel {
         <vscode-option value="redis"${c?.type === 'redis' ? ' selected' : ''}>Redis</vscode-option>
         <vscode-option value="clickhouse"${c?.type === 'clickhouse' ? ' selected' : ''}>ClickHouse</vscode-option>
         <vscode-option value="sqlite"${c?.type === 'sqlite' ? ' selected' : ''}>SQLite</vscode-option>
+        <vscode-option value="kafka"${c?.type === 'kafka' ? ' selected' : ''}>Apache Kafka</vscode-option>
       </vscode-single-select>
     </div>
 
@@ -260,6 +264,13 @@ export class ConnectionFormPanel {
       </div>
     </div>
 
+    <div id="kafkaHint" class="form-group hidden">
+      <div class="field-hint">
+        For multi-broker clusters, enter a comma-separated bootstrap list in the Host field
+        (e.g. <code>broker1:9092, broker2:9092</code>).
+      </div>
+    </div>
+
     <div id="authFields">
       <div class="form-group">
         <label for="username">Username</label>
@@ -269,6 +280,16 @@ export class ConnectionFormPanel {
       <div class="form-group">
         <label for="password">Password</label>
         <vscode-textfield id="password" type="password" value="${esc(c?.password)}"></vscode-textfield>
+      </div>
+
+      <div id="kafkaSaslGroup" class="form-group hidden">
+        <label for="saslMechanism">Kafka SASL mechanism</label>
+        <vscode-single-select id="saslMechanism">
+          <vscode-option value="plain"${!c?.options?.saslMechanism || c.options.saslMechanism === 'plain' ? ' selected' : ''}>PLAIN</vscode-option>
+          <vscode-option value="scram-sha-256"${c?.options?.saslMechanism === 'scram-sha-256' ? ' selected' : ''}>SCRAM-SHA-256</vscode-option>
+          <vscode-option value="scram-sha-512"${c?.options?.saslMechanism === 'scram-sha-512' ? ' selected' : ''}>SCRAM-SHA-512</vscode-option>
+        </vscode-single-select>
+        <div class="field-hint">Leave Username and Password empty for a broker without SASL.</div>
       </div>
     </div>
 

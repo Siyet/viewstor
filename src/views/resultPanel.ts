@@ -168,7 +168,8 @@ export class ResultPanelManager {
   show(result: QueryResult, title?: string, opts?: ShowOptions) {
     const panelTitle = title || 'Query Results';
     const panelKey = panelTitle;
-    const isTableMode = !!(opts?.connectionId && opts?.tableName);
+    const isKafka = opts?.databaseType === 'kafka';
+    const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
     const panel = this.getOrCreatePanel(panelTitle);
 
     const phrases = getLoadingPhrases();
@@ -223,21 +224,26 @@ export class ResultPanelManager {
           }
           break;
         case 'runCustomQuery':
-          if (ctx.connectionId) {
+          if (isTableMode) {
             vscode.commands.executeCommand('viewstor._runCustomTableQuery',
               ctx.connectionId, ctx.tableName, ctx.schema, msg.query, msg.pageSize, ctx.databaseName, panelKey);
           }
           break;
         case 'saveEdits':
+          if (isKafka) break;
           vscode.commands.executeCommand('viewstor._saveEdits',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.edits, ctx.databaseName, panelKey);
           break;
         case 'saveAll':
+          if (isKafka) break;
           vscode.commands.executeCommand('viewstor._saveAll',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
           break;
         case 'editJsonInTab':
-          if (tfm) {
+          if (isKafka) {
+            void vscode.workspace.openTextDocument({ language: 'json', content: msg.json })
+              .then(document => vscode.window.showTextDocument(document, { preview: true }));
+          } else if (tfm) {
             tfm.openJsonEditor(msg.json, {
               panelKey,
               rowIdx: msg.rowIdx,
@@ -273,6 +279,14 @@ export class ResultPanelManager {
               ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.rows, ctx.databaseName, msg.pkTypes, panelKey);
           }
           break;
+        case 'refreshKafka':
+          if (isKafka && ctx.connectionId && ctx.tableName) {
+            void vscode.commands.executeCommand<{ error?: string }>('viewstor.mcp.openTableData', ctx.connectionId, ctx.tableName)
+              .then(outcome => {
+                if (outcome?.error) void vscode.window.showErrorMessage(outcome.error);
+              });
+          }
+          break;
         case 'rerunLastQuery':
           vscode.commands.executeCommand('viewstor.runQuery');
           break;
@@ -280,12 +294,12 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor.visualizeResults', {
             columns: msg.columns,
             rows: msg.rows,
-            query: this.sourceQueries.get(panelKey),
-            connectionId: ctx.connectionId,
+            query: isKafka ? undefined : this.sourceQueries.get(panelKey),
+            connectionId: isKafka ? undefined : ctx.connectionId,
             databaseName: ctx.databaseName,
             databaseType: ctx.databaseType,
             color: ctx.color,
-            tableName: ctx.tableName,
+            tableName: isKafka ? undefined : ctx.tableName,
             schema: ctx.schema,
             resultPanelKey: panelKey,
           });
@@ -385,7 +399,8 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   const currentPage = opts?.currentPage || 0;
   const totalRowCount = opts?.totalRowCount ?? result.rows.length;
   const isEstimatedCount = !!opts?.isEstimatedCount;
-  const isTableMode = !!(opts?.connectionId && opts?.tableName);
+  const isKafka = opts?.databaseType === 'kafka';
+  const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
   const defaultQuery = opts?.query || (isTableMode
     ? `SELECT * FROM ${opts?.schema ? quoteIdentifier(opts.schema) + '.' : ''}${quoteIdentifier(opts?.tableName || '')}`
     : '');
@@ -490,6 +505,10 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   .tk-key { color:var(--vscode-debugTokenExpression-name, #9cdcfe); }
   .overlay { position:fixed; inset:0; background:rgba(0,0,0,0.3); z-index:99; }
   .hidden { display:none; }
+  .kafka-result .toolbar-group-pagination, .kafka-result #refreshCount,
+  .kafka-result #footerPrev, .kafka-result #footerPageInfo, .kafka-result #footerNext,
+  .kafka-query #refreshBtn, .kafka-query #footerRefreshBtn { display:none; }
+  .kafka-result th { cursor:default; }
   @media (max-width:640px) {
     .toolbar { align-items:flex-start; }
     .toolbar-spacer, .toolbar-sep { display:none; }
@@ -506,7 +525,7 @@ ${getCtxMenuScript()}
 ${getSqlHighlightScript()}
 </script>
 </head>
-<body>
+<body class="${isKafka ? (opts?.tableName ? 'kafka-result' : 'kafka-result kafka-query') : ''}">
   <div class="toolbar" role="toolbar" aria-label="Result controls">
     <div class="toolbar-group toolbar-group-status" role="group" aria-label="Query status">
       <span id="statsInfo">${result.executionTimeMs}ms${result.truncated ? ' · truncated' : ''}${result.affectedRows !== undefined ? ' · ' + result.affectedRows + ' affected' : ''}</span>
@@ -600,7 +619,9 @@ ${getSqlHighlightScript()}
   let pageRows = ${safeJsonForScript(result.rows)};
   const pkColumns = ${safeJsonForScript(opts?.pkColumns || [])};
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
-  const IS_READONLY = ${!!opts?.readonly};
+  const IS_READONLY = ${!!opts?.readonly || isKafka};
+  const IS_KAFKA = ${isKafka};
+  const HAS_TOPIC = ${!!(isKafka && opts?.connectionId && opts?.tableName)};
   const IS_TABLE_MODE = ${isTableMode};
   const IS_QUERY_MODE = ${!!opts?.queryMode};
   let TOTAL_ROW_COUNT = ${totalRowCount};
@@ -666,8 +687,14 @@ ${getSqlHighlightScript()}
 
   function escHtml(s) { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
 
-  function isComplexValue(value) {
-    return value !== null && value !== undefined && (typeof value === 'object' || Array.isArray(value));
+  function isComplexValue(value, column) {
+    if (value !== null && typeof value === 'object') return true;
+    if (IS_KAFKA && column?.name === 'value' && typeof value === 'string') {
+      const start = value.trimStart()[0];
+      if (start !== '{' && start !== '[') return false;
+      try { JSON.parse(value); return true; } catch { return false; }
+    }
+    return false;
   }
 
   function formatCell(value, col) {
@@ -712,7 +739,9 @@ ${getSqlHighlightScript()}
       return '<th data-col="' + i + '">' + escHtml(c.name) + icon + '<br><small>' + escHtml(c.dataType) + '</small><div class="col-resize-handle"></div></th>';
     }).join('');
     headerRow.querySelectorAll('th[data-col]').forEach(th => {
-      th.addEventListener('click', (e) => { if (e.target.classList && e.target.classList.contains('col-resize-handle')) return; handleSortClick(Number(th.dataset.col), e.shiftKey); });
+      if (!IS_KAFKA) {
+        th.addEventListener('click', (e) => { if (e.target.classList && e.target.classList.contains('col-resize-handle')) return; handleSortClick(Number(th.dataset.col), e.shiftKey); });
+      }
       th.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const ci = Number(th.dataset.col);
@@ -773,7 +802,7 @@ ${getSqlHighlightScript()}
       const cells = columns.map((c, ci) => {
         const key = ri + ':' + c.name;
         const modClass = pendingEdits.has(key) ? ' modified' : '';
-        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name]));
+        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name], c));
         const jsonClass = isComplex ? ' json-cell' : '';
         const editClass = !IS_READONLY && !isComplex && (pkColumns.length > 0 || isNewRow) ? ' editable' : '';
         return '<td data-row="' + ri + '" data-col="' + ci + '" class="' + modClass + jsonClass + editClass + '">' + formatCell(row[c.name], c) + '</td>';
@@ -804,7 +833,7 @@ ${getSqlHighlightScript()}
         const ci = Number(td.dataset.col);
         const col = columns[ci];
         const val = pageRows[ri][col.name];
-        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val))) {
+        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
           const str = typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val);
           openJsonInTab(str, ri, col);
           return;
@@ -1400,7 +1429,7 @@ ${getSqlHighlightScript()}
     td.addEventListener('dblclick', () => {
       const col = columns[colIdx];
       const val = pageRows[rowIdx][col.name];
-      if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val))) {
+      if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
         openJsonInTab(typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val), rowIdx, col);
         return;
       }
@@ -1575,6 +1604,10 @@ ${getSqlHighlightScript()}
     document.getElementById('overlay').classList.add('hidden');
   }
   document.getElementById('refreshBtn').addEventListener('click', () => {
+    if (IS_KAFKA) {
+      if (HAS_TOPIC) vscode.postMessage({ type: 'refreshKafka' });
+      return;
+    }
     if (IS_TABLE_MODE) {
       if (queryInput && !queryInput.value.trim()) {
         // User cleared the SQL bar — restore the default table query so they can keep editing from baseline

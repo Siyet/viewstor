@@ -95,6 +95,7 @@ export function hasGrafanaDatasource(databaseType?: string): boolean {
 
 /** Keep the dashboard envelope returned by both MCP entry points. */
 export function buildGrafanaDashboard(config: ChartConfig, datasourceUid?: string): GrafanaApiPayload | null {
+  if (config.databaseType === 'kafka') return null;
   const dashboard = buildDashboard(config, datasourceUid, false);
   return dashboard ? { dashboard, overwrite: true } : null;
 }

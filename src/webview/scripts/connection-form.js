@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -58,21 +58,28 @@
   function updateFieldVisibility() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
-    const isNetworkDb = !isRedis && !isSqlite;
-    authFields.style.display = isNetworkDb ? 'block' : 'none';
-    dbFields.style.display = isNetworkDb ? 'block' : 'none';
+    const isKafka = dbType.value === 'kafka';
+    // Kafka uses host/port + optional SASL creds (username/password) but has no
+    // SQL-style "databases" — topics live under a single cluster.
+    const showDbChips = !isRedis && !isSqlite && !isKafka;
+    const showAuth = !isRedis && !isSqlite;
+    authFields.style.display = showAuth ? 'block' : 'none';
+    dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
     redisDbField.classList.toggle('hidden', !isRedis);
     sqliteFileField.classList.toggle('hidden', !isSqlite);
+    const kafkaHint = $('kafkaHint');
+    if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
+    $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = isSqlite ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
-    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = isSqlite ? 'none' : '';
+    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
     updateProxyVisibility();
   }
 
   function updateProxyVisibility() {
-    const pt = proxyType.value;
+    const pt = dbType.value === 'kafka' || dbType.value === 'sqlite' ? 'none' : proxyType.value;
     sshFields.classList.toggle('hidden', pt !== 'ssh');
     proxyFields.classList.toggle('hidden', pt !== 'socks5' && pt !== 'http');
     sshHop2Fields.classList.toggle('hidden', pt !== 'ssh' || !sshHop2Enabled.checked);
@@ -254,6 +261,7 @@
   function getFormData() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
+    const isKafka = dbType.value === 'kafka';
     return {
       id: connId.value || '',
       name: valueOf(connName).trim(),
@@ -262,8 +270,9 @@
       port: valueOf(port),
       username: valueOf(username).trim(),
       password: valueOf(password),
-      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : database.value.trim(),
-      databases: (isRedis || isSqlite) ? '' : databases.value.trim(),
+      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka ? '' : database.value.trim(),
+      databases: (isRedis || isSqlite || isKafka) ? '' : databases.value.trim(),
+      saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
       color: colorPicker.getValue(),
       readonly: readonlyMode.checked ? 'true' : 'false',
@@ -271,7 +280,7 @@
       scope: scopeEl.value,
       safeMode: $('safeMode').value,
       agentWriteApproval: $('agentWriteApproval').value,
-      proxyType: proxyType.value,
+      proxyType: isKafka ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
@@ -373,6 +382,7 @@
           $('agentAnonymization').value = c.agentAnonymization || '';
           $('agentAnonymizationStrategy').value = c.agentAnonymizationStrategy || '';
           $('hiddenSchemas').value = c.hiddenSchemas ? Object.values(c.hiddenSchemas).flat().join(', ') : '';
+          $('saslMechanism').value = c.options?.saslMechanism || 'plain';
           proxyType.value = c.proxy?.type || 'none';
           if (c.proxy) {
             $('sshHost').value = c.proxy.sshHost || '';

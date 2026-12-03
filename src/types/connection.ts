@@ -1,5 +1,11 @@
-export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite';
+export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka';
 export type AgentWriteApproval = 'always' | 'ddl-and-admin' | 'never';
+
+export type KafkaSaslMechanism = 'plain' | 'scram-sha-256' | 'scram-sha-512';
+
+export function isKafkaSaslMechanism(value: unknown): value is KafkaSaslMechanism {
+  return value === 'plain' || value === 'scram-sha-256' || value === 'scram-sha-512';
+}
 
 export interface StandaloneMcpSettings {
   allowAddConnection?: 'off' | 'restricted' | 'unrestricted';
@@ -99,4 +105,5 @@ export const DEFAULT_PORTS: Record<DatabaseType, number> = {
   redis: 6379,
   clickhouse: 8123,
   sqlite: 0,
+  kafka: 9092,
 };

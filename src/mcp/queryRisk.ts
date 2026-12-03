@@ -11,6 +11,7 @@
  */
 
 import { parseRedisCommand } from '../drivers/redis';
+import { parseKafkaCommand } from '../drivers/kafka';
 import type { AgentWriteApproval, ConnectionConfig, ConnectionFolder } from '../types/connection';
 import { firstSqlTokenOffset, isReadOnlyQuery } from '../utils/queryHelpers';
 
@@ -19,7 +20,7 @@ export type { AgentWriteApproval } from '../types/connection';
 export type QueryRiskKind = 'read' | 'write' | 'ddl' | 'admin' | 'unknown';
 
 export type ReadVerb = 'SELECT' | 'EXPLAIN' | 'SHOW' | 'WITH' | 'DESCRIBE' | 'PRAGMA';
-export type WriteVerb = 'INSERT' | 'UPDATE' | 'DELETE' | 'MERGE' | 'UPSERT' | 'REPLACE' | 'COPY';
+export type WriteVerb = 'INSERT' | 'UPDATE' | 'DELETE' | 'MERGE' | 'UPSERT' | 'REPLACE' | 'COPY' | 'PRODUCE';
 export type DdlVerb = 'CREATE' | 'ALTER' | 'DROP' | 'TRUNCATE' | 'RENAME';
 export type AdminVerb = 'GRANT' | 'REVOKE' | 'VACUUM' | 'ANALYZE' | 'REINDEX' | 'CLUSTER' | 'OPTIMIZE' | 'ATTACH' | 'DETACH' | 'SET' | 'RESET';
 
@@ -325,6 +326,18 @@ export function isRedisDatabaseSelection(type: ConnectionConfig['type'], query: 
 
 /** Use the established read-only guard to decide whether execution needs consent. */
 export function classifyAgentQuery(type: ConnectionConfig['type'], query: string): QueryRisk {
+  if (type === 'kafka') {
+    try {
+      const command = parseKafkaCommand(query);
+      if (!command) return { kind: 'unknown' };
+      if (command.kind === 'produce') return { kind: 'write', verb: 'PRODUCE' };
+      const verb = command.kind.startsWith('list-') ? 'LIST' : command.kind.toUpperCase();
+      return { kind: 'read', verb };
+    } catch {
+      return { kind: 'unknown' };
+    }
+  }
+
   if (type === 'redis') {
     const verb = parseRedisCommand(query)[0]?.toUpperCase();
     return verb && REDIS_READ_COMMANDS.has(verb) ? { kind: 'read', verb } : { kind: 'unknown' };
