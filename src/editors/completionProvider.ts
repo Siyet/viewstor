@@ -27,6 +27,7 @@ const SQL_KEYWORD_ITEMS = SQL_KEYWORDS.map(keyword => {
   item.sortText = '2_' + keyword;
   return item;
 });
+const SQL_KEYWORDS_WITH_SYMBOLS = SQL_KEYWORD_ITEMS.filter(item => !/^[A-Z]+$/.test(item.label as string));
 
 export class SqlCompletionProvider implements vscode.CompletionItemProvider {
   private readonly schemaCache: SchemaCache;
@@ -111,19 +112,21 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
     }
 
     const referencedTables = extractTableNames(fullText);
+    const hasReferencedTables = referencedTables.size > 0;
     const columns: vscode.CompletionItem[] = [];
     const relations: vscode.CompletionItem[] = [];
     const suggestions: vscode.CompletionItem[] = [];
+    const wordPrefix = lineText.match(/[\w$]+$/)?.[0].toLowerCase();
     const operatorPrefix = lineText.match(/[<=>#+-]+$/)?.[0] ?? '';
     const operatorStart = position.character - operatorPrefix.length;
     const existingOperator = line.slice(operatorStart).match(/^(?:<[-#+=]>|<=|<>)/)?.[0] ?? '';
     const operatorEnd = Math.max(position.character, operatorStart + existingOperator.length);
-    const operatorRange = new vscode.Range(position.line, operatorStart, position.line, operatorEnd);
+    let operatorRange: vscode.Range | undefined;
 
     for (const item of dbItems) {
       switch (item.kind) {
         case 'column':
-          if (item.parent && referencedTables.has(item.parent.toLowerCase())) {
+          if (hasReferencedTables && item.parent && referencedTables.has(item.parent.toLowerCase())) {
             const column = new vscode.CompletionItem(item.label, vscode.CompletionItemKind.Field);
             column.detail = `${item.parent}.${item.label}  ${item.detail || ''}`.trim();
             column.sortText = '0_' + item.label;
@@ -136,13 +139,16 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
           relations.push(toVscodeItem(item));
           break;
         case 'function':
-          suggestions.push(toVscodeItem(item));
+          if (wordPrefix && item.label.toLowerCase().startsWith(wordPrefix)) {
+            suggestions.push(toVscodeItem(item));
+          }
           break;
         case 'keyword':
           if (!/^[<=>#+-]+$/.test(item.label)) {
             suggestions.push(toVscodeItem(item));
-          } else if (item.label.startsWith(operatorPrefix)) {
+          } else if ((operatorPrefix || existingOperator) && item.label.startsWith(operatorPrefix)) {
             const operator = toVscodeItem(item);
+            operatorRange ??= new vscode.Range(position.line, operatorStart, position.line, operatorEnd);
             operator.range = operatorRange;
             suggestions.push(operator);
           }
@@ -150,7 +156,10 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
       }
     }
 
-    return [...columns, ...relations, ...SQL_KEYWORD_ITEMS, ...suggestions];
+    const wordRange = wordPrefix && /[0-9_]/.test(wordPrefix) ? document.getWordRangeAtPosition(position) : undefined;
+    const keywordPrefix = wordRange ? line.slice(wordRange.start.character, position.character) : '';
+    const keywords = /[0-9_]/.test(keywordPrefix) ? SQL_KEYWORDS_WITH_SYMBOLS : SQL_KEYWORD_ITEMS;
+    return [...columns, ...relations, ...keywords, ...suggestions];
   }
 
   private async getDbItems(connectionId: string, databaseName?: string): Promise<DriverCompletion[]> {
