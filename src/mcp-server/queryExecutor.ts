@@ -3,7 +3,7 @@ import { anonymizeRows, scrubErrorMessage, type AnonymizationPolicy } from '../m
 import { formatExecuteQuery } from '../mcp/mcpFormatters';
 import { buildAggregationQuery, type ChartConfig, type EChartsChartType } from '../types/chart';
 import type { QueryResult } from '../types/query';
-import { isReadOnlyQuery } from '../utils/queryHelpers';
+import { classifyAgentQuery, isRedisDatabaseSelection, resolveAgentWriteApproval, type QueryRisk } from '../mcp/queryRisk';
 import type { ConnectionStore } from './connectionStore';
 
 export interface ExecuteQueryInput {
@@ -30,7 +30,7 @@ export interface BuildChartInput {
 }
 
 type GuardedExecution =
-  | { ok: true; result: QueryResult; policy: AnonymizationPolicy }
+  | { ok: true; result: QueryResult; policy: AnonymizationPolicy; classification: QueryRisk }
   | { ok: false; response: ReturnType<typeof errorResponse> };
 
 /** The single SQL execution path for standalone MCP tools that accept raw SQL. */
@@ -39,16 +39,46 @@ async function executeGuardedQuery(
   connectionId: string,
   query: string,
   database?: string,
+  readOnlyTool = false,
 ): Promise<GuardedExecution> {
   const config = store.get(connectionId);
-  if (config?.readonly && !isReadOnlyQuery(query)) {
-    return { ok: false, response: errorResponse('Connection is read-only. Only SELECT, EXPLAIN, SHOW, and WITH queries are allowed.') };
+  if (!config) return { ok: false, response: errorResponse('Connection not found.') };
+
+  const classification = classifyAgentQuery(config.type, query);
+  if (classification.kind === 'unknown' && isRedisDatabaseSelection(config.type, query)) {
+    return { ok: false, response: errorResponse('Specify the Redis database in the tool arguments.', { kind: 'redis_database_required' }) };
   }
-  const policy = store.getAnonymizationPolicy(connectionId);
-  const driver = database
+  const readonly = config.readonly ?? (config.folderId ? store.getFolder(config.folderId)?.readonly : false);
+  if (classification.kind !== 'read' && (readonly || readOnlyTool)) {
+    const message = readonly
+      ? 'Connection is read-only. Only read-only queries are allowed.'
+      : 'Charts only accept read-only queries.';
+    return { ok: false, response: errorResponse(message, { kind: 'readonly_blocked', classification }) };
+  }
+
+  const cachedDriver = !database || database === config.database ? store.getDriver(connectionId) : undefined;
+  if (classification.kind !== 'read') {
+    const approvalMode = resolveAgentWriteApproval(config, id => store.getFolder(id));
+    if (approvalMode !== 'never') {
+      return { ok: false, response: errorResponse('This MCP host cannot request write approval. Use Viewstor in VS Code to review and run the query.', {
+        kind: 'approval_required', classification, approvalMode,
+      }) };
+    }
+    if (!cachedDriver && !store.isUserConfigCurrent()) {
+      return reloadRequired(classification);
+    }
+  }
+
+  const driver = cachedDriver ?? (database
     ? await store.ensureDriverForDatabase(connectionId, database)
-    : await store.ensureDriver(connectionId);
-  return { ok: true, result: await driver.execute(query), policy };
+    : await store.ensureDriver(connectionId));
+  if (store.get(connectionId) !== config) {
+    return { ok: false, response: errorResponse('Connection changed. Submit the query again.', { kind: 'connection_changed' }) };
+  }
+  if (classification.kind !== 'read' && !store.isUserConfigCurrent()) return reloadRequired(classification);
+
+  const policy = store.getAnonymizationPolicy(connectionId);
+  return { ok: true, result: await driver.execute(query), policy, classification };
 }
 
 export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQueryInput) {
@@ -58,7 +88,8 @@ export async function handleExecuteQuery(store: ConnectionStore, args: ExecuteQu
   const payload = formatExecuteQuery(executed.result);
   payload.rows = anonymizeRows(executed.result.columns, executed.result.rows, executed.policy);
   if (payload.error) payload.error = scrubErrorMessage(payload.error, executed.policy);
-  return jsonResponse(payload);
+  const { classification } = executed;
+  return classification.kind === 'read' ? jsonResponse(payload) : jsonResponse({ ...payload, classification }, 0);
 }
 
 export async function handleBuildChart(store: ConnectionStore, args: BuildChartInput) {
@@ -91,7 +122,7 @@ export async function handleBuildChart(store: ConnectionStore, args: BuildChartI
     return errorResponse('Provide either "query" or "tableName" parameter');
   }
 
-  const executed = await executeGuardedQuery(store, connectionId, effectiveQuery, database);
+  const executed = await executeGuardedQuery(store, connectionId, effectiveQuery, database, true);
   if (!executed.ok) return executed.response;
   const { result, policy } = executed;
   if (result.error) return errorResponse(scrubErrorMessage(result.error, policy));
@@ -123,10 +154,19 @@ export async function handleBuildChart(store: ConnectionStore, args: BuildChartI
   return jsonResponse({ config, option, sql: effectiveQuery, rowCount: result.rowCount });
 }
 
-function jsonResponse(data: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+function reloadRequired(classification: QueryRisk): GuardedExecution {
+  return {
+    ok: false,
+    response: errorResponse('User connection settings changed. Reload connections before submitting a non-read query.', {
+      kind: 'reload_required', classification,
+    }),
+  };
 }
 
-function errorResponse(message: string) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }], isError: true };
+function jsonResponse(data: unknown, indent = 2) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, indent) }] };
+}
+
+function errorResponse(message: string, details?: { kind: string; classification?: QueryRisk; approvalMode?: string }) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify({ error: message, ...details }) }], isError: true };
 }

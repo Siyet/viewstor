@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConnectionConfig, DatabaseType, DEFAULT_PORTS } from '../types/connection';
 import { ConnectionManager } from '../connections/connectionManager';
+import { parseAgentWriteApproval } from '../mcp/queryRisk';
 import { createDriver } from '../drivers';
 import { wrapError } from '../utils/errors';
 
@@ -162,6 +163,7 @@ export class ConnectionFormPanel {
       folderId: data.folderId || undefined,
       scope: (data.scope as 'user' | 'project') || 'user',
       safeMode: data.safeMode ? (data.safeMode as 'off' | 'warn' | 'block') : undefined,
+      agentWriteApproval: data.scope === 'project' ? undefined : parseAgentWriteApproval(data.agentWriteApproval),
       agentAnonymization: data.agentAnonymization ? (data.agentAnonymization as 'off' | 'heuristic' | 'strict') : undefined,
       agentAnonymizationStrategy: data.agentAnonymizationStrategy ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted') : undefined,
       proxy: data.proxyType && data.proxyType !== 'none' ? {
@@ -430,6 +432,17 @@ export class ConnectionFormPanel {
           <div id="scopeHint" class="field-hint hidden">
             Password is not saved to the project file for security. You will be prompted on connect.
           </div>
+        </div>
+
+        <div class="form-group">
+          <label for="agentWriteApproval">Agent write approval</label>
+          <vscode-single-select id="agentWriteApproval"${c?.scope === 'project' ? ' disabled' : ''}>
+            <vscode-option value=""${!c?.agentWriteApproval ? ' selected' : ''}>Inherit (ask by default)</vscode-option>
+            <vscode-option value="always"${c?.agentWriteApproval === 'always' ? ' selected' : ''}>Ask for all non-read queries</vscode-option>
+            <vscode-option value="ddl-and-admin"${c?.agentWriteApproval === 'ddl-and-admin' ? ' selected' : ''}>Ask for schema changes, administrative and unclassified queries</vscode-option>
+            <vscode-option value="never"${c?.agentWriteApproval === 'never' ? ' selected' : ''}>Allow non-read queries without prompting</vscode-option>
+          </vscode-single-select>
+          <div class="field-hint">Only user settings can allow writes without confirmation. Standalone MCP requires explicit permission to run non-read queries.</div>
         </div>
 
         <div class="form-group" id="hiddenSchemasGroup">

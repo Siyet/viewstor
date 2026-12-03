@@ -220,7 +220,7 @@ Two MCP interfaces — pick the one that fits your workflow:
 | `viewstor.mcp.getTableData` | Fetch rows with limit |
 | `viewstor.mcp.getTableInfo` | Column metadata, PKs, nullability |
 | `viewstor.mcp.visualize` | Execute query and open chart panel |
-| `viewstor.mcp.openQuery` | Open SQL editor with query text (optionally execute) |
+| `viewstor.mcp.openQuery` | Open SQL editor with query text (optionally execute one statement) |
 | `viewstor.mcp.openTableData` | Open table data view with optional custom query |
 
 **Standalone MCP server** (for Claude Code, Cline — CLI agents running outside VS Code):
@@ -244,7 +244,9 @@ Or add manually:
 
 9 tools: `list_connections`, `get_schema`, `execute_query`, `get_table_data`, `get_table_info`, `add_connection`, `reload_connections`, `build_chart`, `export_grafana_dashboard`. Reads connections from `~/.viewstor/connections.json` and `.vscode/viewstor.json`. Connections sync bidirectionally with the VS Code extension. See the [MCP Server wiki page](https://github.com/Siyet/viewstor/wiki/MCP-Server) for setup instructions.
 
-All MCP interfaces auto-connect and respect read-only mode.
+Both interfaces auto-connect for queries and respect connection and folder read-only settings. For a user connection, choose **Advanced → Agent write approval**. A user folder can supply a default for its connections. In VS Code the default asks for each non-read query and shows the full query and destination. **Ask for schema changes, administrative and unclassified queries** allows recognized data writes in VS Code. Standalone MCP requires **Allow non-read queries without prompting** before it can run a write. After editing user settings, call `reload_connections` or restart the MCP server before submitting another write. Writes on project connections always require confirmation in VS Code. Chart tools accept read queries. Choose the Redis database with the tool’s database argument.
+
+Use database credentials with only the privileges the agent needs. Query classification is a safeguard against accidental writes. Database permissions also apply to operations inside SQL functions and extensions.
 
 **`add_connection` safety modes** — controlled by `settings.allowAddConnection` in the user-owned `~/.viewstor/connections.json` (project files cannot override it):
 - `"restricted"` (default): agent-created connections are forced read-only, project-scoped (password stripped), and prefixed `[agent] `. PostgreSQL, ClickHouse, and file-backed SQLite are supported; Redis and in-memory/temporary SQLite are rejected with `invalid_config` because safe read-only enforcement is unavailable.

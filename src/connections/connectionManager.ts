@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { DEFAULT_AGENT_WRITE_APPROVAL, resolveAgentWriteApproval } from '../mcp/queryRisk';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -24,7 +25,7 @@ function stripSecretsForProjectFile(config: ConnectionConfig): ConnectionConfig 
   // to ConnectionConfig/ProxyConfig/SshHop later must fail closed (silently absent
   // from the file) rather than fail open (silently published). The Exclude<> typing
   // additionally makes listing a known secret here a compile error.
-  const CONFIG_KEYS: ReadonlyArray<Exclude<keyof ConnectionConfig, 'password'>> = [
+  const CONFIG_KEYS: ReadonlyArray<Exclude<keyof ConnectionConfig, 'password' | 'agentWriteApproval'>> = [
     'id', 'name', 'type', 'host', 'port', 'username', 'database', 'databases', 'ssl',
     'options', 'folderId', 'color', 'readonly', 'hiddenSchemas', 'hiddenDatabases',
     'safeMode', 'scope', 'agentAnonymization', 'agentAnonymizationStrategy', 'agentCreated', 'proxy',
@@ -177,6 +178,7 @@ export class ConnectionManager {
   // them. While set, an empty in-memory project set means "not loaded yet", not
   // "none exist" — so projectSecrets must not be rebuilt from it.
   private projectLoadPending = false;
+  private projectLoadGeneration = 0;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.loadConnections();
@@ -214,6 +216,9 @@ export class ConnectionManager {
           this.connections.set(config.id, { config, connected: false });
         }
       }
+      for (const folder of data.folders || []) {
+        if (!this.folders.has(folder.id)) this.folders.set(folder.id, { ...folder, scope: 'user' });
+      }
     } catch { /* file doesn't exist or invalid — ok */ }
   }
 
@@ -223,7 +228,9 @@ export class ConnectionManager {
     const fileUri = vscode.Uri.joinPath(workspaceFolders[0].uri, PROJECT_FILE);
     try {
       // Synchronous read not available — schedule async load
+      const generation = ++this.projectLoadGeneration;
       vscode.workspace.fs.readFile(fileUri).then(content => {
+        if (generation !== this.projectLoadGeneration) return;
         const data: ProjectData = JSON.parse(Buffer.from(content).toString('utf8'));
         for (const config of data.connections || []) {
           config.scope = 'project';
@@ -293,7 +300,10 @@ export class ConnectionManager {
     this.projectLoadPending = true;
     // Remove old project-scoped items
     for (const [id, state] of this.connections) {
-      if (state.config.scope === 'project') this.connections.delete(id);
+      if (state.config.scope === 'project') {
+        this.connections.delete(id);
+        void this.disconnect(id).catch(() => {});
+      }
     }
     for (const [id, folder] of this.folders) {
       if (folder.scope === 'project') this.folders.delete(id);
@@ -362,6 +372,11 @@ export class ConnectionManager {
     const userFolders = Array.from(this.folders.values())
       .filter(f => f.scope !== 'project');
     await this.context.globalState.update(FOLDERS_KEY, userFolders);
+    try {
+      const data = this.readUserConfigData();
+      data.folders = Array.from(this.folders.values()).filter(folder => folder.scope !== 'project');
+      this.writeUserConfigData(data);
+    } catch { /* ignore write errors */ }
     await this.saveProjectData();
   }
 
@@ -403,7 +418,8 @@ export class ConnectionManager {
     this.projectSecrets = nextSecrets;
     const projectConns = projectStates.map(s => stripSecretsForProjectFile(s.config));
     const projectFolders = Array.from(this.folders.values())
-      .filter(f => f.scope === 'project');
+      .filter(f => f.scope === 'project')
+      .map(({ agentWriteApproval: _localPolicy, ...folder }) => folder);
 
     if (projectConns.length === 0 && projectFolders.length === 0) return;
 
@@ -444,7 +460,9 @@ export class ConnectionManager {
       const reconnect = (async () => {
         await this.connect(connectionId);
         const connectedDriver = this.drivers.get(connectionId);
-        if (!connectedDriver) throw new Error('Connection driver unavailable');
+        if (this.connections.get(connectionId) !== state || !connectedDriver) {
+          throw new Error('Connection driver unavailable');
+        }
         return connectedDriver;
       })();
       this.primaryDriverLocks.set(connectionId, reconnect);
@@ -482,19 +500,29 @@ export class ConnectionManager {
     try {
       return await promise;
     } finally {
-      this.dbDriverLocks.delete(cacheKey);
+      if (this.dbDriverLocks.get(cacheKey) === promise) this.dbDriverLocks.delete(cacheKey);
     }
   }
 
   private async resolveDbDriver(cacheKey: string, state: ConnectionState, database: string): Promise<DatabaseDriver> {
     let driver = this.dbDrivers.get(cacheKey);
     if (driver) {
-      try { await driver.ping(); return driver; } catch { /* reconnect below */ }
+      const connected = await driver.ping().catch(() => false);
+      if (this.connections.get(state.config.id) !== state || this.dbDrivers.get(cacheKey) !== driver) {
+        throw new Error('Connection changed while connecting.');
+      }
+      if (connected) return driver;
+      this.dbDrivers.delete(cacheKey);
+      await driver.disconnect().catch(() => {});
     }
 
     const tempConfig = { ...state.config, database };
     driver = createDriver(tempConfig.type);
     await driver.connect(tempConfig);
+    if (this.connections.get(state.config.id) !== state) {
+      await driver.disconnect().catch(() => {});
+      throw new Error('Connection changed while connecting.');
+    }
     this.dbDrivers.set(cacheKey, driver);
     return driver;
   }
@@ -506,21 +534,17 @@ export class ConnectionManager {
   }
 
   async update(config: ConnectionConfig): Promise<void> {
-    const existing = this.connections.get(config.id);
-    if (existing?.connected) {
-      await this.disconnect(config.id);
-    }
+    const closing = this.disconnect(config.id);
     this.connections.set(config.id, { config, connected: false });
+    await closing;
     await this.saveConnections();
     this._onDidChange.fire();
   }
 
   async remove(id: string): Promise<void> {
-    if (this.connections.get(id)?.connected) {
-      await this.disconnect(id);
-    }
+    const closing = this.disconnect(id);
     this.connections.delete(id);
-    this.drivers.delete(id);
+    await closing;
     await this.saveConnections();
     this._onDidChange.fire();
   }
@@ -533,6 +557,10 @@ export class ConnectionManager {
 
     const driver = createDriver(state.config.type);
     await driver.connect(state.config);
+    if (this.connections.get(id) !== state) {
+      await driver.disconnect().catch(() => {});
+      throw new Error('Connection changed while connecting.');
+    }
 
     this.drivers.set(id, driver);
     state.connected = true;
@@ -541,22 +569,25 @@ export class ConnectionManager {
 
   async disconnect(id: string): Promise<void> {
     const driver = this.drivers.get(id);
-    if (driver) {
-      await driver.disconnect();
-      this.drivers.delete(id);
-    }
-    // Disconnect cached multi-DB drivers
+    this.drivers.delete(id);
+    this.primaryDriverLocks.delete(id);
+    const cached: DatabaseDriver[] = [];
     for (const [key, dbDriver] of this.dbDrivers) {
       if (key.startsWith(`${id}:`)) {
-        await dbDriver.disconnect().catch(() => {});
         this.dbDrivers.delete(key);
+        cached.push(dbDriver);
       }
+    }
+    for (const key of this.dbDriverLocks.keys()) {
+      if (key.startsWith(`${id}:`)) this.dbDriverLocks.delete(key);
     }
     const state = this.connections.get(id);
     if (state) {
       state.connected = false;
+      this.connections.set(id, { config: state.config, connected: false });
     }
     this._onDidChange.fire();
+    await Promise.all([driver?.disconnect(), ...cached.map(dbDriver => dbDriver.disconnect().catch(() => {}))]);
   }
 
   /** Get schema for a specific database (multi-DB connections) */
@@ -640,10 +671,16 @@ export class ConnectionManager {
     return this.folders.get(id);
   }
 
-  async addFolder(name: string, color?: string, readonly?: boolean, parentFolderId?: string): Promise<ConnectionFolder> {
+  async addFolder(
+    name: string,
+    color?: string,
+    readonly?: boolean,
+    parentFolderId?: string,
+    settings?: Pick<ConnectionFolder, 'scope' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>,
+  ): Promise<ConnectionFolder> {
     const id = Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
     const sortOrder = this.folders.size;
-    const folder: ConnectionFolder = { id, name, color, readonly, sortOrder, parentFolderId };
+    const folder: ConnectionFolder = { id, name, color, readonly, sortOrder, parentFolderId, ...settings };
     this.folders.set(id, folder);
     await this.saveFolders();
     this._onDidChange.fire();
@@ -666,7 +703,7 @@ export class ConnectionManager {
     this._onDidChange.fire();
   }
 
-  async updateFolder(id: string, updates: Partial<Pick<ConnectionFolder, 'name' | 'color' | 'readonly' | 'sortOrder' | 'agentAnonymization' | 'agentAnonymizationStrategy'>>): Promise<void> {
+  async updateFolder(id: string, updates: Partial<Pick<ConnectionFolder, 'name' | 'color' | 'readonly' | 'sortOrder' | 'agentWriteApproval' | 'agentAnonymization' | 'agentAnonymizationStrategy'>>): Promise<void> {
     const folder = this.folders.get(id);
     if (!folder) return;
     Object.assign(folder, updates);
@@ -704,6 +741,18 @@ export class ConnectionManager {
       return this.folders.get(state.config.folderId)?.color;
     }
     return undefined;
+  }
+
+  /**
+   * Resolve the effective agent-write-approval policy for a connection:
+   * connection override first, then folder (walking up the folder tree),
+   * then the default 'always'.
+   */
+  getAgentWriteApproval(id: string): 'always' | 'ddl-and-admin' | 'never' {
+    const state = this.connections.get(id);
+    return state
+      ? resolveAgentWriteApproval(state.config, id => this.folders.get(id))
+      : DEFAULT_AGENT_WRITE_APPROVAL;
   }
 
   /** Check if a connection is effectively readonly (own setting or folder setting) */

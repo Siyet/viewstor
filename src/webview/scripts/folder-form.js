@@ -9,6 +9,12 @@
   const readonlyMode = $('readonlyMode');
   const scopeEl = $('scope');
 
+  function updateWriteApproval() {
+    $('agentWriteApproval').disabled = scopeEl.value === 'project';
+  }
+  scopeEl.addEventListener('change', updateWriteApproval);
+  updateWriteApproval();
+
   const colorPicker = window.ViewstorColorPicker.attach({
     textEl: folderColor,
     pickerEl: folderColorPicker,
@@ -34,6 +40,7 @@
         color: colorPicker.getValue(),
         readonly: readonlyMode.checked ? 'true' : 'false',
         scope: scopeEl.value,
+        agentWriteApproval: $('agentWriteApproval').value,
         agentAnonymization: $('agentAnonymization').value,
         agentAnonymizationStrategy: $('agentAnonymizationStrategy').value,
       },
@@ -42,17 +49,5 @@
 
   $('btnCancel').addEventListener('click', function () {
     vscode.postMessage({ type: 'cancel' });
-  });
-
-  window.addEventListener('message', function (event) {
-    const message = event.data;
-    if (message.type === 'setFolder' && message.folder) {
-      const f = message.folder;
-      folderName.value = f.name || '';
-      colorPicker.setValue(f.color || '');
-      readonlyMode.checked = !!f.readonly;
-      $('agentAnonymization').value = f.agentAnonymization || '';
-      $('agentAnonymizationStrategy').value = f.agentAnonymizationStrategy || '';
-    }
   });
 })();

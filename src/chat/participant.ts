@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { classifyAgentQuery } from '../mcp/queryRisk';
 import { ConnectionManager } from '../connections/connectionManager';
 import { QueryEditorProvider } from '../editors/queryEditor';
 import { SchemaObject } from '../types/schema';
@@ -93,6 +94,10 @@ export function registerChatParticipant(
         }
 
         const query = sqlMatch[1].trim();
+        if (classifyAgentQuery(state.config.type, query).kind !== 'read') {
+          stream.markdown(vscode.l10n.t('Chart queries must be read-only.'));
+          return;
+        }
         stream.markdown(`**Query:**\n\`\`\`sql\n${query}\n\`\`\`\n\n`);
 
         // Execute the query

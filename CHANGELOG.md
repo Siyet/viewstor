@@ -5,6 +5,7 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- **Agent write approval**. VS Code can confirm each MCP write with the full query and destination. A user connection or folder can set the approval policy. Standalone MCP requires an explicit user opt-in for writes ([#75](https://github.com/Siyet/viewstor/issues/75)).
 - **PostgreSQL pgvector**. The schema tree and column details include vector dimensions. SQL completion includes visible operators and functions from the installed extension ([#14](https://github.com/Siyet/viewstor/issues/14)).
 
 ### Fixed

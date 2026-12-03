@@ -241,7 +241,11 @@
   // Scope hint
   const scopeEl = $('scope');
   const scopeHint = $('scopeHint');
-  function updateScopeHint() { scopeHint.classList.toggle('hidden', scopeEl.value !== 'project'); }
+  function updateScopeHint() {
+    const isProject = scopeEl.value === 'project';
+    scopeHint.classList.toggle('hidden', !isProject);
+    $('agentWriteApproval').disabled = isProject;
+  }
   scopeEl.addEventListener('change', updateScopeHint);
   updateScopeHint();
 
@@ -266,6 +270,7 @@
       folderId: folderId.value || '',
       scope: scopeEl.value,
       safeMode: $('safeMode').value,
+      agentWriteApproval: $('agentWriteApproval').value,
       proxyType: proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
@@ -363,6 +368,8 @@
           folderId.value = c.folderId || '';
           scopeEl.value = c.scope || 'user';
           $('safeMode').value = c.safeMode || '';
+          $('agentWriteApproval').value = c.agentWriteApproval || '';
+          updateScopeHint();
           $('agentAnonymization').value = c.agentAnonymization || '';
           $('agentAnonymizationStrategy').value = c.agentAnonymizationStrategy || '';
           $('hiddenSchemas').value = c.hiddenSchemas ? Object.values(c.hiddenSchemas).flat().join(', ') : '';

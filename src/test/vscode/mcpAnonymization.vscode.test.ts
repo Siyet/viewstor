@@ -138,7 +138,7 @@ suite('PR #97 MCP anonymization (vscode-api e2e)', function () {
         SELECT v FROM (VALUES ('alice.johnson@example.com'), ('bob.martinez@example.com')) AS t(v)
         WHERE NOT EXISTS (SELECT 1 FROM customers_scratch WHERE email = t.v);
     `;
-    const seedRes = await exec(setup);
+    const seedRes = await (await cm.ensureDriver(PG_CONN_ID)).execute(setup);
     assert.ok(!seedRes.error, `seed failed: ${seedRes.error}`);
   });
 
@@ -440,15 +440,11 @@ suite('PR #97 MCP anonymization (vscode-api e2e)', function () {
     await cm.add(sqliteCfg);
     try {
       await cm.connect(SQLITE_CONN);
-      // Seed via the driver directly through executeQuery
-      await vscode.commands.executeCommand(
-        'viewstor.mcp.executeQuery', SQLITE_CONN,
-        'CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT, email TEXT, dob TEXT)',
-      );
-      await vscode.commands.executeCommand(
-        'viewstor.mcp.executeQuery', SQLITE_CONN,
-        'INSERT INTO customers VALUES (1, \'Alice\', \'a@x.com\', \'1988-03-12\')',
-      );
+      const driver = await cm.ensureDriver(SQLITE_CONN);
+      const created = await driver.execute('CREATE TABLE customers (id INTEGER PRIMARY KEY, full_name TEXT, email TEXT, dob TEXT)');
+      assert.ok(!created.error, created.error);
+      const inserted = await driver.execute('INSERT INTO customers VALUES (1, \'Alice\', \'a@x.com\', \'1988-03-12\')');
+      assert.ok(!inserted.error, inserted.error);
       const res = await vscode.commands.executeCommand<ExecuteResult>(
         'viewstor.mcp.executeQuery', SQLITE_CONN, 'SELECT * FROM customers',
       );

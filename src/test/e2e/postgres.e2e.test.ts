@@ -178,8 +178,10 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     try {
       const before = await driver.execute('SELECT last_value, is_called FROM custom_seq');
       const ensureDriver = vi.fn(async () => readonlyDriver);
+      const readonlyConfig = { ...config, readonly: true };
       const store = {
-        get: () => ({ ...config, readonly: true }),
+        get: () => readonlyConfig,
+        getDriver: () => undefined,
         getAnonymizationPolicy: () => ({ mode: 'off', strategy: 'hash' }),
         ensureDriver,
       } as unknown as import('../../mcp-server/connectionStore').ConnectionStore;

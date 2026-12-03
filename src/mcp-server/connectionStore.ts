@@ -24,6 +24,8 @@ export class ConnectionStore {
   private dbDrivers = new Map<string, DatabaseDriver>();
   private dbDriverLocks = new Map<string, Promise<DatabaseDriver>>();
   private settings: StandaloneMcpSettings = {};
+  private generation = 0;
+  private userConfigSnapshot: fs.BigIntStats | undefined;
 
   constructor() {
     this.reload();
@@ -33,6 +35,7 @@ export class ConnectionStore {
     this.connections.clear();
     this.folders.clear();
     this.settings = {};
+    this.userConfigSnapshot = undefined;
     // Load user-level config
     this.loadFile(USER_CONFIG_FILE, 'user');
 
@@ -48,23 +51,36 @@ export class ConnectionStore {
   private loadFile(filePath: string, scope: 'user' | 'project') {
     try {
       if (!fs.existsSync(filePath)) return;
+      const before = scope === 'user' ? fs.statSync(filePath, { bigint: true }) : undefined;
       const raw = fs.readFileSync(filePath, 'utf8');
       const data: ConfigData = JSON.parse(raw);
       for (const config of data.connections || []) {
         config.scope = scope;
-        this.connections.set(config.id, config);
+        if (!this.connections.has(config.id)) this.connections.set(config.id, config);
       }
       for (const folder of data.folders || []) {
         folder.scope = scope;
-        this.folders.set(folder.id, folder);
+        if (!this.folders.has(folder.id)) this.folders.set(folder.id, folder);
       }
       // Security settings are user-owned: a project file must never be able to
       // override an `off` / `restricted` policy chosen in the user config.
-      if (scope === 'user' && data.settings) {
-        this.settings = { ...data.settings };
+      if (scope === 'user') {
+        if (data.settings) this.settings = { ...data.settings };
+        const after = fs.statSync(filePath, { bigint: true });
+        if (before && sameFileVersion(before, after)) this.userConfigSnapshot = after;
       }
     } catch {
       // File doesn't exist or invalid JSON — skip silently
+    }
+  }
+
+  /** Check a persisted write permission against the profile loaded by this process. */
+  isUserConfigCurrent(): boolean {
+    if (this.userConfigSnapshot === undefined) return false;
+    try {
+      return sameFileVersion(this.userConfigSnapshot, fs.statSync(USER_CONFIG_FILE, { bigint: true }));
+    } catch {
+      return false;
     }
   }
 
@@ -98,8 +114,13 @@ export class ConnectionStore {
     const config = this.connections.get(id);
     if (!config) throw new Error(`Connection "${id}" not found`);
 
+    const generation = this.generation;
     const driver = createDriver(config.type);
     await driver.connect(config);
+    if (generation !== this.generation || this.connections.get(id) !== config) {
+      await driver.disconnect();
+      throw new Error('Connection changed while connecting. Submit the query again.');
+    }
     this.drivers.set(id, driver);
     return driver;
   }
@@ -121,10 +142,16 @@ export class ConnectionStore {
       return this.ensureDriver(id);
     }
 
+    const generation = this.generation;
     const cacheKey = `${id}:${database}`;
     const cached = this.dbDrivers.get(cacheKey);
     if (cached) {
-      try { await cached.ping(); return cached; } catch { this.dbDrivers.delete(cacheKey); }
+      const connected = await cached.ping().catch(() => false);
+      if (generation !== this.generation || this.connections.get(id) !== config) {
+        throw new Error('Connection changed while connecting. Submit the query again.');
+      }
+      if (connected) return cached;
+      this.dbDrivers.delete(cacheKey);
     }
 
     const inflight = this.dbDriverLocks.get(cacheKey);
@@ -133,6 +160,10 @@ export class ConnectionStore {
     const promise = (async () => {
       const driver = createDriver(config.type);
       await driver.connect({ ...config, database });
+      if (generation !== this.generation || this.connections.get(id) !== config) {
+        await driver.disconnect();
+        throw new Error('Connection changed while connecting. Submit the query again.');
+      }
       this.dbDrivers.set(cacheKey, driver);
       return driver;
     })();
@@ -140,7 +171,7 @@ export class ConnectionStore {
     try {
       return await promise;
     } finally {
-      this.dbDriverLocks.delete(cacheKey);
+      if (this.dbDriverLocks.get(cacheKey) === promise) this.dbDriverLocks.delete(cacheKey);
     }
   }
 
@@ -180,21 +211,15 @@ export class ConnectionStore {
   }
 
   async disconnectAll() {
-    for (const [id, driver] of this.drivers) {
-      try {
-        await driver.disconnect();
-      } catch {
-        // Ignore disconnect errors during cleanup
-      }
-      this.drivers.delete(id);
-    }
-    for (const [key, driver] of this.dbDrivers) {
-      try {
-        await driver.disconnect();
-      } catch {
-        // Ignore disconnect errors during cleanup
-      }
-      this.dbDrivers.delete(key);
-    }
+    this.generation++;
+    const drivers = [...this.drivers.values(), ...this.dbDrivers.values()];
+    this.drivers.clear();
+    this.dbDrivers.clear();
+    this.dbDriverLocks.clear();
+    await Promise.allSettled(drivers.map(driver => driver.disconnect()));
   }
+}
+
+function sameFileVersion(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }

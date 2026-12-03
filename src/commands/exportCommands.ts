@@ -175,15 +175,7 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
     vscode.commands.registerCommand('viewstor._openQueryFromMcp', async (
       connectionId: string, query: string, databaseName?: string,
     ) => {
-      await queryEditorProvider.openNewQuery(connectionId, databaseName);
-      const editor = vscode.window.activeTextEditor;
-      if (editor) {
-        const lastLine = editor.document.lineCount - 1;
-        const lastChar = editor.document.lineAt(lastLine).text.length;
-        await editor.edit(editBuilder => {
-          editBuilder.insert(new vscode.Position(lastLine, lastChar), query);
-        });
-      }
+      return queryEditorProvider.openNewQuery(connectionId, databaseName, query);
     }),
   );
 }

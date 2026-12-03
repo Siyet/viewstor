@@ -1,4 +1,5 @@
 export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite';
+export type AgentWriteApproval = 'always' | 'ddl-and-admin' | 'never';
 
 export interface StandaloneMcpSettings {
   allowAddConnection?: 'off' | 'restricted' | 'unrestricted';
@@ -18,6 +19,7 @@ export interface ConnectionConfig {
   folderId?: string;
   color?: string;
   readonly?: boolean;
+  agentWriteApproval?: AgentWriteApproval;
   /** Multiple databases to connect to (PG/CH). If empty, uses `database` field. */
   databases?: string[];
   /** Hidden schemas per database: { "mydb": ["pg_catalog", "information_schema"] } */
@@ -77,6 +79,7 @@ export interface ConnectionFolder {
   name: string;
   color?: string;
   readonly?: boolean;
+  agentWriteApproval?: AgentWriteApproval;
   sortOrder: number;
   parentFolderId?: string;
   scope?: 'user' | 'project';

@@ -2,7 +2,7 @@ import { DatabaseDriver } from '../types/driver';
 
 const READ_VERB_RE = /^\s*(SELECT|WITH|EXPLAIN|SHOW|VALUES|TABLE|DESCRIBE|DESC)\b/i;
 // Verbs that mutate state — anywhere they appear (CTE body, EXPLAIN target, etc.) the statement is NOT read-only.
-const WRITE_VERB_RE = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|COPY|REPLACE|VACUUM|REFRESH|REINDEX|CALL|LOCK|NOTIFY|LISTEN|UNLISTEN|RESET|COMMIT|ROLLBACK|SAVEPOINT|INTO)\b/i;
+const WRITE_VERB_RE = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|COPY|REPLACE(?!\s*\()|VACUUM|REFRESH|REINDEX|CALL|LOCK|NOTIFY|LISTEN|UNLISTEN|RESET|COMMIT|ROLLBACK|SAVEPOINT|INTO)\b/i;
 // Known PostgreSQL functions that mutate sequences, sessions, files, or server state
 // despite appearing inside an otherwise ordinary SELECT. Also conservatively reject
 // Unicode-escaped quoted function identifiers (`U&"..."`, optionally with UESCAPE).
@@ -47,8 +47,20 @@ function maskLiteralsAndComments(sql: string): { masked: string; functionScan: s
     masked += spaces;
     functionScan += spaces;
   };
+  const marker = /[Ee]'|['"`$]|--|\/\*/g;
   let i = 0;
   while (i < sql.length) {
+    // Copy ordinary SQL in one span and keep the existing rules for each marker.
+    marker.lastIndex = i;
+    const next = marker.exec(sql)?.index ?? sql.length;
+    if (next > i) {
+      const plain = sql.slice(i, next);
+      masked += plain;
+      functionScan += plain;
+      i = next;
+      if (i === sql.length) break;
+    }
+
     const ch = sql[i];
     // Single-line comment
     if (ch === '-' && sql[i + 1] === '-') {
@@ -163,7 +175,10 @@ function maskLiteralsAndComments(sql: string): { masked: string; functionScan: s
  * write-verb regex. Only the side-effect function scan uses the second masked form.
  */
 export function isReadOnlyQuery(sql: string): boolean {
-  const { masked, functionScan, hasAmbiguousEscape } = maskLiteralsAndComments(sql);
+  // Without any quote or comment marker the original text is already unmasked.
+  const { masked, functionScan, hasAmbiguousEscape } = /['"`$]|--|\/\*/.test(sql)
+    ? maskLiteralsAndComments(sql)
+    : { masked: sql, functionScan: sql, hasAmbiguousEscape: false };
   if (hasAmbiguousEscape) return false;
   // Split on ; outside of (already masked) strings/comments
   const parts = masked.split(';').map(p => p.trim()).filter(p => p.length > 0);
@@ -173,7 +188,7 @@ export function isReadOnlyQuery(sql: string): boolean {
     if (EXPLAIN_ANALYZE_RE.test(part)) return false;
     if (WRITE_VERB_RE.test(part)) return false;
   }
-  return !SIDE_EFFECT_FUNCTION_RE.test(masked) && !SIDE_EFFECT_FUNCTION_RE.test(functionScan);
+  return !SIDE_EFFECT_FUNCTION_RE.test(masked) && (functionScan === masked || !SIDE_EFFECT_FUNCTION_RE.test(functionScan));
 }
 
 export function levenshtein(a: string, b: string): number {

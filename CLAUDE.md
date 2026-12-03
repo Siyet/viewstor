@@ -174,11 +174,18 @@ Relationship lines use lower base opacity below `3×`; hover highlighting and to
 ### Chat Participant
 `src/chat/participant.ts` — Copilot Chat participant `@viewstor`. Registered via `vscode.chat.createChatParticipant()`. Slash commands: `/schema` (dump schema), `/describe <table>` (table info), `/query` (generate SQL), `/chart` (generate SQL + open chart visualization). Resolves active connection from query editor URI or first connected connection. Injects schema context (tables + columns + types) as system prompt. Uses `vscode.lm.selectChatModels()` to forward to Copilot LLM. Respects readonly mode in system prompt. Requires VS Code 1.93+.
 
+### MCP Agent Safe Mode
+`src/mcp/queryRisk.ts` classifies agent queries. SQL reads use the shared read-only check. Redis reads use the command parsed by the driver. The default `always` asks for every non-read in VS Code. `ddl-and-admin` allows classified data writes in VS Code, and `never` skips write confirmation. Unclassified queries require approval under the first two policies. The policy comes from a user connection, its user folder or ancestors. Project connections use the default.
+
+- In-process (`src/mcp/server.ts`): VS Code prompts for the exact query and destination. Approval applies to that call. The connection and access policy are rechecked before execution.
+- Standalone (`src/mcp-server/queryExecutor.ts`): non-reads require `never`. Other modes return `approval_required` with the classification and approval mode.
+- Read-only connections and chart tools reject non-reads with `readonly_blocked`. The lexical check complements database permissions.
+
 ### MCP
 `src/mcp/server.ts` — 7 VS Code commands for AI agents:
 - `viewstor.mcp.listConnections` → connection list with status
 - `viewstor.mcp.getSchema` → flattened schema (name, type, path, detail)
-- `viewstor.mcp.executeQuery` → SQL execution (readonly enforced: only SELECT/EXPLAIN/SHOW/WITH)
+- `viewstor.mcp.executeQuery` → query execution subject to read-only settings and agent write approval
 - `viewstor.mcp.getTableData` → rows with column metadata
 - `viewstor.mcp.getTableInfo` → column details with PK/nullable
 - `viewstor.mcp.visualize` → execute query and open chart panel

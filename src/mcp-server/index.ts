@@ -171,7 +171,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case 'execute_query':
-        return handleExecuteQuery(store, args as { connectionId: string; query: string; database?: string });
+        return await handleExecuteQuery(store, args as { connectionId: string; query: string; database?: string });
 
       case 'get_table_data': {
         const { connectionId, tableName, schema, limit, database } = args as {
@@ -202,14 +202,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return handleAddConnection(store, args);
 
       case 'reload_connections': {
-        await store.disconnectAll();
+        const disconnecting = store.disconnectAll();
         store.reload();
+        await disconnecting;
         const all = store.getAll();
         return jsonResponse({ message: `Reloaded ${all.length} connection(s)`, connections: all.map(c => c.name) });
       }
 
       case 'build_chart':
-        return handleBuildChart(store, args as unknown as BuildChartInput);
+        return await handleBuildChart(store, args as unknown as BuildChartInput);
 
       case 'export_grafana_dashboard': {
         const { connectionId: grafConnId, query: grafQuery, chartType: grafChartType, title: grafTitle, xColumn: grafX, yColumns: grafY } = args as {
