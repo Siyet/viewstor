@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -61,7 +62,7 @@ export class QueryFileManager {
     const content = initialContent
       ? header + '\n' + initialContent
       : header + '\n';
-    const fileName = `query_${Date.now()}.sql`;
+    const fileName = `query_${randomUUID()}.sql`;
     const filePath = path.join(this.tmpDir, fileName);
     fs.writeFileSync(filePath, content, 'utf-8');
 

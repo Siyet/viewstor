@@ -1,11 +1,13 @@
-import { Client, types } from 'pg';
+import { Client, QueryArrayResult, types } from 'pg';
 import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
 import { CompletionItem } from '../types/driver';
-import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo } from '../types/schema';
+import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo, ForeignKeyInfo } from '../types/schema';
 import { createSSHTunnel, createSocks5Connection, TunnelInfo } from '../connections/tunnel';
 import { quoteIdentifier } from '../utils/queryHelpers';
+import { wrapError } from '../utils/errors';
+import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, PGVECTOR_COMPLETION_LABELS, POSTGRES_COMPLETION_OBJECTS, pgVectorCompletionItems } from './pgvector';
 
 // Return raw strings for bigint, numeric, etc. instead of JS number
 types.setTypeParser(20, (val: string) => val); // int8
@@ -45,6 +47,9 @@ export class PostgresDriver implements DatabaseDriver {
       password: config.password,
       database: config.database,
       ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
+      // Enforce read-only connections and deterministic string parsing at the database
+      // layer too. The MCP lexical guard cannot make user-defined functions safe.
+      options: config.readonly ? '-c default_transaction_read_only=on -c standard_conforming_strings=on' : undefined,
       connectionTimeoutMillis: 10000,
       ...(stream ? { stream: () => stream as never } : {}),
     });
@@ -136,7 +141,7 @@ export class PostgresDriver implements DatabaseDriver {
         rows: [],
         rowCount: 0,
         executionTimeMs: Date.now() - start,
-        error: err instanceof Error ? err.message : String(err),
+        error: wrapError(err),
       };
     }
   }
@@ -168,6 +173,11 @@ export class PostgresDriver implements DatabaseDriver {
     const columnsRes = await this.client!.query(`
       SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.udt_name, c.is_nullable,
              c.column_default,
+             ${PGVECTOR_COLUMN_DIMENSION} AS vector_dimension,
+             col_description(
+               (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass::oid,
+               c.ordinal_position::int
+             ) AS comment,
              CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END as is_pk
       FROM information_schema.columns c
       LEFT JOIN (
@@ -230,7 +240,8 @@ export class PostgresDriver implements DatabaseDriver {
       if (!columnsMap.has(key)) columnsMap.set(key, []);
       const badges = [];
       if (row.is_pk) badges.push('PK');
-      const displayType = row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type;
+      const vectorType = formatVectorType(row.udt_name, row.vector_dimension);
+      const displayType = vectorType ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type);
       const detail = `${displayType}${badges.length ? ' (' + badges.join(', ') + ')' : ''}`;
       const indexNames = columnIndexesMap.get(`${row.table_schema}.${row.table_name}.${row.column_name}`);
       const notNullable = row.is_nullable === 'NO' && !row.is_pk;
@@ -239,6 +250,7 @@ export class PostgresDriver implements DatabaseDriver {
         type: 'column',
         schema: row.table_schema,
         detail,
+        comment: row.comment ?? undefined,
         indexNames: indexNames && indexNames.length > 0 ? indexNames : undefined,
         notNullable: notNullable || undefined,
       });
@@ -369,9 +381,15 @@ export class PostgresDriver implements DatabaseDriver {
           ORDER BY ku.ordinal_position
         `, [schema, name]);
 
-        const pkColumns = new Set(pkRes.rows.map((r: any) => r.column_name));
+        const pkColumns = new Set(pkRes.rows.map((r: { column_name: string }) => r.column_name));
 
-        const colDefs = colsRes.rows.map((r: any) => {
+        const colDefs = colsRes.rows.map((r: {
+          column_name: string;
+          data_type: string;
+          is_nullable: string;
+          column_default: string | null;
+          character_maximum_length: number | null;
+        }) => {
           let def = `  "${r.column_name}" ${r.data_type}`;
           if (r.character_maximum_length) def += `(${r.character_maximum_length})`;
           if (r.column_default) def += ` DEFAULT ${r.column_default}`;
@@ -505,6 +523,7 @@ export class PostgresDriver implements DatabaseDriver {
         c.udt_name,
         c.is_nullable,
         c.column_default,
+        ${PGVECTOR_COLUMN_DIMENSION} AS vector_dimension,
         CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END as is_pk,
         col_description(
           (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass::oid,
@@ -524,7 +543,7 @@ export class PostgresDriver implements DatabaseDriver {
 
     const columns: ColumnInfo[] = res.rows.map(row => ({
       name: row.column_name,
-      dataType: row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type,
+      dataType: formatVectorType(row.udt_name, row.vector_dimension) ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type),
       nullable: row.is_nullable === 'YES',
       isPrimaryKey: row.is_pk,
       defaultValue: row.column_default,
@@ -611,6 +630,62 @@ export class PostgresDriver implements DatabaseDriver {
     return new Set(res.rows.map((r: { attname: string }) => r.attname));
   }
 
+  async getForeignKeys(schema?: string): Promise<ForeignKeyInfo[]> {
+    const res = await this.client!.query(`
+      SELECT tc.constraint_name,
+             tc.table_schema AS source_schema,
+             tc.table_name AS source_table,
+             array_agg(source_col.column_name ORDER BY source_col.ordinal_position) AS source_columns,
+             target_col.table_schema AS target_schema,
+             target_col.table_name AS target_table,
+             array_agg(target_col.column_name ORDER BY source_col.ordinal_position) AS target_columns,
+             rc.delete_rule,
+             rc.update_rule
+      FROM information_schema.table_constraints tc
+      JOIN information_schema.referential_constraints rc
+        ON rc.constraint_catalog = tc.constraint_catalog
+       AND rc.constraint_schema = tc.constraint_schema
+       AND rc.constraint_name = tc.constraint_name
+      JOIN information_schema.key_column_usage source_col
+        ON source_col.constraint_catalog = tc.constraint_catalog
+       AND source_col.constraint_schema = tc.constraint_schema
+       AND source_col.constraint_name = tc.constraint_name
+      JOIN information_schema.key_column_usage target_col
+        ON target_col.constraint_catalog = rc.unique_constraint_catalog
+       AND target_col.constraint_schema = rc.unique_constraint_schema
+       AND target_col.constraint_name = rc.unique_constraint_name
+       AND target_col.ordinal_position = source_col.position_in_unique_constraint
+      WHERE tc.constraint_type = 'FOREIGN KEY'
+        AND ($1::text IS NULL OR tc.table_schema = $1)
+      GROUP BY tc.constraint_name, tc.table_schema, tc.table_name,
+               target_col.table_schema, target_col.table_name,
+               rc.delete_rule, rc.update_rule
+      ORDER BY tc.table_schema, tc.table_name, tc.constraint_name
+    `, [schema ?? null]);
+
+    return res.rows.map((row: {
+      constraint_name: string;
+      source_schema: string;
+      source_table: string;
+      source_columns: unknown;
+      target_schema: string;
+      target_table: string;
+      target_columns: unknown;
+      delete_rule: string | null;
+      update_rule: string | null;
+    }) => ({
+      name: row.constraint_name,
+      sourceSchema: row.source_schema,
+      sourceTable: row.source_table,
+      sourceColumns: toStringArray(row.source_columns),
+      targetSchema: row.target_schema,
+      targetTable: row.target_table,
+      targetColumns: toStringArray(row.target_columns),
+      onDelete: row.delete_rule ?? undefined,
+      onUpdate: row.update_rule ?? undefined,
+    }));
+  }
+
   async getTableObjects(name: string, schema = 'public'): Promise<TableObjects> {
     // Indexes (excluding primary key indexes).
     // indnkeyatts < indnatts means the trailing columns are INCLUDE'd (covering), not key columns.
@@ -634,7 +709,14 @@ export class PostgresDriver implements DatabaseDriver {
       ORDER BY i.relname
     `, [schema, name]);
 
-    const indexes: IndexInfo[] = indexesRes.rows.map((row: any) => {
+    const indexes: IndexInfo[] = indexesRes.rows.map((row: {
+      index_name: string;
+      all_columns: unknown;
+      nkey_atts: string | number;
+      is_unique: boolean;
+      index_type: string;
+      predicate: string | null;
+    }) => {
       const allCols = toStringArray(row.all_columns);
       const nkey = parseInt(String(row.nkey_atts), 10) || allCols.length;
       const included = allCols.slice(nkey);
@@ -673,11 +755,20 @@ export class PostgresDriver implements DatabaseDriver {
       ORDER BY tc.constraint_type, tc.constraint_name
     `, [schema, name]);
 
-    const constraints: ConstraintInfo[] = constraintsRes.rows.map((row: any) => ({
+    const constraints: ConstraintInfo[] = constraintsRes.rows.map((row: {
+      constraint_name: string;
+      constraint_type: string;
+      columns: unknown;
+      ref_table: string | null;
+      ref_columns: unknown;
+      delete_rule: string | null;
+      update_rule: string | null;
+      check_clause: string | null;
+    }) => ({
       name: row.constraint_name,
       type: row.constraint_type as ConstraintInfo['type'],
       columns: toStringArray(row.columns),
-      referencedTable: row.constraint_type === 'FOREIGN KEY' ? row.ref_table : undefined,
+      referencedTable: row.constraint_type === 'FOREIGN KEY' ? (row.ref_table ?? undefined) : undefined,
       referencedColumns: row.constraint_type === 'FOREIGN KEY'
         ? toStringArray(row.ref_columns) : undefined,
       onDelete: row.delete_rule ?? undefined,
@@ -706,7 +797,12 @@ export class PostgresDriver implements DatabaseDriver {
       ORDER BY t.tgname
     `, [schema, name]);
 
-    const triggers: TriggerInfo[] = triggersRes.rows.map((row: any) => ({
+    const triggers: TriggerInfo[] = triggersRes.rows.map((row: {
+      trigger_name: string;
+      timing: string;
+      events: string;
+      function_name: string;
+    }) => ({
       name: row.trigger_name,
       timing: row.timing,
       events: row.events,
@@ -727,7 +823,14 @@ export class PostgresDriver implements DatabaseDriver {
       ORDER BY s.relname
     `, [schema, name]);
 
-    const sequences: SequenceInfo[] = sequencesRes.rows.map((row: any) => ({
+    const sequences: SequenceInfo[] = sequencesRes.rows.map((row: {
+      seq_name: string;
+      data_type: string | null;
+      start_value: string | number | bigint | null;
+      increment_by: string | number | bigint | null;
+      min_value: string | number | bigint | null;
+      max_value: string | number | bigint | null;
+    }) => ({
       name: row.seq_name,
       dataType: row.data_type ?? undefined,
       startValue: row.start_value != null ? Number(row.start_value) : undefined,
@@ -791,8 +894,22 @@ export class PostgresDriver implements DatabaseDriver {
     const lastVacuum = toDate(stat.last_vacuum) || toDate(stat.last_autovacuum);
     const lastAnalyze = toDate(stat.last_analyze) || toDate(stat.last_autoanalyze);
 
+    // PostgreSQL stores reltuples = -1 for relations that have no usable
+    // estimate (notably regular views). Never expose that internal sentinel as
+    // a row count. Statistics are fetched explicitly by the user, so an exact
+    // COUNT(*) is a useful fallback; if it fails, render the metric as missing.
+    let rowCount = toNumber(sizes.est_rows);
+    const rowCountIsEstimated = rowCount !== null && rowCount >= 0;
+    if (!rowCountIsEstimated) {
+      rowCount = null;
+      try {
+        const countRes = await this.client!.query(`SELECT COUNT(*) AS cnt FROM ${qualified}`);
+        rowCount = toNumber(countRes.rows[0]?.cnt);
+      } catch { /* inaccessible or non-selectable relation — keep the value missing */ }
+    }
+
     return [
-      { key: 'row_count', label: 'Row count (estimated)', value: toNumber(sizes.est_rows), unit: 'count' },
+      { key: 'row_count', label: rowCountIsEstimated ? 'Row count (estimated)' : 'Row count', value: rowCount, unit: 'count' },
       { key: 'live_tuples', label: 'Live tuples', value: liveTuples, unit: 'count' },
       { key: 'dead_tuples', label: 'Dead tuples', value: deadTuples, unit: 'count', badWhen: 'higher' },
       { key: 'dead_tuples_pct', label: 'Dead tuples %', value: deadPct !== null ? Number(deadPct.toFixed(2)) : null, unit: 'percent', badWhen: 'higher' },
@@ -806,56 +923,52 @@ export class PostgresDriver implements DatabaseDriver {
       { key: 'tup_inserted', label: 'Tuples inserted', value: toNumber(stat.n_tup_ins), unit: 'count' },
       { key: 'tup_updated', label: 'Tuples updated', value: toNumber(stat.n_tup_upd), unit: 'count' },
       { key: 'tup_deleted', label: 'Tuples deleted', value: toNumber(stat.n_tup_del), unit: 'count' },
+      { key: 'last_modified', label: 'Last modified', value: null, unit: 'date' },
     ];
   }
 
   async getCompletions(): Promise<CompletionItem[]> {
     const items: CompletionItem[] = [];
 
-    // Schemas
-    const schemasRes = await this.client!.query(
-      'SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN (\'pg_catalog\',\'information_schema\',\'pg_toast\') ORDER BY schema_name'
-    );
-    for (const r of schemasRes.rows) {
-      items.push({ label: r.schema_name, kind: 'schema' });
+    // A batch of static catalog reads returns one result per statement.
+    const [objects, columns, enums, vectors] = await this.client!.query({ rowMode: 'array', text: `
+      ${POSTGRES_COMPLETION_OBJECTS};
+      SELECT table_name, column_name, data_type, udt_name
+      FROM information_schema.columns
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY table_name, ordinal_position;
+      SELECT t.typname, e.enumlabel
+      FROM pg_type t
+      JOIN pg_enum e ON t.oid = e.enumtypid
+      JOIN pg_namespace n ON t.typnamespace = n.oid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY t.typname, e.enumsortorder;
+      ${PGVECTOR_COMPLETION_LABELS};
+    ` }) as unknown as [
+      QueryArrayResult<[string, 'schema' | 'view' | 'table', string | null, number]>,
+      QueryArrayResult<[string, string, string, string]>,
+      QueryArrayResult<[string, string]>,
+      QueryArrayResult<[string]>,
+    ];
+    for (const [label, kind, schema] of objects.rows) {
+      if (kind === 'schema') {
+        items.push({ label, kind });
+      } else {
+        items.push({ label, kind, detail: schema !== null && schema !== 'public' ? schema : undefined });
+      }
     }
 
-    // Tables and views
-    const tablesRes = await this.client!.query(
-      'SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_schema, table_name'
-    );
-    for (const r of tablesRes.rows) {
-      items.push({
-        label: r.table_name,
-        kind: r.table_type === 'VIEW' ? 'view' : 'table',
-        detail: r.table_schema !== 'public' ? r.table_schema : undefined,
-      });
-    }
-
-    // Columns
-    const colsRes = await this.client!.query(
-      'SELECT table_name, column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_name, ordinal_position'
-    );
-
-    // Enum values per type (exclude system schemas)
-    const enumRes = await this.client!.query(
-      'SELECT t.typname, e.enumlabel FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid JOIN pg_namespace n ON t.typnamespace = n.oid WHERE n.nspname NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY t.typname, e.enumsortorder'
-    );
     const enumMap = new Map<string, string[]>();
-    for (const r of enumRes.rows) {
-      if (!enumMap.has(r.typname)) enumMap.set(r.typname, []);
-      enumMap.get(r.typname)!.push(r.enumlabel);
+    for (const [type, value] of enums.rows) {
+      if (!enumMap.has(type)) enumMap.set(type, []);
+      enumMap.get(type)!.push(value);
     }
 
-    for (const r of colsRes.rows) {
-      items.push({
-        label: r.column_name,
-        kind: 'column',
-        detail: r.data_type,
-        parent: r.table_name,
-        enumValues: enumMap.get(r.udt_name),
-      });
+    for (const [table, label, detail, type] of columns.rows) {
+      items.push({ label, kind: 'column', detail, parent: table, enumValues: enumMap.get(type) });
     }
+
+    items.push(...pgVectorCompletionItems(new Set(vectors.rows.map(([label]) => label))));
 
     return items;
   }

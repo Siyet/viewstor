@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ConnectionManager } from '../connections/connectionManager';
-import { ConnectionState } from '../types/connection';
+import { ConnectionConfig, ConnectionState } from '../types/connection';
 import { SchemaObject, SchemaObjectType } from '../types/schema';
 
 const MIME_TYPE = 'application/vnd.code.tree.viewstor.connections';
@@ -243,12 +243,12 @@ export class ConnectionTreeProvider implements vscode.TreeDataProvider<Connectio
     item.itemType = 'connection';
     item.contextValue = connected ? 'connection-connected' : 'connection-disconnected';
     const iconColor = colorToThemeColor(this.connectionManager.getConnectionColor(config.id));
-    // Kafka has no bundled icon in the viewstor icon font — fall back to a codicon.
     const iconId = config.type === 'kafka' ? 'broadcast' : `viewstor-${config.type}`;
     item.iconPath = new vscode.ThemeIcon(iconId, iconColor);
-    item.description = connected
-      ? (config.type === 'sqlite' ? (config.database || ':memory:') : `${config.host}:${config.port}`)
+    const hostDesc = connected
+      ? (config.type === 'sqlite' ? (config.database || ':memory:') : describeEndpoint(config))
       : '';
+    item.description = config.agentCreated ? (hostDesc ? `${hostDesc} · agent` : 'agent') : hostDesc;
     item.command = { command: 'viewstor._noop', title: '' };
     return item;
   }
@@ -304,6 +304,15 @@ export class ConnectionTreeProvider implements vscode.TreeDataProvider<Connectio
   }
 }
 
+// SSH-proxied connections dial 127.0.0.1:<forwarded-port> internally — showing that
+// in the tree is meaningless to the user, so show the SSH endpoint they actually reach.
+function describeEndpoint(config: ConnectionConfig): string {
+  if (config.proxy?.type === 'ssh' && config.proxy.sshHost) {
+    return `${config.proxy.sshHost}:${config.proxy.sshPort || 22}`;
+  }
+  return `${config.host}:${config.port}`;
+}
+
 function schemaIcon(type: SchemaObjectType): string {
   switch (type) {
     case 'database': return 'database';
@@ -317,9 +326,6 @@ function schemaIcon(type: SchemaObjectType): string {
     case 'trigger': return 'zap';
     case 'sequence': return 'symbol-number';
     case 'group': return 'list-flat';
-    case 'topic': return 'inbox';
-    case 'partition': return 'symbol-numeric';
-    case 'consumer-group': return 'organization';
     default: return 'symbol-misc';
   }
 }

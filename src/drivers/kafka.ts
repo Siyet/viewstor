@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { TextDecoder } from 'node:util';
+import type { Admin, Kafka as KafkaClient, KafkaConfig, KafkaMessage, SASLOptions } from 'kafkajs';
 import { DatabaseDriver } from '../types/driver';
-import { ConnectionConfig } from '../types/connection';
+import { ConnectionConfig, isKafkaSaslMechanism } from '../types/connection';
 import { QueryResult, QueryColumn, MAX_RESULT_ROWS } from '../types/query';
 import { SchemaObject, TableInfo } from '../types/schema';
 
@@ -24,56 +27,65 @@ import { SchemaObject, TableInfo } from '../types/schema';
  * Readonly connections reject PRODUCE.
  */
 export class KafkaDriver implements DatabaseDriver {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private client: any;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private admin: any;
+  private client?: KafkaClient;
+  private admin?: Admin;
   private readonlyMode = false;
 
   async connect(config: ConnectionConfig): Promise<void> {
-    // Lazy-load kafkajs so it's only resolved on first kafka connect.
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Kafka } = require('kafkajs');
-
-    this.readonlyMode = !!config.readonly;
-
-    const brokers = parseBrokerList(config.host, config.port);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const kafkaConfig: any = {
+    const { Kafka, logLevel }: typeof import('kafkajs') = require('kafkajs');
+    const kafkaConfig: KafkaConfig = {
       clientId: 'viewstor',
-      brokers,
+      brokers: parseBrokerList(config.host, config.port),
       connectionTimeout: 10000,
       requestTimeout: 15000,
+      retry: { retries: 1 },
+      logLevel: logLevel.ERROR,
+      logCreator: () => ({ namespace, log }) => console.error(`[Kafka ${namespace}] ${log.message}`),
+      ssl: config.ssl || false,
     };
-    if (config.ssl) kafkaConfig.ssl = true;
     if (config.username) {
-      kafkaConfig.sasl = {
-        mechanism: (config.options?.saslMechanism as 'plain' | 'scram-sha-256' | 'scram-sha-512') || 'plain',
-        username: config.username,
-        password: config.password || '',
-      };
+      const mechanism = config.options?.saslMechanism ?? 'plain';
+      if (!isKafkaSaslMechanism(mechanism)) {
+        throw new Error('Unsupported Kafka SASL mechanism');
+      }
+      if (!config.password) throw new Error('Kafka SASL requires a password');
+      kafkaConfig.sasl = { mechanism, username: config.username, password: config.password } as SASLOptions;
     }
 
-    this.client = new Kafka(kafkaConfig);
-    this.admin = this.client.admin();
-    await this.admin.connect();
+    const client = new Kafka(kafkaConfig);
+    const admin = client.admin();
+    try {
+      await admin.connect();
+    } catch (err) {
+      await admin.disconnect().catch(() => {});
+      throw err;
+    }
+    this.client = client;
+    this.admin = admin;
+    this.readonlyMode = Boolean(config.readonly);
   }
 
   async disconnect(): Promise<void> {
-    try {
-      await this.admin?.disconnect();
-    } catch { /* noop */ }
+    const admin = this.admin;
     this.admin = undefined;
     this.client = undefined;
+    await admin?.disconnect();
   }
 
   async ping(): Promise<boolean> {
+    if (!this.admin) return false;
     try {
       await this.admin.listTopics();
       return true;
     } catch {
       return false;
     }
+  }
+
+  private getConnection() {
+    if (!this.client || !this.admin) throw new Error('Kafka connection is closed');
+    return { client: this.client, admin: this.admin };
   }
 
   async execute(query: string): Promise<QueryResult> {
@@ -84,10 +96,11 @@ export class KafkaDriver implements DatabaseDriver {
         return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
       }
 
+      const { client, admin } = this.getConnection();
       switch (cmd.kind) {
         case 'list-topics': {
-          const topics = await this.admin.listTopics();
-          const metadata = await this.admin.fetchTopicMetadata({ topics });
+          const topics = await admin.listTopics();
+          const metadata = await admin.fetchTopicMetadata({ topics });
           const rows = metadata.topics.map((t: { name: string; partitions: unknown[] }) => ({
             topic: t.name,
             partitions: t.partitions.length,
@@ -103,7 +116,7 @@ export class KafkaDriver implements DatabaseDriver {
           };
         }
         case 'list-groups': {
-          const res = await this.admin.listGroups();
+          const res = await admin.listGroups();
           const rows = (res.groups || []).map((g: { groupId: string; protocolType: string }) => ({
             groupId: g.groupId,
             protocolType: g.protocolType,
@@ -119,7 +132,7 @@ export class KafkaDriver implements DatabaseDriver {
           };
         }
         case 'describe': {
-          const metadata = await this.admin.fetchTopicMetadata({ topics: [cmd.topic] });
+          const metadata = await admin.fetchTopicMetadata({ topics: [cmd.topic] });
           const topic = metadata.topics[0];
           if (!topic) {
             return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: `Topic not found: ${cmd.topic}` };
@@ -159,15 +172,15 @@ export class KafkaDriver implements DatabaseDriver {
               error: 'PRODUCE is not allowed on a read-only Kafka connection',
             };
           }
-          const producer = this.client.producer();
-          await producer.connect();
+          const producer = client.producer({ allowAutoTopicCreation: false });
           try {
+            await producer.connect();
             await producer.send({
               topic: cmd.topic,
               messages: [{ key: cmd.key ?? null, value: cmd.value }],
             });
           } finally {
-            await producer.disconnect();
+            await producer.disconnect().catch(() => {});
           }
           return {
             columns: [{ name: 'result', dataType: 'string' }],
@@ -187,9 +200,10 @@ export class KafkaDriver implements DatabaseDriver {
   }
 
   async getSchema(): Promise<SchemaObject[]> {
-    const topics = await this.admin.listTopics();
+    const { admin } = this.getConnection();
+    const topics = await admin.listTopics();
     topics.sort();
-    const metadata = await this.admin.fetchTopicMetadata({ topics });
+    const metadata = await admin.fetchTopicMetadata({ topics });
 
     const topicNodes: SchemaObject[] = metadata.topics.map((t: { name: string; partitions: unknown[] }) => ({
       name: t.name,
@@ -203,7 +217,7 @@ export class KafkaDriver implements DatabaseDriver {
 
     let groupNodes: SchemaObject[] = [];
     try {
-      const listed = await this.admin.listGroups();
+      const listed = await admin.listGroups();
       groupNodes = (listed.groups || []).map((g: { groupId: string; protocolType: string }) => ({
         name: g.groupId,
         type: 'consumer-group' as const,
@@ -232,8 +246,8 @@ export class KafkaDriver implements DatabaseDriver {
     return {
       name,
       columns: [
-        { name: 'offset', dataType: 'bigint', nullable: false, isPrimaryKey: true },
-        { name: 'partition', dataType: 'integer', nullable: false, isPrimaryKey: true },
+        { name: 'offset', dataType: 'bigint', nullable: false, isPrimaryKey: false },
+        { name: 'partition', dataType: 'integer', nullable: false, isPrimaryKey: false },
         { name: 'key', dataType: 'string', nullable: true, isPrimaryKey: false },
         { name: 'value', dataType: 'string', nullable: true, isPrimaryKey: false },
         { name: 'timestamp', dataType: 'timestamp', nullable: true, isPrimaryKey: false },
@@ -244,64 +258,123 @@ export class KafkaDriver implements DatabaseDriver {
 
   async getTableData(name: string, _schema?: string, limit?: number): Promise<QueryResult> {
     const start = Date.now();
-    const rows = await this.consumeMessages(name, limit ?? MAX_RESULT_ROWS, false);
+    const rows = await this.consumeMessages(name, limit ?? 100, true, true);
     return {
       columns: CONSUME_COLUMNS,
       rows,
       rowCount: rows.length,
       executionTimeMs: Date.now() - start,
+      truncated: rows.length === MAX_RESULT_ROWS || undefined,
     };
   }
 
-  private async consumeMessages(topic: string, limit: number, fromBeginning: boolean): Promise<Record<string, unknown>[]> {
-    const cap = Math.max(1, Math.min(limit, MAX_RESULT_ROWS));
-    const groupId = `viewstor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const consumer = this.client.consumer({ groupId, sessionTimeout: 10000 });
-    await consumer.connect();
-    // Everything past `connect()` must run inside the finally block so we
-    // always disconnect the consumer — otherwise a `subscribe`/`run` failure
-    // leaks a connected consumer and its throwaway group on the broker.
+  private async consumeMessages(
+    topic: string,
+    limit: number,
+    fromBeginning: boolean,
+    recent = false,
+  ): Promise<Record<string, unknown>[]> {
+    const { client, admin } = this.getConnection();
+    const requested = Number.isFinite(limit) ? Math.trunc(limit) : 100;
+    const cap = Math.max(1, Math.min(requested, MAX_RESULT_ROWS));
+    const windows = new Map<number, { first: bigint; end: bigint }>();
+
+    if (recent) {
+      for (const { partition, low, high } of await admin.fetchTopicOffsets(topic)) {
+        const end = BigInt(high);
+        const floor = BigInt(low);
+        const start = end - BigInt(cap);
+        if (end > floor) windows.set(partition, { first: start > floor ? start : floor, end });
+      }
+      if (windows.size === 0) return [];
+    }
+
+    const consumer = client.consumer({
+      groupId: `viewstor-${randomUUID()}`,
+      allowAutoTopicCreation: false,
+      maxWaitTimeInMs: 300,
+      sessionTimeout: 10000,
+      rebalanceTimeout: 10000,
+      retry: {
+        retries: 5,
+        initialRetryTime: 250,
+        maxRetryTime: 1500,
+        restartOnFailure: async () => false,
+      },
+    });
+    const collected: Record<string, unknown>[] = [];
+    let failure: Error | undefined;
+    let complete!: () => void;
+    const finished = new Promise<void>(resolve => { complete = resolve; });
+    const offCrash = consumer.on(consumer.events.CRASH, event => {
+      failure = event.payload.error;
+      complete();
+    });
+    let timer: NodeJS.Timeout | undefined;
+
     try {
-      // kafkajs 2.x replaced single `topic` with `topics[]`; the old shape still works
-      // but logs a deprecation warning on every consume.
+      await consumer.connect();
       await consumer.subscribe({ topics: [topic], fromBeginning });
-
-      const collected: Record<string, unknown>[] = [];
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => resolve(), 5000);
-        consumer
-          .run({
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            eachMessage: async ({ topic: t, partition, message }: any) => {
-              if (collected.length >= cap) return;
-              collected.push({
-                offset: message.offset,
-                partition,
-                key: message.key ? message.key.toString() : null,
-                value: message.value ? message.value.toString() : null,
-                timestamp: message.timestamp ? new Date(Number(message.timestamp)).toISOString() : null,
-                headers: message.headers ? JSON.stringify(normalizeHeaders(message.headers)) : null,
-                topic: t,
-              });
-              if (collected.length >= cap) {
-                clearTimeout(timer);
-                resolve();
-              }
-            },
-          })
-          .catch((err: unknown) => {
-            clearTimeout(timer);
-            reject(err);
-          });
+      await consumer.run({
+        autoCommit: false,
+        eachMessage: async ({ topic, partition, message }) => {
+          if (collected.length >= (recent ? MAX_RESULT_ROWS : cap)) return;
+          if (recent) {
+            const window = windows.get(partition);
+            if (!window) return;
+            const offset = BigInt(message.offset);
+            if (offset < window.first) return;
+            if (offset < window.end) {
+              collected.push(kafkaRow(topic, partition, message));
+              window.first = offset + 1n;
+            }
+            if (offset >= window.end - 1n) windows.delete(partition);
+            if (!windows.size || collected.length === MAX_RESULT_ROWS) complete();
+          } else {
+            collected.push(kafkaRow(topic, partition, message));
+            if (collected.length === cap) complete();
+          }
+        },
       });
-
-      return collected.slice(0, cap);
+      if (!failure) {
+        for (const [partition, window] of windows) {
+          consumer.seek({ topic, partition, offset: window.first.toString() });
+        }
+        timer = setTimeout(complete, 5000);
+      }
+      await finished;
+      if (failure) throw failure;
+      return collected;
     } finally {
-      try {
-        await consumer.disconnect();
-      } catch { /* noop */ }
+      clearTimeout(timer);
+      offCrash();
+      await consumer.disconnect().catch(() => {});
     }
   }
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function displayKafkaBytes(value: Buffer | null) {
+  if (value === null) return null;
+  try {
+    return utf8.decode(value);
+  } catch {
+    return { encoding: 'base64', data: value.toString('base64') };
+  }
+}
+
+function kafkaRow(topic: string, partition: number, message: KafkaMessage): Record<string, unknown> {
+  const timestamp = new Date(Number(message.timestamp));
+  return {
+    offset: message.offset,
+    partition,
+    key: displayKafkaBytes(message.key),
+    value: displayKafkaBytes(message.value),
+    timestamp: Number.isFinite(timestamp.valueOf()) ? timestamp.toISOString() : message.timestamp,
+    headers: message.headers ? JSON.stringify(normalizeHeaders(message.headers)) : null,
+    topic,
+  };
 }
 
 const CONSUME_COLUMNS: QueryColumn[] = [
@@ -325,24 +398,24 @@ export type KafkaCommand =
  * pure comments. Throws Error for syntactically bad commands.
  */
 export function parseKafkaCommand(input: string): KafkaCommand | null {
-  const trimmed = stripLineComments(input).trim().replace(/;+\s*$/, '');
-  if (!trimmed) return null;
-
-  const tokens = tokenize(trimmed);
+  const tokens = tokenize(input);
   if (tokens.length === 0) return null;
 
   const verb = tokens[0].toUpperCase();
 
   if (verb === 'LIST') {
     const what = (tokens[1] || '').toUpperCase();
-    if (what === 'TOPICS') return { kind: 'list-topics' };
-    if (what === 'GROUPS' || what === 'CONSUMER' || what === 'CONSUMERS') return { kind: 'list-groups' };
+    if (tokens.length === 2 && what === 'TOPICS') return { kind: 'list-topics' };
+    if ((tokens.length === 2 && (what === 'GROUPS' || what === 'CONSUMER' || what === 'CONSUMERS')) ||
+        (tokens.length === 3 && what === 'CONSUMER' && tokens[2].toUpperCase() === 'GROUPS')) {
+      return { kind: 'list-groups' };
+    }
     throw new Error(`Unknown LIST target: ${tokens[1] || '(missing)'}`);
   }
 
   if (verb === 'DESCRIBE' || verb === 'DESC') {
     const topic = tokens[1];
-    if (!topic) throw new Error('DESCRIBE requires a topic name');
+    if (!topic || tokens.length !== 2) throw new Error('DESCRIBE requires a topic name');
     return { kind: 'describe', topic };
   }
 
@@ -358,7 +431,8 @@ export function parseKafkaCommand(input: string): KafkaCommand | null {
       } else if (tok === 'latest') {
         fromBeginning = false;
       } else if (/^\d+$/.test(tok)) {
-        limit = parseInt(tok, 10);
+        limit = Number(tok);
+        if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('CONSUME requires a positive message limit');
       } else {
         throw new Error(`Unknown CONSUME option: ${tokens[i]}`);
       }
@@ -389,40 +463,97 @@ export function parseBrokerList(host: string | undefined, port: number | undefin
   // Whitespace-only input leaves `parts` empty — fall back to localhost so we
   // give kafkajs a usable broker rather than an opaque "empty brokers" error.
   if (parts.length === 0) return [`localhost:${defaultPort}`];
-  return parts.map(p => (p.includes(':') ? p : `${p}:${defaultPort}`));
-}
-
-function stripLineComments(input: string): string {
-  return input
-    .split('\n')
-    .map(line => line.replace(/(^|\s)--.*$/, ''))
-    .join('\n');
+  return parts.map(part => {
+    const match = /^([^:\s]+)(?::([0-9]+))?$/.exec(part);
+    if (!match) throw new Error('Use a hostname or IPv4 broker address with an optional port');
+    const brokerPort = match[2] ? Number(match[2]) : defaultPort;
+    if (!Number.isInteger(brokerPort) || brokerPort < 1 || brokerPort > 65535) {
+      throw new Error('Kafka broker port must be between 1 and 65535');
+    }
+    return `${match[1]}:${brokerPort}`;
+  });
 }
 
 function tokenize(input: string): string[] {
-  const DOUBLE = '"';
-  const SINGLE = '\'';
-  const out: string[] = [];
-  let cur = '';
-  let quote: string | null = null;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === DOUBLE || ch === SINGLE) {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur) { out.push(cur); cur = ''; }
+  const tokens: string[] = [];
+  let ended = false;
+  let index = 0;
+  while (index < input.length) {
+    const char = input[index];
+    if (/\s/.test(char)) {
+      index++;
+      continue;
+    }
+    if (input.startsWith('--', index)) {
+      const nextLine = input.indexOf('\n', index);
+      if (nextLine < 0) break;
+      index = nextLine + 1;
+      continue;
+    }
+    if (char === ';') {
+      ended = true;
+      index++;
+      continue;
+    }
+    if (ended) throw new Error('Run one Kafka command at a time');
+
+    if (char === '"' || char === '\'') {
+      const token = readQuoted(input, index);
+      tokens.push(token.value);
+      index = token.end;
+    } else if (char === '{' || char === '[') {
+      const end = readJsonEnd(input, index);
+      const token = input.slice(index, end);
+      JSON.parse(token);
+      tokens.push(token);
+      index = end;
     } else {
-      cur += ch;
+      let end = index + 1;
+      while (end < input.length && !/[\s;]/.test(input[end])) end++;
+      tokens.push(input.slice(index, end));
+      index = end;
     }
   }
-  if (cur) out.push(cur);
-  return out;
+  return tokens;
+}
+
+function readQuoted(input: string, start: number): { value: string; end: number } {
+  const quote = input[start];
+  let value = '';
+  for (let i = start + 1; i < input.length; i++) {
+    const char = input[i];
+    const next = input[i + 1];
+    if (char === '\\' && (next === quote || next === '\\')) {
+      value += next;
+      i++;
+    } else if (char === quote) {
+      if (next !== quote) return { value, end: i + 1 };
+      value += quote;
+      i++;
+    } else {
+      value += char;
+    }
+  }
+  throw new Error('Unterminated quoted Kafka argument');
+}
+
+function readJsonEnd(input: string, start: number): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < input.length; i++) {
+    const char = input[i];
+    if (quoted) {
+      if (char === '\\') i++;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') {
+      quoted = true;
+    } else if (char === '{' || char === '[') {
+      depth++;
+    } else if ((char === '}' || char === ']') && --depth === 0) {
+      return i + 1;
+    }
+  }
+  throw new Error('Unterminated JSON Kafka argument');
 }
 
 /** Normalize kafkajs message headers (Buffer values → strings) for JSON serialization. */

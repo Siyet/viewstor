@@ -2,6 +2,11 @@ import * as vscode from 'vscode';
 import { ConnectionManager } from '../connections/connectionManager';
 import { ChartConfig, isGrafanaCompatible, buildAggregationQuery } from '../types/chart';
 import { buildGrafanaDashboard } from '../chart/grafanaExport';
+import { anonymizeRows, scrubErrorMessage } from './anonymizer';
+import { wrapError } from '../utils/errors';
+import { authorizeAgentQuery, connectAgentDriver, connectionChanged } from './queryApproval';
+import type { AgentQueryRun } from '../commands/queryCommands';
+import { formatExecuteQuery, formatTableData, formatTableInfo, flattenSchema } from './mcpFormatters';
 
 /**
  * MCP-compatible tool definitions exposed via VS Code commands.
@@ -36,70 +41,52 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
     vscode.commands.registerCommand('viewstor.mcp.getSchema', async (connectionId: string, database?: string) => {
       try {
         const driver = await resolveMcpDriver(connectionManager, connectionId, database);
-        const schema = await driver.getSchema();
-        return flattenSchema(schema);
+        return flattenSchema(await driver.getSchema());
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        return { error: wrapError(err) };
       }
     }),
 
     vscode.commands.registerCommand('viewstor.mcp.executeQuery', async (connectionId: string, query: string, database?: string) => {
-      const state = connectionManager.get(connectionId);
-      if (state?.config.readonly) {
-        // In readonly mode, only allow SELECT/EXPLAIN/SHOW
-        const trimmed = query.trim().toUpperCase();
-        if (!trimmed.startsWith('SELECT') && !trimmed.startsWith('EXPLAIN') && !trimmed.startsWith('SHOW') && !trimmed.startsWith('WITH')) {
-          return { error: 'Connection is read-only. Only SELECT, EXPLAIN, SHOW, and WITH queries are allowed.' };
-        }
-      }
-
       try {
-        const driver = await resolveMcpDriver(connectionManager, connectionId, database);
-        const result = await driver.execute(query);
-        return {
-          columns: result.columns.map(c => c.name),
-          columnTypes: result.columns.map(c => c.dataType),
-          rows: result.rows,
-          rowCount: result.rowCount,
-          executionTimeMs: result.executionTimeMs,
-          error: result.error,
-        };
+        const execution = await executeAgentQuery(connectionManager, connectionId, query, database);
+        if (!('result' in execution)) return execution;
+        const { result, classification, policy } = execution;
+        const payload = formatExecuteQuery(result);
+        payload.rows = anonymizeRows(result.columns, result.rows, policy);
+        if (payload.error) payload.error = scrubErrorMessage(payload.error, policy);
+        return classification.kind === 'read' ? payload : { ...payload, classification };
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        return { error: scrubErrorMessage(wrapError(err), connectionManager.getAnonymizationPolicy(connectionId)) };
       }
     }),
 
     vscode.commands.registerCommand('viewstor.mcp.getTableData', async (connectionId: string, tableName: string, schema?: string, limit?: number, database?: string) => {
+      const policy = connectionManager.getAnonymizationPolicy(connectionId);
       try {
         const driver = await resolveMcpDriver(connectionManager, connectionId, database);
         const result = await driver.getTableData(tableName, schema, limit || 100);
-        return {
-          columns: result.columns.map(c => ({ name: c.name, type: c.dataType })),
-          rows: result.rows,
-          rowCount: result.rowCount,
-        };
+        const payload = formatTableData(result);
+        payload.rows = anonymizeRows(result.columns, result.rows, policy);
+        return payload;
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        return { error: scrubErrorMessage(wrapError(err), policy) };
       }
     }),
 
     vscode.commands.registerCommand('viewstor.mcp.getTableInfo', async (connectionId: string, tableName: string, schema?: string, database?: string) => {
+      const policy = connectionManager.getAnonymizationPolicy(connectionId);
       try {
         const driver = await resolveMcpDriver(connectionManager, connectionId, database);
-        const info = await driver.getTableInfo(tableName, schema);
-        return {
-          name: info.name,
-          schema: info.schema,
-          columns: info.columns.map(c => ({
-            name: c.name,
-            type: c.dataType,
-            nullable: c.nullable,
-            isPrimaryKey: c.isPrimaryKey,
-            defaultValue: c.defaultValue,
-          })),
-        };
+        const payload = formatTableInfo(await driver.getTableInfo(tableName, schema));
+        // defaultValue can carry PII embedded in DDL literals (e.g. `'admin@acme.com'::varchar`).
+        // scrubErrorMessage shorts on mode=off, so the off-path stays raw.
+        for (const col of payload.columns) {
+          if (col.defaultValue) col.defaultValue = scrubErrorMessage(col.defaultValue, policy);
+        }
+        return payload;
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        return { error: scrubErrorMessage(wrapError(err), policy) };
       }
     }),
     vscode.commands.registerCommand('viewstor.mcp.visualize', async (
@@ -118,22 +105,11 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
         areaFill?: boolean;
       },
     ) => {
-      let driver = connectionManager.getDriver(connectionId);
-      if (!driver) {
-        try {
-          await connectionManager.connect(connectionId);
-          driver = connectionManager.getDriver(connectionId);
-        } catch (err) {
-          return { error: `Connection failed: ${err instanceof Error ? err.message : err}` };
-        }
-      }
-      if (!driver) return { error: 'Driver not available' };
-
       try {
-        // If aggregation or timeBucket specified and tableName available, build server-side query
+        const state = connectionManager.get(connectionId);
         let effectiveQuery = query;
-        if (chartConfig?.tableName && chartConfig?.xColumn && chartConfig?.aggregation && chartConfig.aggregation !== 'none') {
-          const state = connectionManager.get(connectionId);
+        if (state?.config.type !== 'kafka' && chartConfig?.tableName && chartConfig?.xColumn &&
+            chartConfig?.aggregation && chartConfig.aggregation !== 'none') {
           effectiveQuery = buildAggregationQuery(
             chartConfig.tableName,
             chartConfig.schema,
@@ -149,18 +125,19 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
           );
         }
 
-        const result = await driver.execute(effectiveQuery);
-        if (result.error) return { error: result.error };
-
-        const state = connectionManager.get(connectionId);
+        const execution = await executeAgentQuery(connectionManager, connectionId, effectiveQuery, undefined, true);
+        if (!('result' in execution)) return execution;
+        const { result, policy, config } = execution;
+        if (result.error) return { error: scrubErrorMessage(result.error, policy) };
+        const maskedRows = anonymizeRows(result.columns, result.rows, policy);
         vscode.commands.executeCommand('viewstor.visualizeResults', {
           columns: result.columns,
-          rows: result.rows,
-          query: effectiveQuery,
-          connectionId,
-          databaseName: state?.config.database,
-          databaseType: state?.config.type,
-          tableName: chartConfig?.tableName,
+          rows: maskedRows,
+          query: config.type === 'kafka' ? undefined : effectiveQuery,
+          connectionId: config.type === 'kafka' ? undefined : connectionId,
+          databaseName: config.database,
+          databaseType: config.type,
+          tableName: config.type === 'kafka' ? undefined : chartConfig?.tableName,
           schema: chartConfig?.schema,
         });
 
@@ -171,7 +148,8 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
           columns: result.columns.map(c => ({ name: c.name, type: c.dataType })),
         };
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        const policy = connectionManager.getAnonymizationPolicy(connectionId);
+        return { error: scrubErrorMessage(wrapError(err), policy) };
       }
     }),
 
@@ -186,23 +164,21 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
       const state = connectionManager.get(connectionId);
       if (!state) return { error: `Connection "${connectionId}" not found` };
 
-      // Auto-connect
-      if (!state.connected) {
-        try { await connectionManager.connect(connectionId); }
-        catch (err) { return { error: `Connection failed: ${err instanceof Error ? err.message : err}` }; }
+      try {
+        const editorUri = await vscode.commands.executeCommand<vscode.Uri>(
+          'viewstor._openQueryFromMcp', connectionId, query, options?.databaseName,
+        );
+        if (!options?.execute) return { success: true, message: 'Query editor opened' };
+        if (connectionManager.get(connectionId) !== state) {
+          return { error: 'Connection changed before execution. Review the query in the editor.', kind: 'connection_changed' };
+        }
+
+        const agentQuery: AgentQueryRun = { editorUri, query, connectionId, databaseName: options.databaseName };
+        const outcome = await vscode.commands.executeCommand<object>('viewstor._runAgentQuery', agentQuery);
+        return outcome || { error: 'The query was not executed.' };
+      } catch (err) {
+        return { error: scrubErrorMessage(wrapError(err), connectionManager.getAnonymizationPolicy(connectionId)) };
       }
-
-      // Open SQL editor with query text
-      await vscode.commands.executeCommand('viewstor._openQueryFromMcp', connectionId, query, options?.databaseName);
-
-      // Optionally execute immediately
-      if (options?.execute) {
-        // Wait for editor to open, then trigger run
-        await new Promise(resolve => setTimeout(resolve, 300));
-        await vscode.commands.executeCommand('viewstor.runQuery');
-      }
-
-      return { success: true, message: options?.execute ? 'Query editor opened and executed' : 'Query editor opened' };
     }),
 
     vscode.commands.registerCommand('viewstor.mcp.openTableData', async (
@@ -213,18 +189,24 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
       if (!connectionId || !tableName) return { error: 'connectionId and tableName are required' };
       const state = connectionManager.get(connectionId);
       if (!state) return { error: `Connection "${connectionId}" not found` };
+      if (state.config.type === 'kafka' && (options?.query !== undefined || options?.databaseName !== undefined)) {
+        return { error: 'Open the Kafka topic without a custom query or database name.', kind: 'unsupported_topic_options' };
+      }
 
       // Auto-connect
       if (!state.connected) {
         try { await connectionManager.connect(connectionId); }
-        catch (err) { return { error: `Connection failed: ${err instanceof Error ? err.message : err}` }; }
+        catch (err) { return { error: `Connection failed: ${wrapError(err)}` }; }
       }
 
-      // Open table data view
-      await vscode.commands.executeCommand(
-        'viewstor._openTableDataFromMcp',
-        connectionId, tableName, options?.schema, options?.databaseName, options?.query, options?.execute,
-      );
+      try {
+        await vscode.commands.executeCommand(
+          'viewstor._openTableDataFromMcp',
+          connectionId, tableName, options?.schema, options?.databaseName, options?.query, options?.execute,
+        );
+      } catch (err) {
+        return { error: scrubErrorMessage(wrapError(err), connectionManager.getAnonymizationPolicy(connectionId)) };
+      }
 
       return {
         success: true,
@@ -253,6 +235,26 @@ export function registerMcpCommands(context: vscode.ExtensionContext, connection
   );
 }
 
+async function executeAgentQuery(
+  cm: ConnectionManager,
+  connectionId: string,
+  query: string,
+  database?: string,
+  readOnlyTool = false,
+) {
+  const approval = await authorizeAgentQuery(cm, connectionId, query, database, readOnlyTool);
+  if (!('unchanged' in approval)) return approval;
+  const { classification, config, unchanged, redisDatabase } = approval;
+  const { driver, close } = await connectAgentDriver(cm, config, database, redisDatabase);
+  try {
+    if (!unchanged()) return connectionChanged(classification);
+    const policy = cm.getAnonymizationPolicy(connectionId);
+    return { result: await driver.execute(query), classification, policy, config };
+  } finally {
+    if (close) await close();
+  }
+}
+
 async function resolveMcpDriver(cm: ConnectionManager, connectionId: string, database?: string) {
   if (database) return cm.getDriverForDatabase(connectionId, database);
   let driver = cm.getDriver(connectionId);
@@ -262,23 +264,4 @@ async function resolveMcpDriver(cm: ConnectionManager, connectionId: string, dat
   }
   if (!driver) throw new Error('Driver not available');
   return driver;
-}
-
-/** Flatten nested schema tree into a simple array of objects */
-function flattenSchema(objects: { name: string; type: string; children?: unknown[]; detail?: string; schema?: string }[], parentPath = ''): unknown[] {
-  const result: unknown[] = [];
-  for (const obj of objects) {
-    const path = parentPath ? `${parentPath}.${obj.name}` : obj.name;
-    result.push({
-      name: obj.name,
-      type: obj.type,
-      path,
-      detail: obj.detail,
-      schema: obj.schema,
-    });
-    if (obj.children && Array.isArray(obj.children)) {
-      result.push(...flattenSchema(obj.children as typeof objects, path));
-    }
-  }
-  return result;
 }

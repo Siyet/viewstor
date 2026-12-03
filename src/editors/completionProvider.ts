@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ConnectionManager } from '../connections/connectionManager';
 import { CompletionItem as DriverCompletion } from '../types/driver';
 import { QueryEditorProvider } from './queryEditor';
+import { SchemaCache } from './schemaCache';
 import { dbg } from '../utils/debug';
 
 const SQL_KEYWORDS = [
@@ -21,14 +22,23 @@ const SQL_KEYWORDS = [
   'BOOLEAN', 'TIMESTAMP', 'DATE', 'NUMERIC', 'REAL', 'DOUBLE', 'JSON', 'JSONB', 'UUID',
 ];
 
+const SQL_KEYWORD_ITEMS = SQL_KEYWORDS.map(keyword => {
+  const item = new vscode.CompletionItem(keyword, vscode.CompletionItemKind.Keyword);
+  item.sortText = '2_' + keyword;
+  return item;
+});
+const SQL_KEYWORDS_WITH_SYMBOLS = SQL_KEYWORD_ITEMS.filter(item => !/^[A-Z]+$/.test(item.label as string));
+
 export class SqlCompletionProvider implements vscode.CompletionItemProvider {
-  private cache = new Map<string, DriverCompletion[]>();
-  private cacheTimers = new Map<string, NodeJS.Timeout>();
+  private readonly schemaCache: SchemaCache;
 
   constructor(
-    private readonly connectionManager: ConnectionManager,
+    connectionManager: ConnectionManager,
     private readonly queryEditorProvider: QueryEditorProvider,
-  ) {}
+    schemaCache?: SchemaCache,
+  ) {
+    this.schemaCache = schemaCache ?? new SchemaCache(connectionManager);
+  }
 
   async provideCompletionItems(
     document: vscode.TextDocument,
@@ -42,7 +52,8 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
     const dbItems = await this.getDbItems(connectionId, databaseName);
     dbg('completion', 'dbItems:', dbItems.length);
     const fullText = document.getText();
-    const lineText = document.lineAt(position).text.substring(0, position.character);
+    const line = document.lineAt(position).text;
+    const lineText = line.substring(0, position.character);
 
     // After "column = ", "column != ", "column <> ", "column IN (" — suggest enum values
     const enumMatch = lineText.match(/\b(\w+)\s*(?:=|!=|<>)\s*'?[\w]*$/i)
@@ -100,84 +111,65 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
         .map(c => toVscodeItem(c));
     }
 
-    // General context (SELECT, WHERE, etc.) — show columns from referenced tables + keywords + tables
     const referencedTables = extractTableNames(fullText);
-    const results: vscode.CompletionItem[] = [];
+    const hasReferencedTables = referencedTables.size > 0;
+    const columns: vscode.CompletionItem[] = [];
+    const relations: vscode.CompletionItem[] = [];
+    const suggestions: vscode.CompletionItem[] = [];
+    const wordPrefix = lineText.match(/[\w$]+$/)?.[0].toLowerCase();
+    const operatorPrefix = lineText.match(/[<=>#+-]+$/)?.[0] ?? '';
+    const operatorStart = position.character - operatorPrefix.length;
+    const existingOperator = line.slice(operatorStart).match(/^(?:<[-#+=]>|<=|<>)/)?.[0] ?? '';
+    const operatorEnd = Math.max(position.character, operatorStart + existingOperator.length);
+    let operatorRange: vscode.Range | undefined;
 
-    // Columns — only from tables mentioned in the query
-    if (referencedTables.size > 0) {
-      for (const c of dbItems) {
-        if (c.kind === 'column' && c.parent && referencedTables.has(c.parent.toLowerCase())) {
-          const item = new vscode.CompletionItem(c.label, vscode.CompletionItemKind.Field);
-          item.detail = `${c.parent}.${c.label}  ${c.detail || ''}`.trim();
-          item.sortText = '0_' + c.label;
-          results.push(item);
-        }
+    for (const item of dbItems) {
+      switch (item.kind) {
+        case 'column':
+          if (hasReferencedTables && item.parent && referencedTables.has(item.parent.toLowerCase())) {
+            const column = new vscode.CompletionItem(item.label, vscode.CompletionItemKind.Field);
+            column.detail = `${item.parent}.${item.label}  ${item.detail || ''}`.trim();
+            column.sortText = '0_' + item.label;
+            columns.push(column);
+          }
+          break;
+        case 'table':
+        case 'view':
+        case 'schema':
+          relations.push(toVscodeItem(item));
+          break;
+        case 'function':
+          if (wordPrefix && item.label.toLowerCase().startsWith(wordPrefix)) {
+            suggestions.push(toVscodeItem(item));
+          }
+          break;
+        case 'keyword':
+          if (!/^[<=>#+-]+$/.test(item.label)) {
+            suggestions.push(toVscodeItem(item));
+          } else if ((operatorPrefix || existingOperator) && item.label.startsWith(operatorPrefix)) {
+            const operator = toVscodeItem(item);
+            operatorRange ??= new vscode.Range(position.line, operatorStart, position.line, operatorEnd);
+            operator.range = operatorRange;
+            suggestions.push(operator);
+          }
+          break;
       }
     }
 
-    // Tables/views/schemas
-    for (const c of dbItems) {
-      if (c.kind === 'table' || c.kind === 'view' || c.kind === 'schema') {
-        results.push(toVscodeItem(c));
-      }
-    }
-
-    // SQL keywords
-    for (const kw of SQL_KEYWORDS) {
-      const item = new vscode.CompletionItem(kw, vscode.CompletionItemKind.Keyword);
-      item.sortText = '2_' + kw;
-      results.push(item);
-    }
-
-    return results;
+    const wordRange = wordPrefix && /[0-9_]/.test(wordPrefix) ? document.getWordRangeAtPosition(position) : undefined;
+    const keywordPrefix = wordRange ? line.slice(wordRange.start.character, position.character) : '';
+    const keywords = /[0-9_]/.test(keywordPrefix) ? SQL_KEYWORDS_WITH_SYMBOLS : SQL_KEYWORD_ITEMS;
+    return [...columns, ...relations, ...keywords, ...suggestions];
   }
 
   private async getDbItems(connectionId: string, databaseName?: string): Promise<DriverCompletion[]> {
-    const cacheKey = databaseName ? `${connectionId}:${databaseName}` : connectionId;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey)!;
-
-    let driver;
-    try {
-      driver = databaseName
-        ? await this.connectionManager.getDriverForDatabase(connectionId, databaseName)
-        : this.connectionManager.getDriver(connectionId);
-    } catch {
-      return [];
-    }
-    dbg('completion', 'getDbItems driver:', !!driver, 'hasGetCompletions:', !!driver?.getCompletions);
-    if (!driver?.getCompletions) return [];
-
-    try {
-      const items = await driver.getCompletions();
-      this.cache.set(cacheKey, items);
-      const oldTimer = this.cacheTimers.get(cacheKey);
-      if (oldTimer) clearTimeout(oldTimer);
-      this.cacheTimers.set(cacheKey, setTimeout(() => {
-        this.cache.delete(cacheKey);
-        this.cacheTimers.delete(cacheKey);
-      }, 60000));
-      return items;
-    } catch {
-      return [];
-    }
+    const items = await this.schemaCache.get(connectionId, databaseName);
+    dbg('completion', 'getDbItems items:', items.length);
+    return items;
   }
 
   clearCache(connectionId?: string) {
-    if (connectionId) {
-      // Clear exact key and any database-scoped keys (connectionId:database)
-      for (const key of [...this.cache.keys()]) {
-        if (key === connectionId || key.startsWith(connectionId + ':')) {
-          this.cache.delete(key);
-          const timer = this.cacheTimers.get(key);
-          if (timer) { clearTimeout(timer); this.cacheTimers.delete(key); }
-        }
-      }
-    } else {
-      this.cache.clear();
-      for (const timer of this.cacheTimers.values()) clearTimeout(timer);
-      this.cacheTimers.clear();
-    }
+    this.schemaCache.clear(connectionId);
   }
 }
 
