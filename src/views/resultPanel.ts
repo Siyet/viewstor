@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import { QueryResult, QueryColumn } from '../types/query';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import path from 'path';
+import type { TempFileManager } from '../services/tempFileManager';
 
 // Shared context-menu primitive (#94). Loaded lazily on first buildResultHtml
 // call so module evaluation (and extension activation) stays side-effect-free
@@ -10,6 +11,7 @@ import path from 'path';
 // test tree where `dist/test/views/` has no sibling `scripts/` or `webview/`.
 let cachedCtxMenuScript: string | null = null;
 let cachedCtxMenuCss: string | null = null;
+let cachedSqlHighlightScript: string | null = null;
 
 function loadWebviewAsset(relative: string): string {
   const candidates = [
@@ -39,6 +41,10 @@ function getCtxMenuScript(): string {
 function getCtxMenuCss(): string {
   if (cachedCtxMenuCss === null) cachedCtxMenuCss = loadWebviewAsset('styles/context-menu.css');
   return cachedCtxMenuCss;
+}
+function getSqlHighlightScript(): string {
+  if (cachedSqlHighlightScript === null) cachedSqlHighlightScript = loadWebviewAsset('scripts/sql-highlight.js');
+  return cachedSqlHighlightScript;
 }
 
 export interface ShowOptions {
@@ -98,15 +104,21 @@ const LOADING_CSS = `
 export class ResultPanelManager {
   private panels = new Map<string, vscode.WebviewPanel>();
   private messageDisposables = new Map<string, vscode.Disposable>();
-  private _tempFileManager: any = null;
-  private _chartNotifier: ((panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) => void) | null = null;
+  private sourceQueries = new Map<string, string>();
+  private _tempFileManager: TempFileManager | null = null;
+  private _chartNotifier: ((panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) => void) | null = null;
 
   constructor(private readonly context: vscode.ExtensionContext) {}
 
-  setTempFileManager(t: any) { this._tempFileManager = t; }
+  setTempFileManager(t: TempFileManager) { this._tempFileManager = t; }
+
+  /** Exposes live panels to the Extension Host regression suite. */
+  getPanelsForTesting(): readonly vscode.WebviewPanel[] {
+    return [...this.panels.values()];
+  }
 
   /** Set callback to notify chart panel of data changes */
-  setChartNotifier(fn: (panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) => void) {
+  setChartNotifier(fn: (panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) => void) {
     this._chartNotifier = fn;
   }
 
@@ -128,6 +140,7 @@ export class ResultPanelManager {
       );
       panel.onDidDispose(() => {
         this.panels.delete(title);
+        this.sourceQueries.delete(title);
         this.messageDisposables.get(title)?.dispose();
         this.messageDisposables.delete(title);
         if (this._tempFileManager) this._tempFileManager.cleanupForPanel(title);
@@ -155,7 +168,8 @@ export class ResultPanelManager {
   show(result: QueryResult, title?: string, opts?: ShowOptions) {
     const panelTitle = title || 'Query Results';
     const panelKey = panelTitle;
-    const isTableMode = !!(opts?.connectionId && opts?.tableName);
+    const isKafka = opts?.databaseType === 'kafka';
+    const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
     const panel = this.getOrCreatePanel(panelTitle);
 
     const phrases = getLoadingPhrases();
@@ -164,6 +178,9 @@ export class ResultPanelManager {
     this.messageDisposables.get(panelKey)?.dispose();
 
     const ctx = opts || {};
+    // A table opened with a query in the editor still shows the base table until that query runs.
+    if (ctx.query && (ctx.queryMode || !isTableMode)) this.sourceQueries.set(panelKey, ctx.query);
+    else this.sourceQueries.delete(panelKey);
     const tfm = this._tempFileManager;
     const disposable = panel.webview.onDidReceiveMessage((msg) => {
       switch (msg.type) {
@@ -207,21 +224,26 @@ export class ResultPanelManager {
           }
           break;
         case 'runCustomQuery':
-          if (ctx.connectionId) {
+          if (isTableMode) {
             vscode.commands.executeCommand('viewstor._runCustomTableQuery',
               ctx.connectionId, ctx.tableName, ctx.schema, msg.query, msg.pageSize, ctx.databaseName, panelKey);
           }
           break;
         case 'saveEdits':
+          if (isKafka) break;
           vscode.commands.executeCommand('viewstor._saveEdits',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.edits, ctx.databaseName, panelKey);
           break;
         case 'saveAll':
+          if (isKafka) break;
           vscode.commands.executeCommand('viewstor._saveAll',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
           break;
         case 'editJsonInTab':
-          if (tfm) {
+          if (isKafka) {
+            void vscode.workspace.openTextDocument({ language: 'json', content: msg.json })
+              .then(document => vscode.window.showTextDocument(document, { preview: true }));
+          } else if (tfm) {
             tfm.openJsonEditor(msg.json, {
               panelKey,
               rowIdx: msg.rowIdx,
@@ -257,6 +279,14 @@ export class ResultPanelManager {
               ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.rows, ctx.databaseName, msg.pkTypes, panelKey);
           }
           break;
+        case 'refreshKafka':
+          if (isKafka && ctx.connectionId && ctx.tableName) {
+            void vscode.commands.executeCommand<{ error?: string }>('viewstor.mcp.openTableData', ctx.connectionId, ctx.tableName)
+              .then(outcome => {
+                if (outcome?.error) void vscode.window.showErrorMessage(outcome.error);
+              });
+          }
+          break;
         case 'rerunLastQuery':
           vscode.commands.executeCommand('viewstor.runQuery');
           break;
@@ -264,12 +294,12 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor.visualizeResults', {
             columns: msg.columns,
             rows: msg.rows,
-            query: ctx.query,
-            connectionId: ctx.connectionId,
+            query: isKafka ? undefined : this.sourceQueries.get(panelKey),
+            connectionId: isKafka ? undefined : ctx.connectionId,
             databaseName: ctx.databaseName,
             databaseType: ctx.databaseType,
             color: ctx.color,
-            tableName: ctx.tableName,
+            tableName: isKafka ? undefined : ctx.tableName,
             schema: ctx.schema,
             resultPanelKey: panelKey,
           });
@@ -288,15 +318,17 @@ export class ResultPanelManager {
     this.messageDisposables.set(panelKey, disposable);
   }
 
-  postMessage(panelKey: string, message: unknown) {
-    this.panels.get(panelKey)?.webview.postMessage(message);
-    // Notify chart panel when result data changes
+  postMessage(panelKey: string, message: unknown, sourceQuery?: string | null) {
+    const panel = this.panels.get(panelKey);
+    panel?.webview.postMessage(message);
     const msg = message as Record<string, unknown>;
-    if (msg.type === 'updateData' && this._chartNotifier) {
-      const columns = msg.columns as QueryColumn[];
-      const rows = msg.rows as Record<string, unknown>[];
-      this._chartNotifier(panelKey, columns, rows);
+    if (msg.type !== 'updateData') return;
+
+    if (panel && sourceQuery !== undefined) {
+      if (sourceQuery === null) this.sourceQueries.delete(panelKey);
+      else this.sourceQueries.set(panelKey, sourceQuery);
     }
+    this._chartNotifier?.(panelKey, msg.columns as QueryColumn[], msg.rows as Record<string, unknown>[], sourceQuery);
   }
 }
 
@@ -367,10 +399,12 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   const currentPage = opts?.currentPage || 0;
   const totalRowCount = opts?.totalRowCount ?? result.rows.length;
   const isEstimatedCount = !!opts?.isEstimatedCount;
-  const isTableMode = !!(opts?.connectionId && opts?.tableName);
-  const defaultQuery = opts?.query || (isTableMode
+  const isKafka = opts?.databaseType === 'kafka';
+  const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
+  const browseQuery = isTableMode
     ? `SELECT * FROM ${opts?.schema ? quoteIdentifier(opts.schema) + '.' : ''}${quoteIdentifier(opts?.tableName || '')}`
-    : '');
+    : '';
+  const defaultQuery = opts?.query || browseQuery;
 
   return `<!DOCTYPE html>
 <html>
@@ -378,7 +412,11 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
 <style>
   * { box-sizing: border-box; }
   body { font-family: var(--vscode-font-family); padding:0; margin:0; font-size:13px; display:flex; flex-direction:column; height:100vh; }
-  .toolbar { padding:6px 12px; font-size:12px; color:var(--vscode-descriptionForeground); display:flex; align-items:center; gap:12px; border-bottom:1px solid var(--vscode-panel-border); flex-shrink:0; ${colorBorder} }
+  .toolbar { padding:6px 12px; font-size:12px; color:var(--vscode-descriptionForeground); display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; border-bottom:1px solid var(--vscode-panel-border); flex-shrink:0; ${colorBorder} }
+  .toolbar-group { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; min-width:0; }
+  .toolbar-group-search { flex:0 1 220px; }
+  .toolbar-spacer { flex:1 1 16px; min-width:0; }
+  .toolbar-sep { width:1px; height:16px; background:var(--viewstor-border-subtle, var(--vscode-panel-border, currentColor)); flex-shrink:0; }
   .footer { padding:6px 12px; font-size:12px; color:var(--vscode-descriptionForeground); display:flex; align-items:center; gap:12px; border-top:1px solid var(--vscode-panel-border); flex-shrink:0; ${colorBorderBottom} }
   .toolbar select, .footer select { background:var(--vscode-dropdown-background); color:var(--vscode-dropdown-foreground); border:1px solid var(--vscode-dropdown-border); padding:2px 6px; font-size:12px; border-radius:2px; }
   .toolbar button, .footer button { background:var(--vscode-button-secondaryBackground); color:var(--vscode-button-secondaryForeground); border:none; padding:2px 8px; font-size:12px; cursor:pointer; border-radius:2px; }
@@ -392,12 +430,15 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   th { position:sticky; top:0; background:var(--vscode-editor-background); font-weight:600; z-index:1; cursor:pointer; position:relative; }
   th .col-resize-handle { position:absolute; top:0; right:-2px; width:5px; height:100%; cursor:col-resize; z-index:4; }
   th .col-resize-handle:hover { background:var(--vscode-focusBorder); }
-  .row-num, .row-num-header { position:sticky; left:0; z-index:2; background:var(--vscode-editor-background); color:var(--vscode-descriptionForeground); text-align:right; padding:4px 8px; border-right:2px solid var(--vscode-panel-border); min-width:40px; max-width:none; font-size:11px; cursor:default; user-select:none; }
+  .row-num, .row-num-header { position:sticky; left:0; z-index:2; background:var(--vscode-editor-background) !important; color:var(--vscode-descriptionForeground); text-align:right; padding:4px 8px; border-right:2px solid var(--vscode-panel-border); min-width:40px; max-width:none; font-size:11px; cursor:default; user-select:none; }
   .row-num-header { z-index:3; top:0; font-weight:600; cursor:default; }
   th:hover { background:var(--vscode-list-hoverBackground); }
   th small { color:var(--vscode-descriptionForeground); font-weight:normal; }
   th .sort-icon { margin-left:4px; font-size:10px; opacity:0.7; }
-  tr:hover { background:var(--vscode-list-hoverBackground); }
+  tbody tr:nth-child(even) td { background:var(--viewstor-row-zebra, color-mix(in srgb, var(--vscode-foreground) 4%, transparent)); }
+  tbody tr.new-row td { background:var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)); }
+  tr.new-row:nth-child(even) td { background:color-mix(in srgb, var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)), var(--vscode-foreground) 6%); }
+  tbody tr:hover td, tbody tr.new-row:hover td { background:var(--vscode-list-hoverBackground); }
   /* Selection borders via inset box-shadow so the cell's layout size
      doesn't change when classes toggle (borders would add ~2px each side
      and shift the row). Same pattern as diff-panel.css. */
@@ -426,7 +467,7 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   td.editable { cursor:text; }
   td.search-hit { background:color-mix(in srgb, var(--vscode-editor-findMatchHighlightBackground, #ea5c0055) 60%, transparent) !important; }
   td.search-focus { outline:2px solid var(--vscode-editor-findMatchBorder, var(--vscode-focusBorder)) !important; background:color-mix(in srgb, var(--vscode-editor-findMatchBackground, #515c6a) 70%, transparent) !important; }
-  .search-input { padding:2px 6px; font-size:12px; border:1px solid var(--vscode-input-border, var(--vscode-panel-border)); background:var(--vscode-input-background); color:var(--vscode-input-foreground); border-radius:2px; width:160px; outline:none; }
+  .search-input { padding:2px 6px; font-size:12px; border:1px solid var(--vscode-input-border, var(--vscode-panel-border)); background:var(--vscode-input-background); color:var(--vscode-input-foreground); border-radius:2px; width:160px; max-width:100%; min-width:0; outline:none; }
   .search-input:focus { border-color:var(--vscode-focusBorder); }
   .search-count { font-size:11px; min-width:30px; }
   td.editing { padding:0; }
@@ -435,9 +476,8 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   ${LOADING_CSS}
   td.editing input, td.editing select { width:100%; padding:4px 8px; border:2px solid var(--vscode-focusBorder); background:var(--vscode-input-background); color:var(--vscode-input-foreground); font-family:inherit; font-size:inherit; outline:none; }
   td.modified { border-left:3px solid var(--vscode-inputValidation-warningBorder); }
-  tr.new-row { background:var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)); }
   tr.out-of-query-row { opacity:0.4; }
-  td.invalid-cell { border-left:3px solid var(--vscode-inputValidation-errorBorder, #f44); background:var(--vscode-inputValidation-errorBackground, rgba(255,0,0,0.1)); }
+  td.invalid-cell { border-left:3px solid var(--vscode-inputValidation-errorBorder, #f44); background:var(--vscode-inputValidation-errorBackground, rgba(255,0,0,0.1)) !important; }
   .default-val { color:var(--vscode-descriptionForeground); font-style:italic; }
   .popup { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); width:60vw; max-height:70vh; background:var(--vscode-editor-background); border:1px solid var(--vscode-panel-border); border-radius:4px; box-shadow:0 4px 20px rgba(0,0,0,0.4); z-index:100; display:flex; flex-direction:column; }
   .popup-header { padding:8px 12px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--vscode-panel-border); }
@@ -449,9 +489,9 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   .export-form p { font-size:12px; color:var(--vscode-descriptionForeground); margin:0 0 12px; }
   .query-bar { padding:4px 12px; border-bottom:1px solid var(--vscode-panel-border); flex-shrink:0; display:flex; gap:6px; align-items:center; }
   .query-bar button { font-size:11px; }
-  .query-editor-wrap { flex:1; position:relative; font-family:var(--vscode-editor-font-family); font-size:12px; line-height:1.4; }
-  .query-editor-highlight { position:absolute; top:0; left:0; right:0; bottom:0; padding:4px 8px; white-space:pre; overflow:hidden; pointer-events:none; color:transparent; border:1px solid transparent; border-radius:2px; }
-  .query-editor-textarea { display:block; width:100%; padding:4px 8px; font:inherit; line-height:inherit; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius:2px; outline:none; resize:none; overflow:hidden; caret-color:var(--vscode-input-foreground); }
+  .query-editor-wrap { flex:1; min-width:0; position:relative; font-family:var(--vscode-editor-font-family); font-size:12px; line-height:1.4; }
+  .query-editor-highlight { position:absolute; top:0; left:0; right:0; bottom:0; padding:4px 8px; white-space:pre; overflow:hidden; pointer-events:none; color:var(--vscode-input-foreground); border:1px solid transparent; border-radius:2px; }
+  .query-editor-textarea { display:block; width:100%; padding:4px 8px; font:inherit; line-height:inherit; white-space:pre; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius:2px; outline:none; resize:none; overflow-x:auto; overflow-y:hidden; caret-color:var(--vscode-input-foreground); }
   .query-editor-textarea:focus { border-color:var(--vscode-focusBorder); }
   .query-editor-textarea.has-highlight { color:transparent; background:var(--vscode-input-background); }
   .tk-op { color:var(--vscode-descriptionForeground); }
@@ -466,38 +506,66 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   .tk-key { color:var(--vscode-debugTokenExpression-name, #9cdcfe); }
   .overlay { position:fixed; inset:0; background:rgba(0,0,0,0.3); z-index:99; }
   .hidden { display:none; }
+  .kafka-result .toolbar-group-pagination, .kafka-result #refreshCount,
+  .kafka-result #footerPrev, .kafka-result #footerPageInfo, .kafka-result #footerNext,
+  .kafka-query #refreshBtn, .kafka-query #footerRefreshBtn { display:none; }
+  .kafka-result th { cursor:default; }
+  @media (max-width:640px) {
+    .toolbar { align-items:flex-start; }
+    .toolbar-spacer, .toolbar-sep { display:none; }
+    .toolbar-group-search { flex:1 1 180px; }
+  }
+  @media (forced-colors:active) {
+    .toolbar-sep { background:CanvasText; }
+  }
 </style>
 <script>
 ${getCtxMenuScript()}
 </script>
+<script>
+${getSqlHighlightScript()}
+</script>
 </head>
-<body>
-  <div class="toolbar">
-    <span id="statsInfo">${result.executionTimeMs}ms${result.truncated ? ' · truncated' : ''}${result.affectedRows !== undefined ? ' · ' + result.affectedRows + ' affected' : ''}</span>
-    <input type="text" id="searchInput" class="search-input" placeholder="Search..." />
-    <span id="searchCount" class="search-count"></span>
-    <span style="flex:1"></span>
-    <button id="exportBtn">Export</button>
-    <button id="visualizeBtn" title="Visualize as chart">📊</button>
-    <button id="mapBtn" title="Show on map">🗺</button>
-    <button id="addRowBtn" class="hidden">+ Row</button>
-    <button id="deleteRowBtn" class="hidden" disabled>− Row</button>
-    <button id="saveBtn" class="btn-primary hidden">Save Changes</button>
-    <button id="refreshBtn" title="Refresh">↻</button>
-    <button id="discardBtn" class="hidden">Discard</button>
-    <button id="prevPage" disabled>&lt;</button>
-    <span id="pageInfo"></span>
-    <button id="nextPage">&gt;</button>
-    <label>Rows per page: <select id="pageSize">
-      ${PAGE_SIZE_OPTIONS.map(n => `<option value="${n}"${n === activePageSize ? ' selected' : ''}>${n}</option>`).join('')}
-    </select></label>
+<body class="${isKafka ? (opts?.tableName ? 'kafka-result' : 'kafka-result kafka-query') : ''}">
+  <div class="toolbar" role="toolbar" aria-label="Result controls">
+    <div class="toolbar-group toolbar-group-status" role="group" aria-label="Query status">
+      <span id="statsInfo">${result.executionTimeMs}ms${result.truncated ? ' · truncated' : ''}${result.affectedRows !== undefined ? ' · ' + result.affectedRows + ' affected' : ''}</span>
+    </div>
+    <div class="toolbar-sep" aria-hidden="true"></div>
+    <div class="toolbar-group toolbar-group-search" role="group" aria-label="Search results">
+      <input type="text" id="searchInput" class="search-input" placeholder="Search..." />
+      <span id="searchCount" class="search-count"></span>
+    </div>
+    <span class="toolbar-spacer" aria-hidden="true"></span>
+    <div class="toolbar-group toolbar-group-export" role="group" aria-label="Export and visualize">
+      <button id="exportBtn">Export</button>
+      <button id="visualizeBtn" title="Visualize as chart">📊</button>
+      <button id="mapBtn" title="Show on map">🗺</button>
+    </div>
+    <div class="toolbar-sep" aria-hidden="true"></div>
+    <div class="toolbar-group toolbar-group-edit" role="group" aria-label="Edit rows">
+      <button id="addRowBtn" class="hidden">+ Row</button>
+      <button id="deleteRowBtn" class="hidden" disabled>− Row</button>
+      <button id="saveBtn" class="btn-primary hidden">Save Changes</button>
+      <button id="refreshBtn" title="Refresh">↻</button>
+      <button id="discardBtn" class="hidden">Discard</button>
+    </div>
+    <div class="toolbar-sep" aria-hidden="true"></div>
+    <div class="toolbar-group toolbar-group-pagination" role="group" aria-label="Pagination">
+      <button id="prevPage" disabled>&lt;</button>
+      <span id="pageInfo"></span>
+      <button id="nextPage">&gt;</button>
+      <label>Rows per page: <select id="pageSize">
+        ${PAGE_SIZE_OPTIONS.map(n => `<option value="${n}"${n === activePageSize ? ' selected' : ''}>${n}</option>`).join('')}
+      </select></label>
+    </div>
   </div>
   ${isTableMode ? `<div class="query-bar">
     <div class="query-editor-wrap">
       <div class="query-editor-highlight" id="queryHighlight" aria-hidden="true"></div>
-      <textarea class="query-editor-textarea has-highlight" id="queryInput" rows="1" spellcheck="false">${esc(defaultQuery)}</textarea>
+      <textarea class="query-editor-textarea has-highlight" id="queryInput" rows="1" wrap="off" spellcheck="false">${esc(defaultQuery)}</textarea>
     </div>
-    <button id="queryRun" class="btn-primary" title="Run query (Enter)">▶</button>
+    <button id="queryRun" class="btn-primary" title="Run query (Enter); new line (Shift+Enter)">▶</button>
   </div>` : ''}
   <div class="container">
     <div id="loadingOverlay" class="loading-overlay hidden">
@@ -552,7 +620,13 @@ ${getCtxMenuScript()}
   let pageRows = ${safeJsonForScript(result.rows)};
   const pkColumns = ${safeJsonForScript(opts?.pkColumns || [])};
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
-  const IS_READONLY = ${!!opts?.readonly};
+  const IS_READONLY = ${!!opts?.readonly || isKafka};
+  const IS_KAFKA = ${isKafka};
+  const IS_MSSQL = ${opts?.databaseType === 'mssql'};
+  const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
+  let singlePage = false;
+  let wasTruncated = false;
+  const HAS_TOPIC = ${!!(isKafka && opts?.connectionId && opts?.tableName)};
   const IS_TABLE_MODE = ${isTableMode};
   const IS_QUERY_MODE = ${!!opts?.queryMode};
   let TOTAL_ROW_COUNT = ${totalRowCount};
@@ -580,65 +654,15 @@ ${getCtxMenuScript()}
     return h;
   }
 
-  // --- Lightweight SQL syntax highlighting ---
-  var SQL_KEYWORDS = /\\b(SELECT|FROM|WHERE|AND|OR|NOT|IN|IS|NULL|AS|ON|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|ORDER|BY|GROUP|HAVING|LIMIT|OFFSET|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|INDEX|VIEW|DISTINCT|BETWEEN|LIKE|ILIKE|EXISTS|CASE|WHEN|THEN|ELSE|END|UNION|ALL|ASC|DESC|WITH|DEFAULT|CASCADE|PRIMARY|KEY|REFERENCES|FOREIGN|CONSTRAINT|RETURNING|EXPLAIN|ANALYZE|COUNT|SUM|AVG|MIN|MAX|COALESCE|NULLIF|CAST|TRUE|FALSE|BOOLEAN|INTEGER|TEXT|VARCHAR|NUMERIC|SERIAL|BIGSERIAL|TIMESTAMP|TIMESTAMPTZ|DATE|TIME|INTERVAL|JSONB?|UUID|ARRAY|BIGINT|SMALLINT|REAL|DOUBLE|PRECISION|CHAR|DECIMAL|FLOAT)\\b/i;
-  function highlightSql(text) {
-    var tokens = [];
-    var remaining = text;
-    var pos = 0;
-    while (remaining.length > 0) {
-      // String literal
-      var strMatch = remaining.match(/^'(?:[^'\\\\]|\\\\.)*'|^'(?:[^']|'')*'/);
-      if (strMatch) {
-        tokens.push('<span class="tk-str">' + escHtml(strMatch[0]) + '</span>');
-        remaining = remaining.substring(strMatch[0].length);
-        continue;
-      }
-      // Quoted identifier ("table_name")
-      var qidMatch = remaining.match(/^"[^"]*"/);
-      if (qidMatch) {
-        tokens.push('<span class="tk-id">' + escHtml(qidMatch[0]) + '</span>');
-        remaining = remaining.substring(qidMatch[0].length);
-        continue;
-      }
-      // Comment
-      var cmtMatch = remaining.match(/^--[^\\n]*/);
-      if (cmtMatch) {
-        tokens.push('<span class="tk-cmt">' + escHtml(cmtMatch[0]) + '</span>');
-        remaining = remaining.substring(cmtMatch[0].length);
-        continue;
-      }
-      // Number
-      var numMatch = remaining.match(/^-?\\d+(?:\\.\\d+)?(?![a-zA-Z_])/);
-      if (numMatch) {
-        tokens.push('<span class="tk-num">' + escHtml(numMatch[0]) + '</span>');
-        remaining = remaining.substring(numMatch[0].length);
-        continue;
-      }
-      // Word (keyword or identifier)
-      var wordMatch = remaining.match(/^[a-zA-Z_][a-zA-Z0-9_]*/);
-      if (wordMatch) {
-        var w = wordMatch[0];
-        if (SQL_KEYWORDS.test(w)) {
-          tokens.push('<span class="tk-kw">' + escHtml(w) + '</span>');
-        } else {
-          tokens.push('<span class="tk-id">' + escHtml(w) + '</span>');
-        }
-        remaining = remaining.substring(w.length);
-        continue;
-      }
-      // Operators
-      var opMatch = remaining.match(/^[<>=!]+|^[;,()*.]/);
-      if (opMatch) {
-        tokens.push('<span class="tk-op">' + escHtml(opMatch[0]) + '</span>');
-        remaining = remaining.substring(opMatch[0].length);
-        continue;
-      }
-      // Other (whitespace, etc.)
-      tokens.push(escHtml(remaining[0]));
-      remaining = remaining.substring(1);
-    }
-    return tokens.join('');
+  // Shared with Diff Panel; the same shipped asset is inlined above.
+  var highlightSql = window.ViewstorSql.highlightSql;
+
+  function autoSizeQueryInput(textarea) {
+    var maxHeight = 160;
+    textarea.style.height = 'auto';
+    var height = Math.min(textarea.scrollHeight, maxHeight);
+    if (height > 0) textarea.style.height = height + 'px';
+    textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden';
   }
 
   function updateQueryHighlight() {
@@ -646,6 +670,9 @@ ${getCtxMenuScript()}
     var highlight = document.getElementById('queryHighlight');
     if (!textarea || !highlight) return;
     highlight.innerHTML = highlightSql(textarea.value) + '\\n';
+    autoSizeQueryInput(textarea);
+    highlight.scrollLeft = textarea.scrollLeft;
+    highlight.scrollTop = textarea.scrollTop;
   }
 
   let pendingEdits = new Map();
@@ -665,8 +692,14 @@ ${getCtxMenuScript()}
 
   function escHtml(s) { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
 
-  function isComplexValue(value) {
-    return value !== null && value !== undefined && (typeof value === 'object' || Array.isArray(value));
+  function isComplexValue(value, column) {
+    if (value !== null && typeof value === 'object') return true;
+    if (IS_KAFKA && column?.name === 'value' && typeof value === 'string') {
+      const start = value.trimStart()[0];
+      if (start !== '{' && start !== '[') return false;
+      try { JSON.parse(value); return true; } catch { return false; }
+    }
+    return false;
   }
 
   function formatCell(value, col) {
@@ -711,7 +744,9 @@ ${getCtxMenuScript()}
       return '<th data-col="' + i + '">' + escHtml(c.name) + icon + '<br><small>' + escHtml(c.dataType) + '</small><div class="col-resize-handle"></div></th>';
     }).join('');
     headerRow.querySelectorAll('th[data-col]').forEach(th => {
-      th.addEventListener('click', (e) => { if (e.target.classList && e.target.classList.contains('col-resize-handle')) return; handleSortClick(Number(th.dataset.col), e.shiftKey); });
+      if (!IS_KAFKA) {
+        th.addEventListener('click', (e) => { if (e.target.classList && e.target.classList.contains('col-resize-handle')) return; handleSortClick(Number(th.dataset.col), e.shiftKey); });
+      }
       th.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const ci = Number(th.dataset.col);
@@ -772,7 +807,7 @@ ${getCtxMenuScript()}
       const cells = columns.map((c, ci) => {
         const key = ri + ':' + c.name;
         const modClass = pendingEdits.has(key) ? ' modified' : '';
-        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name]));
+        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name], c));
         const jsonClass = isComplex ? ' json-cell' : '';
         const editClass = !IS_READONLY && !isComplex && (pkColumns.length > 0 || isNewRow) ? ' editable' : '';
         return '<td data-row="' + ri + '" data-col="' + ci + '" class="' + modClass + jsonClass + editClass + '">' + formatCell(row[c.name], c) + '</td>';
@@ -781,12 +816,15 @@ ${getCtxMenuScript()}
       return '<tr' + trClass + '>' + rowNum + cells + '</tr>';
     }).join('');
 
-    totalPages = Math.max(1, Math.ceil(TOTAL_ROW_COUNT / pageSize));
+    totalPages = singlePage ? 1 : Math.max(1, Math.ceil(TOTAL_ROW_COUNT / pageSize));
     const info = 'Page ' + (currentPage+1) + '/' + totalPages;
     document.getElementById('pageInfo').textContent = info;
     document.getElementById('footerPageInfo').textContent = info;
     const prefix = IS_ESTIMATED_COUNT ? '~' : '';
-    document.getElementById('footerRowCount').textContent = prefix + TOTAL_ROW_COUNT + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
+    document.getElementById('footerRowCount').textContent =
+      prefix + TOTAL_ROW_COUNT + (wasTruncated ? '+' : '') + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
+    document.getElementById('pageSize').disabled = singlePage;
+    document.getElementById('refreshCount').disabled = singlePage;
     document.getElementById('prevPage').disabled = currentPage === 0;
     document.getElementById('nextPage').disabled = currentPage >= totalPages - 1;
     document.getElementById('footerPrev').disabled = currentPage === 0;
@@ -803,7 +841,7 @@ ${getCtxMenuScript()}
         const ci = Number(td.dataset.col);
         const col = columns[ci];
         const val = pageRows[ri][col.name];
-        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val))) {
+        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
           const str = typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val);
           openJsonInTab(str, ri, col);
           return;
@@ -1098,7 +1136,7 @@ ${getCtxMenuScript()}
     showLoading();
 
     // If custom query is active, apply sort to it instead of the default table query
-    var customQ = queryInput ? queryInput.value.trim() : '';
+    var customQ = activeCustomQuery();
     if (customQ) {
       var sorted = applySortToQuery(customQ, sortColumns);
       queryInput.value = sorted;
@@ -1399,7 +1437,7 @@ ${getCtxMenuScript()}
     td.addEventListener('dblclick', () => {
       const col = columns[colIdx];
       const val = pageRows[rowIdx][col.name];
-      if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val))) {
+      if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
         openJsonInTab(typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val), rowIdx, col);
         return;
       }
@@ -1574,6 +1612,10 @@ ${getCtxMenuScript()}
     document.getElementById('overlay').classList.add('hidden');
   }
   document.getElementById('refreshBtn').addEventListener('click', () => {
+    if (IS_KAFKA) {
+      if (HAS_TOPIC) vscode.postMessage({ type: 'refreshKafka' });
+      return;
+    }
     if (IS_TABLE_MODE) {
       if (queryInput && !queryInput.value.trim()) {
         // User cleared the SQL bar — restore the default table query so they can keep editing from baseline
@@ -1618,7 +1660,7 @@ ${getCtxMenuScript()}
   // --- Pagination (server-side for table mode) ---
   function activeCustomQuery() {
     var q = queryInput ? queryInput.value.trim() : '';
-    return q || undefined;
+    return !q || (IS_MSSQL && q === BROWSE_QUERY) ? undefined : q;
   }
   function goPage(delta) {
     const np = currentPage + delta;
@@ -1680,12 +1722,15 @@ ${getCtxMenuScript()}
   var queryRunBtn = document.getElementById('queryRun');
   if (queryInput) {
     queryInput.addEventListener('keydown', function(e) {
-      if (e.key === 'Enter') { e.preventDefault(); runCustomQuery(); }
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); runCustomQuery(); }
     });
     queryInput.addEventListener('input', updateQueryHighlight);
     queryInput.addEventListener('scroll', function() {
       var highlight = document.getElementById('queryHighlight');
-      if (highlight) { highlight.scrollLeft = queryInput.scrollLeft; }
+      if (highlight) {
+        highlight.scrollLeft = queryInput.scrollLeft;
+        highlight.scrollTop = queryInput.scrollTop;
+      }
     });
     queryRunBtn.addEventListener('click', runCustomQuery);
     updateQueryHighlight();
@@ -1694,6 +1739,11 @@ ${getCtxMenuScript()}
     if (!queryInput) return;
     var q = queryInput.value.trim();
     if (!q) return;
+    if (IS_MSSQL && !activeCustomQuery()) {
+      showLoading();
+      vscode.postMessage({ type: 'changePage', page: currentPage, pageSize, orderBy: sortColumns });
+      return;
+    }
     // Parse LIMIT from query to remember for export
     var limitMatch = q.toUpperCase().indexOf('LIMIT') >= 0 ? q.match(/limit[^0-9]*([0-9]+)/i) : null;
     var userLimit = limitMatch ? parseInt(limitMatch[1], 10) : 0;
@@ -1750,6 +1800,11 @@ ${getCtxMenuScript()}
       columns = msg.columns;
       pageRows = msg.rows;
       TOTAL_ROW_COUNT = msg.rowCount;
+      if (IS_MSSQL) {
+        singlePage = Boolean(msg.singlePage);
+        wasTruncated = Boolean(msg.truncated);
+        customExportQuery = msg.customExportQuery || '';
+      }
       if (msg.currentPage !== undefined) currentPage = msg.currentPage;
       if (msg.totalPages !== undefined) totalPages = msg.totalPages;
       if (msg.isEstimatedCount !== undefined) IS_ESTIMATED_COUNT = msg.isEstimatedCount;

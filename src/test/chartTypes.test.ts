@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import Database from 'better-sqlite3';
 import {
   isGrafanaCompatible,
   GRAFANA_TYPE_MAP,
@@ -143,8 +144,20 @@ describe('buildAggregationQuery', () => {
       'events', 'default', 'timestamp', ['count'], 'count', undefined,
       { function: 'count', timeBucketPreset: 'day' }, 'clickhouse',
     );
-    expect(sql).toContain('toStartOfDay');
+    expect(sql).toContain('toStartOfDay("chart_source"."timestamp") AS "timestamp"');
+    expect(sql).toContain('FROM "default"."events" AS "chart_source"');
+    expect(sql).toContain('GROUP BY toStartOfDay("chart_source"."timestamp")');
     expect(sql).toContain('COUNT(*)');
+  });
+
+  it('aggregates a selected query without dropping its filter or limit', () => {
+    const query = 'SELECT ts, value FROM metrics WHERE value > 2 LIMIT 10';
+    const sql = buildAggregationQuery(
+      'metrics', 'public', 'ts', ['value'], 'sum', undefined,
+      { function: 'sum', timeBucketPreset: 'day' }, 'postgresql', undefined, query,
+    );
+    expect(sql).toContain(`FROM (\n${query}\n) AS "chart_source"`);
+    expect(sql).toContain('GROUP BY date_trunc(\'day\', "ts")');
   });
 
   it('builds query with no aggregation', () => {
@@ -335,14 +348,23 @@ describe('buildAggregationQuery — edge cases', () => {
     }
   });
 
-  it('SQLite month bucket generates strftime with %Y-%m format', () => {
-    const sql = buildAggregationQuery(
-      'records', undefined, 'created_at', ['id'], 'count', undefined,
-      { function: 'count', timeBucketPreset: 'month' }, 'sqlite',
-    );
-    expect(sql).toBe(
-      'SELECT strftime(\'%Y-%m\', "created_at") AS "created_at", COUNT(*) AS "count" FROM "records" GROUP BY strftime(\'%Y-%m\', "created_at") ORDER BY strftime(\'%Y-%m\', "created_at")',
-    );
+  it('groups SQLite text dates, Unix seconds and Unix milliseconds in the same month', () => {
+    const database = new Database(':memory:');
+    try {
+      database.exec('CREATE TABLE records (created_at)');
+      const insert = database.prepare('INSERT INTO records VALUES (?)');
+      insert.run('2026-01-01T00:00:00Z');
+      insert.run(1767225600);
+      insert.run(1767225600000);
+
+      const sql = buildAggregationQuery(
+        'records', undefined, 'created_at', ['id'], 'count', undefined,
+        { function: 'count', timeBucketPreset: 'month' }, 'sqlite',
+      );
+      expect(database.prepare(sql).all()).toEqual([{ created_at: '2026-01', count: 3 }]);
+    } finally {
+      database.close();
+    }
   });
 
   it('custom time bucket for SQLite uses unixepoch arithmetic', () => {

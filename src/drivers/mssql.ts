@@ -1,4 +1,4 @@
-import * as sql from 'mssql';
+import type * as sql from 'mssql';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -6,14 +6,30 @@ import {
   SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic,
   IndexInfo, ConstraintInfo, TriggerInfo,
 } from '../types/schema';
-import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
 
 function mssqlQuote(name: string): string {
   return `[${name.replace(/]/g, ']]')}]`;
 }
 
+interface MssqlColumn {
+  name: string;
+  data_type: string;
+  max_length: number;
+  precision: number;
+  scale: number;
+  is_nullable: boolean;
+  pk_ordinal: number | null;
+  default_value: string | null;
+  computed_definition: string | null;
+  is_persisted: boolean | null;
+  identity_seed: number | string | null;
+  identity_increment: number | string | null;
+}
+
 export class MssqlDriver implements DatabaseDriver {
+  private sql?: typeof sql;
+  private config: sql.config | undefined;
   private pool: sql.ConnectionPool | undefined;
   private currentRequest: sql.Request | undefined;
 
@@ -32,13 +48,20 @@ export class MssqlDriver implements DatabaseDriver {
       connectionTimeout: 15000,
     };
 
-    this.pool = new sql.ConnectionPool(mssqlConfig);
-    await this.pool.connect();
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mssql: typeof sql = require('mssql');
+    const pool = new mssql.ConnectionPool(mssqlConfig);
+    await pool.connect();
+    this.pool = pool;
+    this.sql = mssql;
+    this.config = mssqlConfig;
   }
 
   async disconnect(): Promise<void> {
     await this.pool?.close();
     this.pool = undefined;
+    this.sql = undefined;
+    this.config = undefined;
   }
 
   async ping(): Promise<boolean> {
@@ -50,20 +73,54 @@ export class MssqlDriver implements DatabaseDriver {
     this.currentRequest?.cancel();
   }
 
+  async getQueryPlan(query: string): Promise<string> {
+    if (!this.sql || !this.config) throw new Error('SQL Server is not connected');
+    // A separate pool keeps the session's SHOWPLAN setting out of ordinary queries.
+    const pool = new this.sql.ConnectionPool({ ...this.config, pool: { max: 1 } });
+    await pool.connect();
+    const transaction = new this.sql.Transaction(pool);
+    try {
+      await transaction.begin();
+      try {
+        await transaction.request().batch('SET SHOWPLAN_TEXT ON');
+        const result = await transaction.request().batch(query);
+        return result.recordsets instanceof Array
+          ? result.recordsets.flatMap(rows => rows.map(row => Object.values(row).join(' '))).join('\n')
+          : '';
+      } finally {
+        try {
+          await transaction.request().batch('SET SHOWPLAN_TEXT OFF');
+        } finally {
+          await transaction.rollback().catch(() => {});
+        }
+      }
+    } finally {
+      await pool.close();
+    }
+  }
+
   async execute(query: string): Promise<QueryResult> {
+    return this.executeRequest(query, true);
+  }
+
+  async exportQuery(query: string, maxRows: number): Promise<QueryResult> {
+    return this.executeRequest(query, false, maxRows);
+  }
+
+  private async executeRequest(query: string, cancelable: boolean, maxRows = MAX_RESULT_ROWS): Promise<QueryResult> {
     const start = Date.now();
     const request = this.pool!.request();
-    this.currentRequest = request;
+    if (cancelable) this.currentRequest = request;
     try {
       const result = await request.query(query);
       const executionTimeMs = Date.now() - start;
 
-      if (!result.recordset || result.recordset.length === 0) {
+      if (!result.recordset) {
         const affected = result.rowsAffected.reduce((a: number, b: number) => a + b, 0);
         return {
-          columns: [{ name: 'status', dataType: 'nvarchar' }],
-          rows: [{ status: `OK — ${affected} row(s) affected` }],
-          rowCount: 1,
+          columns: [],
+          rows: [],
+          rowCount: 0,
           affectedRows: affected,
           executionTimeMs,
         };
@@ -78,11 +135,11 @@ export class MssqlDriver implements DatabaseDriver {
       );
 
       const rows = result.recordset as Record<string, unknown>[];
-      const truncated = rows.length > MAX_RESULT_ROWS;
+      const truncated = rows.length > maxRows;
 
       return {
         columns,
-        rows: truncated ? rows.slice(0, MAX_RESULT_ROWS) : rows,
+        rows: truncated ? rows.slice(0, maxRows) : rows,
         rowCount: rows.length,
         executionTimeMs,
         truncated,
@@ -95,6 +152,8 @@ export class MssqlDriver implements DatabaseDriver {
         executionTimeMs: Date.now() - start,
         error: wrapError(err),
       };
+    } finally {
+      if (this.currentRequest === request) this.currentRequest = undefined;
     }
   }
 
@@ -159,39 +218,44 @@ export class MssqlDriver implements DatabaseDriver {
     return schemas;
   }
 
-  async getTableInfo(name: string, schema?: string): Promise<TableInfo> {
-    const schemaName = schema || 'dbo';
+  private async readTableColumns(name: string, schema: string): Promise<MssqlColumn[]> {
     const result = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
-      .query(`
+      .input('schema', this.sql!.NVarChar, schema)
+      .input('table', this.sql!.NVarChar, name)
+      .query<MssqlColumn>(`
         SELECT c.name, ty.name AS data_type, c.max_length, c.precision, c.scale,
-               c.is_nullable, c.is_identity,
-               CASE WHEN pk.column_id IS NOT NULL THEN 1 ELSE 0 END AS is_pk,
-               dc.definition AS default_value
+               c.is_nullable, pk.key_ordinal AS pk_ordinal, dc.definition AS default_value,
+               cc.definition AS computed_definition, cc.is_persisted,
+               idc.seed_value AS identity_seed, idc.increment_value AS identity_increment
         FROM sys.columns c
         JOIN sys.objects o ON c.object_id = o.object_id
         JOIN sys.schemas s ON o.schema_id = s.schema_id
         JOIN sys.types ty ON c.user_type_id = ty.user_type_id
         LEFT JOIN (
-          SELECT ic.object_id, ic.column_id
+          SELECT ic.object_id, ic.column_id, ic.key_ordinal
           FROM sys.index_columns ic
           JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-          WHERE i.is_primary_key = 1
+          WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0
         ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
         LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
-        WHERE s.name = @schema AND o.name = @table
+        LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+        LEFT JOIN sys.identity_columns idc ON idc.object_id = c.object_id AND idc.column_id = c.column_id
+        WHERE s.name = @schema AND o.name = @table AND o.type IN ('U', 'V')
         ORDER BY c.column_id
       `);
 
-    const columns: ColumnInfo[] = result.recordset.map((row: any) => ({
+    return result.recordset;
+  }
+
+  async getTableInfo(name: string, schema?: string): Promise<TableInfo> {
+    const schemaName = schema || 'dbo';
+    const columns: ColumnInfo[] = (await this.readTableColumns(name, schemaName)).map(row => ({
       name: row.name,
       dataType: formatMssqlColumnType(row.data_type, row.max_length, row.precision, row.scale),
       nullable: row.is_nullable,
-      isPrimaryKey: row.is_pk === 1,
-      defaultValue: row.default_value?.replace(/^\(+/, '').replace(/\)+$/, '') || undefined,
+      isPrimaryKey: row.pk_ordinal !== null,
+      defaultValue: row.default_value ?? undefined,
     }));
-
     return { name, schema: schemaName, columns };
   }
 
@@ -209,24 +273,24 @@ export class MssqlDriver implements DatabaseDriver {
     }
 
     const sql_query = `SELECT * FROM ${table} ORDER BY ${orderClause} OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`;
-    const result = await this.execute(sql_query);
+    const result = await this.executeRequest(sql_query, false, limit);
     result.query = sql_query;
     return result;
   }
 
   async getTableRowCount(name: string, schema?: string): Promise<number> {
     const schemaName = schema || 'dbo';
-    const result = await this.execute(
-      `SELECT COUNT(*) AS cnt FROM ${mssqlQuote(schemaName)}.${mssqlQuote(name)}`
+    const result = await this.pool!.request().query<{ cnt: number | string }>(
+      `SELECT COUNT_BIG(*) AS cnt FROM ${mssqlQuote(schemaName)}.${mssqlQuote(name)}`,
     );
-    return parseInt(String(result.rows[0]?.cnt), 10) || 0;
+    return Number(result.recordset[0].cnt);
   }
 
   async getEstimatedRowCount(name: string, schema?: string): Promise<number> {
     const schemaName = schema || 'dbo';
     const result = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT SUM(p.rows) AS cnt
         FROM sys.partitions p
@@ -241,8 +305,8 @@ export class MssqlDriver implements DatabaseDriver {
     const schemaName = schema || 'dbo';
     if (type === 'view') {
       const result = await this.pool!.request()
-        .input('schema', sql.NVarChar, schemaName)
-        .input('name', sql.NVarChar, name)
+        .input('schema', this.sql!.NVarChar, schemaName)
+        .input('name', this.sql!.NVarChar, name)
         .query(`
           SELECT m.definition
           FROM sys.sql_modules m
@@ -254,14 +318,22 @@ export class MssqlDriver implements DatabaseDriver {
     }
 
     if (type === 'table') {
-      const info = await this.getTableInfo(name, schemaName);
-      const cols = info.columns.map(c => {
-        let def = `  ${mssqlQuote(c.name)} ${c.dataType}`;
-        if (!c.nullable) def += ' NOT NULL';
-        if (c.defaultValue) def += ` DEFAULT ${c.defaultValue}`;
-        return def;
+      const columns = await this.readTableColumns(name, schemaName);
+      if (columns.length === 0) return `-- DDL not found for table ${name}`;
+      const cols = columns.map(column => {
+        const identifier = mssqlQuote(column.name);
+        if (column.computed_definition) {
+          return `  ${identifier} AS ${column.computed_definition}${column.is_persisted ? ' PERSISTED' : ''}`;
+        }
+        const type = formatMssqlColumnType(column.data_type, column.max_length, column.precision, column.scale);
+        const identity = column.identity_seed === null ? '' : ` IDENTITY(${column.identity_seed}, ${column.identity_increment})`;
+        const nullable = column.is_nullable ? ' NULL' : ' NOT NULL';
+        const defaultValue = column.default_value === null ? '' : ` DEFAULT ${column.default_value}`;
+        return `  ${identifier} ${type}${identity}${nullable}${defaultValue}`;
       });
-      const pkCols = info.columns.filter(c => c.isPrimaryKey).map(c => mssqlQuote(c.name));
+      const pkCols = columns.filter(column => column.pk_ordinal !== null)
+        .sort((left, right) => left.pk_ordinal! - right.pk_ordinal!)
+        .map(column => mssqlQuote(column.name));
       if (pkCols.length > 0) {
         cols.push(`  PRIMARY KEY (${pkCols.join(', ')})`);
       }
@@ -310,8 +382,8 @@ export class MssqlDriver implements DatabaseDriver {
   async getIndexedColumns(name: string, schema?: string): Promise<Set<string>> {
     const schemaName = schema || 'dbo';
     const result = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT DISTINCT c.name
         FROM sys.index_columns ic
@@ -328,8 +400,8 @@ export class MssqlDriver implements DatabaseDriver {
     const schemaName = schema || 'dbo';
 
     const indexResult = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT i.name, i.is_unique, i.type_desc,
                STRING_AGG(c.name, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
@@ -339,6 +411,7 @@ export class MssqlDriver implements DatabaseDriver {
         JOIN sys.tables t ON i.object_id = t.object_id
         JOIN sys.schemas s ON t.schema_id = s.schema_id
         WHERE s.name = @schema AND t.name = @table AND i.is_primary_key = 0 AND i.name IS NOT NULL
+          AND ic.is_included_column = 0
         GROUP BY i.name, i.is_unique, i.type_desc
       `);
     const indexes: IndexInfo[] = indexResult.recordset.map((r: any) => ({
@@ -349,32 +422,26 @@ export class MssqlDriver implements DatabaseDriver {
     }));
 
     const constraintResult = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT
           kc.name AS constraint_name,
           kc.type_desc,
           STRING_AGG(c.name, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns,
-          rs.name AS ref_schema,
-          rt.name AS ref_table,
-          fkc_ref.ref_columns,
-          fk.delete_referential_action_desc AS on_delete,
-          fk.update_referential_action_desc AS on_update,
-          cc.definition AS check_expr
+          CAST(NULL AS nvarchar(128)) AS ref_schema,
+          CAST(NULL AS nvarchar(128)) AS ref_table,
+          CAST(NULL AS nvarchar(max)) AS ref_columns,
+          CAST(NULL AS nvarchar(60)) AS on_delete,
+          CAST(NULL AS nvarchar(60)) AS on_update,
+          CAST(NULL AS nvarchar(max)) AS check_expr
         FROM sys.key_constraints kc
         JOIN sys.tables t ON kc.parent_object_id = t.object_id
         JOIN sys.schemas s ON t.schema_id = s.schema_id
-        LEFT JOIN sys.index_columns ic ON kc.unique_index_id = ic.index_id AND kc.parent_object_id = ic.object_id
-        LEFT JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-        LEFT JOIN sys.foreign_keys fk ON 1=0
-        LEFT JOIN sys.schemas rs ON 1=0
-        LEFT JOIN sys.tables rt ON 1=0
-        LEFT JOIN (SELECT NULL AS ref_columns WHERE 1=0) fkc_ref ON 1=0
-        LEFT JOIN sys.check_constraints cc ON 1=0
-        WHERE s.name = @schema AND t.name = @table
-        GROUP BY kc.name, kc.type_desc, rs.name, rt.name, fkc_ref.ref_columns,
-                 fk.delete_referential_action_desc, fk.update_referential_action_desc, cc.definition
+        JOIN sys.index_columns ic ON kc.unique_index_id = ic.index_id AND kc.parent_object_id = ic.object_id
+        JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+        WHERE s.name = @schema AND t.name = @table AND ic.key_ordinal > 0
+        GROUP BY kc.name, kc.type_desc
 
         UNION ALL
 
@@ -428,8 +495,8 @@ export class MssqlDriver implements DatabaseDriver {
     });
 
     const triggerResult = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT tr.name,
                CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END AS timing,
@@ -460,26 +527,25 @@ export class MssqlDriver implements DatabaseDriver {
     const schemaName = schema || 'dbo';
 
     const result = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT
-          SUM(p.rows) AS row_count,
-          SUM(a.total_pages) * 8 * 1024 AS total_size,
-          SUM(a.data_pages) * 8 * 1024 AS data_size,
-          SUM(CASE WHEN i.type > 0 THEN a.used_pages ELSE 0 END) * 8 * 1024 AS index_size
-        FROM sys.partitions p
-        JOIN sys.allocation_units a ON p.partition_id = a.container_id
+          SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END) AS row_count,
+          SUM(p.reserved_page_count) * 8192 AS total_size,
+          SUM(CASE WHEN p.index_id IN (0, 1) THEN p.in_row_data_page_count + p.lob_used_page_count
+            + p.row_overflow_used_page_count ELSE 0 END) * 8192 AS data_size,
+          SUM(CASE WHEN p.index_id > 1 THEN p.used_page_count ELSE 0 END) * 8192 AS index_size
+        FROM sys.dm_db_partition_stats p
         JOIN sys.tables t ON p.object_id = t.object_id
         JOIN sys.schemas s ON t.schema_id = s.schema_id
-        LEFT JOIN sys.indexes i ON p.object_id = i.object_id AND p.index_id = i.index_id
-        WHERE s.name = @schema AND t.name = @table AND p.index_id IN (0, 1)
+        WHERE s.name = @schema AND t.name = @table
       `);
     const row = result.recordset[0];
 
     const statsResult = await this.pool!.request()
-      .input('schema', sql.NVarChar, schemaName)
-      .input('table', sql.NVarChar, name)
+      .input('schema', this.sql!.NVarChar, schemaName)
+      .input('table', this.sql!.NVarChar, name)
       .query(`
         SELECT
           t.create_date,

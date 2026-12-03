@@ -59,7 +59,7 @@ export function parseDBeaver(content: string): ImportResult {
     const cfg = conn.configuration || {};
     const host = cfg.host || parseJdbcHost(cfg.url) || 'localhost';
     const port = parseInt(cfg.port || '', 10) || parseJdbcPort(cfg.url) || DEFAULT_PORTS[dbType];
-    const database = cfg.database || parseJdbcDatabase(cfg.url) || undefined;
+    const database = cfg.database || parseJdbcDatabase(cfg.url, dbType) || undefined;
     const username = cfg.user || cfg.properties?.user || undefined;
 
     connections.push({
@@ -112,7 +112,7 @@ export function parseDataGrip(content: string): ImportResult {
 
     const host = parseJdbcHost(jdbcUrl) || 'localhost';
     const port = parseJdbcPort(jdbcUrl) || DEFAULT_PORTS[dbType];
-    const database = parseJdbcDatabase(jdbcUrl) || undefined;
+    const database = parseJdbcDatabase(jdbcUrl, dbType);
     const username = extractXmlValue(body, 'user-name') || undefined;
     const ssl = jdbcUrl?.includes('ssl=true') || jdbcUrl?.includes('sslmode=') || false;
 
@@ -210,7 +210,7 @@ export function parsePgAdmin(content: string): ImportResult {
 function parseJdbcHost(url?: string): string | undefined {
   if (!url) return undefined;
   // jdbc:postgresql://host:port/db or host:port/db
-  const m = url.match(/:\/\/([^:/]+)/);
+  const m = url.match(/:\/\/([^:/;]+)/);
   return m ? m[1] : undefined;
 }
 
@@ -220,8 +220,9 @@ function parseJdbcPort(url?: string): number | undefined {
   return m ? parseInt(m[1], 10) : undefined;
 }
 
-function parseJdbcDatabase(url?: string): string | undefined {
+function parseJdbcDatabase(url: string | undefined, type: DatabaseType): string | undefined {
   if (!url) return undefined;
+  if (type === 'mssql') return url.match(/;(?:databaseName|database)=([^;]+)/i)?.[1].trim();
   const m = url.match(/:\/\/[^/]+\/([^?;&]+)/);
   return m ? m[1] : undefined;
 }

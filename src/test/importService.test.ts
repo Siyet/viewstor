@@ -128,6 +128,20 @@ describe('ImportService', () => {
       expect(result.connections).toHaveLength(0);
       expect(result.warnings[0]).toContain('No connections found');
     });
+    it('reads the SQL Server catalog from the DBeaver JDBC URL without a port', () => {
+      const input = JSON.stringify({
+        connections: {
+          server: {
+            name: 'SQL Server',
+            provider: 'sqlserver',
+            configuration: { url: 'jdbc:sqlserver://sql.local;databaseName=fixture' },
+          },
+        },
+      });
+      expect(parseDBeaver(input).connections).toEqual([
+        expect.objectContaining({ type: 'mssql', host: 'sql.local', port: 1433, database: 'fixture' }),
+      ]);
+    });
   });
 
   describe('parseDataGrip', () => {
@@ -214,6 +228,7 @@ describe('ImportService', () => {
       expect(result.connections).toHaveLength(1);
       expect(result.connections[0].type).toBe('mssql');
       expect(result.connections[0].username).toBe('sa');
+      expect(result.connections[0].database).toBe('app_db');
     });
 
     it('should handle empty/invalid XML', () => {

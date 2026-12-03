@@ -4,6 +4,7 @@ import { PostgresDriver } from './postgres';
 import { RedisDriver } from './redis';
 import { ClickHouseDriver } from './clickhouse';
 import { SqliteDriver } from './sqlite';
+import { KafkaDriver } from './kafka';
 import { MssqlDriver } from './mssql';
 
 export function createDriver(type: DatabaseType): DatabaseDriver {
@@ -16,6 +17,8 @@ export function createDriver(type: DatabaseType): DatabaseDriver {
       return new ClickHouseDriver();
     case 'sqlite':
       return new SqliteDriver();
+    case 'kafka':
+      return new KafkaDriver();
     case 'mssql':
       return new MssqlDriver();
     default:

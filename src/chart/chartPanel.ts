@@ -1,15 +1,25 @@
+import { anonymizeRows, scrubErrorMessage } from '../mcp/anonymizer';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { QueryResult, QueryColumn, QueryHistoryEntry } from '../types/query';
 import {
   ChartConfig, ChartDataSource, isGrafanaCompatible,
-  buildAggregationQuery, buildFullDataQuery,
+  buildAggregationQuery, buildFullDataQuery, pickChartQueryType,
 } from '../types/chart';
-import { buildEChartsOption, buildMultiSourceEChartsOption, ResolvedDataSource, adaptConfigToColumns } from './chartDataTransform';
-import { buildGrafanaDashboard, pushToGrafana } from './grafanaExport';
+import { buildEChartsOption, buildMultiSourceEChartsOption, ResolvedDataSource, adaptConfigToColumns, isTimeColumn } from './chartDataTransform';
+import { buildGrafanaImportDashboard, buildGrafanaTimeSeriesQuery, hasGrafanaDatasource, pushToGrafana, verifyGrafanaDatasource } from './grafanaExport';
 import { ConnectionManager } from '../connections/connectionManager';
 import { dbg } from '../utils/debug';
 import { wrapError } from '../utils/errors';
+import { firstSqlTokenOffset, isReadOnlyQuery, splitStatements } from '../utils/queryHelpers';
+
+function readGrafanaPushSettings(): { url: string; apiKey: string } {
+  const settings = vscode.workspace.getConfiguration('viewstor');
+  return {
+    url: settings.inspect<string>('grafanaUrl')?.globalValue?.trim() || '',
+    apiKey: settings.inspect<string>('grafanaApiKey')?.globalValue?.trim() || '',
+  };
+}
 
 let _outputChannel: { info(msg: string): void; error(msg: string): void } | undefined;
 
@@ -28,6 +38,7 @@ export interface ChartShowOptions {
   schema?: string;
   /** Key of the result panel this chart was opened from */
   resultPanelKey?: string;
+  agentInitiated?: boolean;
 }
 
 /** Minimal interface for accessing pinned queries */
@@ -61,11 +72,16 @@ export interface ChartState {
   driverActive: boolean;
   /** Disposable for message handler */
   disposable: vscode.Disposable;
+  sourceColumns?: QueryColumn[];
+  serverColumns?: QueryColumn[];
+  serverQuery?: string;
+  grafanaExportId?: number;
+  grafanaExport?: { config: ChartConfig; json: string; pushing?: boolean };
 }
 
 export class ChartPanelManager {
   private readonly charts = new Map<string, ChartState>();
-  private grafanaJson = new Map<string, string>();
+  private nextGrafanaExportId = 0;
   private pinnedQueryProvider: PinnedQueryProvider | null = null;
   private connectionManager: ConnectionManager | null = null;
 
@@ -107,6 +123,11 @@ export class ChartPanelManager {
     if (state) {
       state.panel.reveal();
       state.opts = opts || {};
+      state.serverQuery = undefined;
+      state.serverColumns = undefined;
+      state.sourceColumns = result.columns;
+      state.grafanaExportId = undefined;
+      state.grafanaExport = undefined;
       state.columns = result.columns;
       state.rows = result.rows;
     } else {
@@ -128,13 +149,13 @@ export class ChartPanelManager {
           chartState.disposable.dispose();
         }
         this.charts.delete(panelKey);
-        this.grafanaJson.delete(panelKey);
       });
 
       state = {
         panel,
         opts: opts || {},
         columns: result.columns,
+        sourceColumns: result.columns,
         rows: result.rows,
         syncEnabled: true,
         disposed: false,
@@ -178,14 +199,15 @@ export class ChartPanelManager {
    * Called by result panel when its data changes (page navigation, custom query, etc.)
    * Only updates charts that are synced to this result panel.
    */
-  notifyDataChanged(resultPanelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string) {
+  notifyDataChanged(resultPanelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) {
     for (const [, state] of this.charts) {
       if (!state.syncEnabled) continue;
       if (state.opts.resultPanelKey !== resultPanelKey) continue;
 
       state.columns = columns;
+      state.sourceColumns = columns;
       state.rows = rows;
-      if (query) state.opts.query = query;
+      if (query !== undefined) state.opts.query = query ?? undefined;
 
       state.panel.webview.postMessage({
         type: 'syncData',
@@ -264,82 +286,157 @@ export class ChartPanelManager {
         }
 
         case 'exportGrafana': {
-          // Rebuild aggregation SQL with current databaseType to ensure correct dialect
-          let exportQuery = state.opts.query || '';
-          const exportAxis = msg.config.axis;
-          if (state.opts.tableName && exportAxis && msg.config.aggregation?.function !== 'none') {
-            exportQuery = buildAggregationQuery(
-              state.opts.tableName,
-              state.opts.schema,
-              exportAxis.xColumn,
-              exportAxis.yColumns,
-              msg.config.aggregation.function,
-              exportAxis.groupByColumn,
-              msg.config.aggregation,
-              state.opts.databaseType,
-            );
-          }
-          const config: ChartConfig = {
-            ...msg.config,
-            sourceQuery: exportQuery,
-            connectionId: state.opts.connectionId,
-            databaseName: state.opts.databaseName,
-            databaseType: state.opts.databaseType,
-          };
-          if (!isGrafanaCompatible(config.chartType)) {
-            vscode.window.showWarningMessage(vscode.l10n.t('This chart type cannot be exported to Grafana.'));
+          const exportId = ++this.nextGrafanaExportId;
+          state.grafanaExportId = exportId;
+          state.grafanaExport = undefined;
+          if (!isGrafanaCompatible(msg.config.chartType) || msg.config.dataSources?.length) {
+            vscode.window.showWarningMessage(vscode.l10n.t('Grafana export requires a supported chart with one data source.'));
             return;
           }
-          const dashboard = buildGrafanaDashboard(config);
+
+          const { tableName, schema, query, connectionId, databaseName, databaseType } = state.opts;
+          const { axis, aggregation } = msg.config;
+          const selectedQuery = (msg.serverMode ? state.serverQuery : query)?.trim();
+          let exportQuery = selectedQuery;
+          let exportAxis = axis;
+          const aggregationMode = pickChartQueryType(msg.config) === 'aggregation';
+          if (!msg.serverMode && !exportQuery && tableName) {
+            exportQuery = buildFullDataQuery(tableName, schema, []);
+          }
+          if (!exportQuery) {
+            vscode.window.showWarningMessage(vscode.l10n.t('A source query or table is needed to export this chart.'));
+            return;
+          }
+
+          const statements = splitStatements(exportQuery).filter(({ text }) => firstSqlTokenOffset(text) < text.length);
+          const sql = statements[0]?.text.replace(/;$/, '') || '';
+          const select = /^(?:select|with)\b/i.test(sql.slice(firstSqlTokenOffset(sql))) && isReadOnlyQuery(sql);
+          if (statements.length !== 1 || !select) {
+            vscode.window.showWarningMessage(vscode.l10n.t('Grafana export requires one read-only SELECT query.'));
+            return;
+          }
+
+          exportQuery = sql;
+          if (!msg.serverMode && axis && aggregationMode) {
+            exportQuery = buildAggregationQuery(
+              tableName || '', schema, axis.xColumn, axis.yColumns, aggregation.function,
+              axis.groupByColumn, aggregation, databaseType, undefined, selectedQuery ? sql : undefined,
+            );
+          }
+          if (msg.config.chartType === 'line' && hasGrafanaDatasource(databaseType)) {
+            const columns = (msg.serverMode ? state.serverColumns : state.sourceColumns) ?? state.columns;
+            const x = columns.find((column) => column.name === axis?.xColumn);
+            if (!axis || (axis.xColumn !== 'time' && !(aggregationMode && aggregation.timeBucketPreset)
+              && !(x && isTimeColumn(x)))) {
+              vscode.window.showWarningMessage(vscode.l10n.t('Select a time column to export a Grafana line chart.'));
+              return;
+            }
+            exportQuery = buildGrafanaTimeSeriesQuery(
+              exportQuery, axis, aggregationMode ? aggregation : { function: 'none' }, databaseType,
+            );
+            exportAxis = { ...axis, xColumn: 'time' };
+          }
+
+          const dashboardName = await vscode.window.showInputBox({
+            title: vscode.l10n.t('Grafana dashboard name'),
+            prompt: vscode.l10n.t('Used as the dashboard title in Grafana.'),
+            value: msg.config.title || tableName || state.panel.title,
+            ignoreFocusOut: true,
+            validateInput: (value) => value.trim() ? null : vscode.l10n.t('Name cannot be empty'),
+          });
+          if (!dashboardName?.trim() || state.disposed || state.grafanaExportId !== exportId) return;
+
+          const config: ChartConfig = {
+            ...msg.config,
+            title: dashboardName.trim(),
+            axis: exportAxis,
+            sourceQuery: exportQuery,
+            connectionId,
+            databaseName,
+            databaseType,
+          };
+          const dashboard = buildGrafanaImportDashboard(config);
           if (!dashboard) return;
           const json = JSON.stringify(dashboard, null, 2);
-          this.grafanaJson.set(panelKey, json);
-          state.panel.webview.postMessage({ type: 'showGrafanaJson', json });
+          state.grafanaExport = { config, json };
+          const settings = readGrafanaPushSettings();
+          const canPush = hasGrafanaDatasource(databaseType) && !!settings.url && !!settings.apiKey;
+          state.panel.webview.postMessage({ type: 'showGrafanaJson', json, exportId, canPush });
+          break;
+        }
+
+        case 'dismissGrafanaJson': {
+          if (state.grafanaExportId === msg.exportId) {
+            state.grafanaExportId = undefined;
+            state.grafanaExport = undefined;
+          }
           break;
         }
 
         case 'copyGrafanaJson': {
-          const json = this.grafanaJson.get(panelKey);
-          if (json) {
-            await vscode.env.clipboard.writeText(json);
-            vscode.window.showInformationMessage(vscode.l10n.t('Grafana dashboard JSON copied to clipboard.'));
-          }
+          const current = state.grafanaExportId === msg.exportId ? state.grafanaExport : undefined;
+          if (!current) return;
+          await vscode.env.clipboard.writeText(current.json);
+          vscode.window.showInformationMessage(vscode.l10n.t('Grafana dashboard JSON copied to clipboard.'));
           break;
         }
 
         case 'saveGrafanaJson': {
-          const json = this.grafanaJson.get(panelKey);
-          if (!json) return;
+          const current = state.grafanaExportId === msg.exportId ? state.grafanaExport : undefined;
+          if (!current) return;
           const uri = await vscode.window.showSaveDialog({
             filters: { JSON: ['json'] },
             defaultUri: vscode.Uri.file('grafana-dashboard.json'),
           });
-          if (uri) {
-            await vscode.workspace.fs.writeFile(uri, Buffer.from(json, 'utf-8'));
+          if (uri && !state.disposed && state.grafanaExport === current) {
+            await vscode.workspace.fs.writeFile(uri, Buffer.from(current.json, 'utf-8'));
             vscode.window.showInformationMessage(vscode.l10n.t('Grafana dashboard saved to {0}', uri.fsPath));
           }
           break;
         }
 
         case 'pushToGrafana': {
-          const json = this.grafanaJson.get(panelKey);
-          if (!json) return;
-          const grafanaUrl = vscode.workspace.getConfiguration('viewstor').get<string>('grafanaUrl', '');
-          const apiKey = vscode.workspace.getConfiguration('viewstor').get<string>('grafanaApiKey', '');
+          const current = state.grafanaExportId === msg.exportId ? state.grafanaExport : undefined;
+          if (!current || current.pushing || !hasGrafanaDatasource(current.config.databaseType)) return;
+          const { url: grafanaUrl, apiKey } = readGrafanaPushSettings();
           if (!grafanaUrl || !apiKey) {
             vscode.window.showWarningMessage(
-              vscode.l10n.t('Set viewstor.grafanaUrl and viewstor.grafanaApiKey in settings to push dashboards.'),
+              vscode.l10n.t('Set viewstor.grafanaUrl and viewstor.grafanaApiKey in User Settings to push dashboards.'),
             );
             return;
           }
+
+          current.pushing = true;
           try {
-            const dashboard = JSON.parse(json);
+            const uid = await vscode.window.showInputBox({
+              title: vscode.l10n.t('Grafana datasource UID'),
+              prompt: vscode.l10n.t('Enter the UID of the datasource on {0}.', new URL(grafanaUrl).origin),
+              ignoreFocusOut: true,
+              validateInput: (value) => value.trim() ? null : vscode.l10n.t('A Grafana datasource UID is required.'),
+            });
+            if (!uid?.trim() || state.disposed || state.grafanaExport !== current) return;
+
+            const datasourceUid = uid.trim();
+            const datasourceType = await verifyGrafanaDatasource(grafanaUrl, apiKey, current.config.databaseType, datasourceUid);
+            if (state.disposed || state.grafanaExport !== current) return;
+            const latestSettings = readGrafanaPushSettings();
+            if (latestSettings.url !== grafanaUrl || latestSettings.apiKey !== apiKey) {
+              vscode.window.showWarningMessage(vscode.l10n.t('Grafana settings changed. Export the chart again before pushing.'));
+              return;
+            }
+            const dashboard = buildGrafanaImportDashboard(current.config, datasourceUid, datasourceType);
+            if (!dashboard) return;
             const url = await pushToGrafana(grafanaUrl, apiKey, dashboard);
+            if (!state.disposed && state.grafanaExport === current) {
+              state.panel.webview.postMessage({ type: 'closeGrafanaJson', exportId: msg.exportId });
+            }
             vscode.window.showInformationMessage(vscode.l10n.t('Dashboard pushed to Grafana: {0}', url));
           } catch (err) {
             vscode.window.showErrorMessage(
               vscode.l10n.t('Grafana push failed: {0}', wrapError(err)),
             );
+          } finally {
+            current.pushing = false;
           }
           break;
         }
@@ -381,9 +478,23 @@ export class ChartPanelManager {
       return;
     }
 
+    const { connectionId, agentInitiated } = state.opts;
+    const manager = this.connectionManager;
+    const origin = agentInitiated ? manager.get(connectionId) : undefined;
+    const checkAccess = () => !agentInitiated ||
+      (manager.get(connectionId) === origin && !manager.getAgentAccessError(connectionId, 'data-read'));
+    if (!checkAccess()) {
+      state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+      return;
+    }
+
     const driver = state.opts.databaseName
       ? await this.connectionManager.getDriverForDatabase(state.opts.connectionId, state.opts.databaseName)
       : this.connectionManager.getDriver(state.opts.connectionId);
+    if (!checkAccess()) {
+      state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+      return;
+    }
     if (!driver) {
       state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Driver not available' });
       return;
@@ -401,9 +512,7 @@ export class ChartPanelManager {
     try {
       let sql: string;
       if (msg.queryType === 'fullData') {
-        // Full data mode: SELECT * (no column filter) so the sidebar keeps all dropdown options —
-        // otherwise narrowing to the current axis cols would trap the user on their initial choice
-        // (regression guard: see "Full Data preserves all columns" e2e test).
+        // Keep all columns available to the chart sidebar after switching to Full Data.
         sql = buildFullDataQuery(state.opts.tableName || '', state.opts.schema, []);
       } else {
         // Server-side aggregation
@@ -425,13 +534,13 @@ export class ChartPanelManager {
         );
       }
 
-      state.opts.query = sql;
       dbg('chartQuery', 'SQL:', sql);
       if (_outputChannel) _outputChannel.info(`[chart] ${sql}`);
 
       const result = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Running chart query...') },
         async () => {
+          if (!checkAccess()) return undefined;
           state.driverActive = true;
           try {
             return await driver.execute(sql);
@@ -443,6 +552,15 @@ export class ChartPanelManager {
 
       // Drop stale results: a newer click has superseded this run.
       if (runId !== state.queryRunId || state.disposed) return;
+      if (!result || !checkAccess()) {
+        state.panel.webview.postMessage({ type: 'chartQueryError', error: 'Agent access changed' });
+        return;
+      }
+      if (agentInitiated) {
+        const policy = manager.getAnonymizationPolicy(connectionId);
+        result.rows = anonymizeRows(result.columns, result.rows, policy);
+        if (result.error) result.error = scrubErrorMessage(result.error, policy);
+      }
 
       if (result.error) {
         dbg('chartQuery', 'error:', result.error);
@@ -452,6 +570,8 @@ export class ChartPanelManager {
         return;
       }
 
+      state.serverQuery = sql;
+      state.serverColumns = result.columns;
       state.columns = result.columns;
       state.rows = result.rows;
 
@@ -590,7 +710,7 @@ export class ChartPanelManager {
     <div class="separator"></div>
 
     <vscode-button id="addDataSourceBtn" secondary icon="add">Source</vscode-button>
-    <vscode-button id="exportGrafanaBtn" style="display:none">Export to Grafana</vscode-button>
+    <vscode-button id="exportGrafanaBtn" disabled>Export to Grafana</vscode-button>
   </div>
 
   <div class="main">
