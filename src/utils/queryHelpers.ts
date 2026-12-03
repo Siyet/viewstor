@@ -1,5 +1,184 @@
 import { DatabaseDriver } from '../types/driver';
 
+const READ_VERB_RE = /^\s*(SELECT|WITH|EXPLAIN|SHOW|VALUES|TABLE|DESCRIBE|DESC)\b/i;
+// Verbs that mutate state — anywhere they appear (CTE body, EXPLAIN target, etc.) the statement is NOT read-only.
+const WRITE_VERB_RE = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|COPY|REPLACE(?!\s*\()|VACUUM|REFRESH|REINDEX|CALL|LOCK|NOTIFY|LISTEN|UNLISTEN|RESET|COMMIT|ROLLBACK|SAVEPOINT|INTO)\b/i;
+// Known PostgreSQL functions that mutate sequences, sessions, files, or server state
+// despite appearing inside an otherwise ordinary SELECT. Also conservatively reject
+// Unicode-escaped quoted function identifiers (`U&"..."`, optionally with UESCAPE).
+// Native readonly remains the second line of defense; this is not a SQL sandbox.
+const SIDE_EFFECT_FUNCTION_RE = /(?:\b(?:nextval|setval|set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_create_restore_point|pg_switch_wal|pg_switch_xlog|pg_start_backup|pg_stop_backup|pg_promote|pg_wal_replay_pause|pg_wal_replay_resume|pg_drop_replication_slot|pg_create_physical_replication_slot|pg_create_logical_replication_slot|pg_replication_slot_advance|pg_advisory_lock|pg_advisory_lock_shared|pg_notify|lo_import|lo_export|dblink(?:_[a-z0-9_]+)?)\s*\(|\bU&(?:\s+UESCAPE\s+)?\s*\()/i;
+// PG: EXPLAIN ANALYZE actually executes the inner statement. ANALYZE may sit inside a parenthesized option list.
+const EXPLAIN_ANALYZE_RE = /^\s*EXPLAIN\s+(?:\([^)]*\bANALYZE\b[^)]*\)|ANALYZE\b)/i;
+
+/** Return the next code character after whitespace and comments. */
+function nextSqlCodeIndex(sql: string, start: number): number {
+  let i = start;
+  while (i < sql.length) {
+    if (/\s/.test(sql[i])) { i++; continue; }
+    if (sql[i] === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i);
+      if (end === -1) return sql.length;
+      i = end + 1;
+      continue;
+    }
+    if (sql[i] === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      if (end === -1) return sql.length;
+      i = end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Build both masked forms in one input pass, preserving offsets. The function-scan form
+ * reveals a quoted identifier only in function-call position, closing quoted side-effect
+ * calls without exposing write verbs in ordinary identifiers such as `"delete_log"`.
+ */
+function maskLiteralsAndComments(sql: string): { masked: string; functionScan: string; hasAmbiguousEscape: boolean } {
+  let masked = '';
+  let functionScan = '';
+  let hasAmbiguousEscape = false;
+  const appendSpaces = (count: number) => {
+    const spaces = ' '.repeat(count);
+    masked += spaces;
+    functionScan += spaces;
+  };
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    // Single-line comment
+    if (ch === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i);
+      const stop = end === -1 ? sql.length : end;
+      appendSpaces(stop - i);
+      i = stop;
+      continue;
+    }
+    // Block comment
+    if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      const stop = end === -1 ? sql.length : end + 2;
+      appendSpaces(stop - i);
+      i = stop;
+      continue;
+    }
+    // PostgreSQL escape string: backslash escapes the next character, including a quote.
+    // Detect the prefix only outside an identifier so ordinary aliases are unaffected.
+    if ((ch === 'E' || ch === 'e') && sql[i + 1] === '\'' && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))) {
+      let j = i + 2;
+      while (j < sql.length) {
+        if (sql[j] === '\\') { j = Math.min(j + 2, sql.length); continue; }
+        if (sql[j] === '\'' && sql[j + 1] === '\'') { j += 2; continue; }
+        if (sql[j] === '\'') { j++; break; }
+        j++;
+      }
+      appendSpaces(j - i);
+      i = j;
+      continue;
+    }
+    // Single-quoted string literal (with '' escaping). With PostgreSQL's legacy
+    // standard_conforming_strings=off, \' also escapes a quote. Reject that ambiguous
+    // form instead of letting the server and this scanner disagree about boundaries.
+    if (ch === '\'') {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === '\\' && sql[j + 1] === '\'') hasAmbiguousEscape = true;
+        if (sql[j] === '\'' && sql[j + 1] === '\'') { j += 2; continue; }
+        if (sql[j] === '\'') { j++; break; }
+        j++;
+      }
+      appendSpaces(j - i);
+      i = j;
+      continue;
+    }
+    // Double-quoted identifier — reveal only a closed name immediately followed by `(`.
+    if (ch === '"') {
+      let j = i + 1;
+      let closed = false;
+      while (j < sql.length) {
+        if (sql[j] === '"' && sql[j + 1] === '"') { j += 2; continue; }
+        if (sql[j] === '"') { j++; closed = true; break; }
+        j++;
+      }
+      const functionCall = closed && sql[nextSqlCodeIndex(sql, j)] === '(';
+      masked += ' '.repeat(j - i);
+      functionScan += functionCall ? ` ${sql.slice(i + 1, j - 1)} ` : ' '.repeat(j - i);
+      i = j;
+      continue;
+    }
+    // Backtick-quoted identifier (MySQL-style)
+    if (ch === '`') {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === '`' && sql[j + 1] === '`') { j += 2; continue; }
+        if (sql[j] === '`') { j++; break; }
+        j++;
+      }
+      appendSpaces(j - i);
+      i = j;
+      continue;
+    }
+    // Dollar-quoted string (PostgreSQL): $tag$ ... $tag$. A delimiter directly
+    // following an identifier character is part of that identifier, not a string.
+    // Tags follow unquoted identifier rules and may contain digits after the first char.
+    if (ch === '$' && (i === 0 || !/[A-Za-z0-9_$\u0080-\uFFFF]/.test(sql[i - 1]))) {
+      let tagEnd = i + 1;
+      const firstTagChar = sql[tagEnd];
+      if (firstTagChar !== '$' && /[A-Za-z_]/.test(firstTagChar ?? '')) {
+        tagEnd++;
+        while (tagEnd < sql.length && /[A-Za-z0-9_]/.test(sql[tagEnd])) tagEnd++;
+      }
+      if (sql[tagEnd] === '$' && (tagEnd === i + 1 || /[A-Za-z_]/.test(firstTagChar ?? ''))) {
+        const tag = sql.slice(i, tagEnd + 1);
+        const endIdx = sql.indexOf(tag, tagEnd + 1);
+        if (endIdx !== -1) {
+          const stop = endIdx + tag.length;
+          appendSpaces(stop - i);
+          i = stop;
+          continue;
+        }
+      }
+    }
+    masked += ch;
+    functionScan += ch;
+    i++;
+  }
+  return { masked, functionScan, hasAmbiguousEscape };
+}
+
+/**
+ * True only when EVERY semicolon-separated statement is purely read-only.
+ *
+ * Rejects bypasses the simple "first verb is SELECT/WITH/EXPLAIN" check missed:
+ *   - `WITH x AS (SELECT 1) INSERT INTO t VALUES (1)` (CTE chain ending in DML)
+ *   - `EXPLAIN ANALYZE UPDATE t SET ...` (PG executes the inner statement)
+ *   - `SELECT 1; DROP TABLE t` (multi-statement chain)
+ *
+ * String literals, double-quoted identifiers, dollar-quoted blocks, and comments
+ * are masked first so identifiers like `"delete_log"` or `'INSERT'` don't trip the
+ * write-verb regex. Only the side-effect function scan uses the second masked form.
+ */
+export function isReadOnlyQuery(sql: string): boolean {
+  // Without any quote or comment marker the original text is already unmasked.
+  const { masked, functionScan, hasAmbiguousEscape } = /['"`$]|--|\/\*/.test(sql)
+    ? maskLiteralsAndComments(sql)
+    : { masked: sql, functionScan: sql, hasAmbiguousEscape: false };
+  if (hasAmbiguousEscape) return false;
+  // Split on ; outside of (already masked) strings/comments
+  const parts = masked.split(';').map(p => p.trim()).filter(p => p.length > 0);
+  if (parts.length === 0) return false;
+  for (const part of parts) {
+    if (!READ_VERB_RE.test(part)) return false;
+    if (EXPLAIN_ANALYZE_RE.test(part)) return false;
+    if (WRITE_VERB_RE.test(part)) return false;
+  }
+  return !SIDE_EFFECT_FUNCTION_RE.test(masked) && (functionScan === masked || !SIDE_EFFECT_FUNCTION_RE.test(functionScan));
+}
+
 export function levenshtein(a: string, b: string): number {
   const m = a.length, n = b.length;
   const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
@@ -13,6 +192,30 @@ export function levenshtein(a: string, b: string): number {
     }
   }
   return dp[n];
+}
+
+/**
+ * Strip a trailing `LIMIT N [OFFSET M]` from a SQL statement.
+ * Returns the base query (without the tail), the user's explicit LIMIT, and
+ * the user's explicit OFFSET (if either is present). Only the last LIMIT
+ * clause is touched — a LIMIT inside a subquery stays intact.
+ *
+ * The query must already be trimmed and `;` stripped. When the user supplied
+ * an explicit OFFSET, callers should NOT auto-paginate (we can't safely
+ * combine their starting point with our page offset).
+ */
+export function splitCustomQueryLimit(sql: string): {
+  baseQuery: string;
+  userLimit: number | undefined;
+  userOffset: number | undefined;
+} {
+  const match = sql.match(/\s+LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*$/i);
+  if (!match) return { baseQuery: sql, userLimit: undefined, userOffset: undefined };
+  return {
+    baseQuery: sql.slice(0, match.index),
+    userLimit: parseInt(match[1], 10),
+    userOffset: match[2] !== undefined ? parseInt(match[2], 10) : undefined,
+  };
 }
 
 /** Parse table names from a SQL query (FROM / JOIN clauses) */
@@ -106,12 +309,19 @@ export function sqlValue(val: unknown, dataType?: string): string {
   return `'${str.replace(/'/g, '\'\'')}'`;
 }
 
+export interface RowEdit {
+  changes: Record<string, unknown>;
+  columnTypes?: Record<string, string>;
+  pkValues: Record<string, unknown>;
+  pkTypes?: Record<string, string>;
+}
+
 /** Build UPDATE statement from edit object */
 export function buildUpdateSql(
   tableName: string,
   schema: string | undefined,
   pkColumns: string[],
-  edit: { changes: Record<string, unknown>; columnTypes?: Record<string, string>; pkValues: Record<string, unknown>; pkTypes?: Record<string, string> },
+  edit: RowEdit,
 ): string {
   const setClauses = Object.entries(edit.changes)
     .map(([col, val]) => {
@@ -201,18 +411,19 @@ export function splitStatements(sql: string): StatementRange[] {
       else { current += sql.substring(index, end + 2); index = end + 2; }
       continue;
     }
-    // String literal (single-quoted, with '' escaping)
-    if (ch === '\'') {
+    // Strings and quoted identifiers can both contain semicolons and doubled delimiters.
+    if (ch === '\'' || ch === '"' || ch === '`') {
       let j = index + 1;
       while (j < sql.length) {
-        if (sql[j] === '\'' && sql[j + 1] === '\'') { j += 2; continue; }
-        if (sql[j] === '\'') { j++; break; }
+        if (sql[j] === ch && sql[j + 1] === ch) { j += 2; continue; }
+        if (sql[j] === ch) { j++; break; }
         j++;
       }
       current += sql.substring(index, j);
       index = j;
       continue;
     }
+
     // Dollar-quoted string (PostgreSQL)
     if (ch === '$') {
       const tagMatch = sql.substring(index).match(/^\$([a-zA-Z_]*)\$/);

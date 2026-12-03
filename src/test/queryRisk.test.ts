@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import {
+  classifyAgentQuery,
   classifyQuery,
+  resolveAgentWriteApproval,
   classifyStatement,
   needsApproval,
   describeRisk,
   splitStatements,
 } from '../mcp/queryRisk';
+import type { ConnectionConfig, ConnectionFolder } from '../types/connection';
 
 describe('classifyStatement', () => {
   it.each([
@@ -254,5 +257,33 @@ describe('describeRisk', () => {
     expect(describeRisk({ kind: 'ddl', verb: 'DROP' })).toContain('DROP');
     expect(describeRisk({ kind: 'admin', verb: 'GRANT' })).toContain('GRANT');
     expect(describeRisk({ kind: 'unknown' })).toMatch(/unclassified/i);
+  });
+});
+
+describe('agent query policy', () => {
+  it('recognizes an ordinary SQL replace function and a Redis read', () => {
+    expect(classifyAgentQuery('postgresql', 'SELECT replace(\'label\', \'l\', \'L\')')).toEqual({ kind: 'read', verb: 'SELECT' });
+    expect(classifyAgentQuery('redis', 'GET example:key')).toEqual({ kind: 'read', verb: 'GET' });
+  });
+
+  it('recognizes ordinary SQLite and ClickHouse metadata reads', () => {
+    expect(classifyAgentQuery('sqlite', 'PRAGMA main.table_info(\'items\');')).toEqual({ kind: 'read', verb: 'PRAGMA' });
+    expect(classifyAgentQuery('clickhouse', 'SHOW CREATE TABLE analytics.items;')).toEqual({ kind: 'read', verb: 'SHOW' });
+  });
+
+  it('asks by default for a data write in VS Code', () => {
+    const classification = classifyAgentQuery('sqlite', 'INSERT INTO items (id) VALUES (1)');
+    expect(classification).toEqual({ kind: 'write', verb: 'INSERT' });
+    expect(needsApproval(classification, 'always')).toBe(true);
+    expect(needsApproval(classification, 'ddl-and-admin')).toBe(false);
+  });
+
+  it('inherits user policy and defaults for project connections', () => {
+    const folder: ConnectionFolder = { id: 'local', name: 'Local', sortOrder: 0, agentWriteApproval: 'never' };
+    const config: ConnectionConfig = { id: 'demo', name: 'Demo', type: 'sqlite', host: '', port: 0, folderId: folder.id };
+    const getFolder = (id: string) => id === folder.id ? folder : undefined;
+    expect(resolveAgentWriteApproval(config, getFolder)).toBe('never');
+    expect(resolveAgentWriteApproval({ ...config, agentWriteApproval: 'always' }, getFolder)).toBe('always');
+    expect(resolveAgentWriteApproval({ ...config, scope: 'project' }, getFolder)).toBe('always');
   });
 });

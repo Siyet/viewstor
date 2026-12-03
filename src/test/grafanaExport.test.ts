@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { buildGrafanaDashboard } from '../chart/grafanaExport';
+import {
+  buildApiPayload, buildGrafanaDashboard, buildGrafanaImportDashboard, buildGrafanaTimeSeriesQuery,
+} from '../chart/grafanaExport';
 import { ChartConfig, EChartsChartType } from '../types/chart';
 
 // ============================================================
@@ -263,5 +265,74 @@ describe('buildGrafanaDashboard — JSON roundtrip', () => {
     const parsed = JSON.parse(json);
     expect(parsed.dashboard.panels[0].targets[0].rawSql).toContain('interval');
     expect(parsed.dashboard.title).toBe('Test "Dashboard"');
+  });
+});
+
+
+describe('Grafana file export', () => {
+  const config: ChartConfig = {
+    chartType: 'line',
+    aggregation: { function: 'none' },
+    axis: { xColumn: 'time', yColumns: ['value'] },
+    title: 'Metrics',
+    sourceQuery: 'SELECT time, value FROM metrics',
+  };
+
+  it.each([
+    ['postgresql', 'grafana-postgresql-datasource'],
+    ['sqlite', 'frser-sqlite-datasource'],
+    ['clickhouse', 'grafana-clickhouse-datasource'],
+  ])('declares a portable datasource for %s', (databaseType, type) => {
+    const dashboard = buildGrafanaImportDashboard({ ...config, databaseType })!;
+    expect(dashboard.title).toBe('Metrics');
+    expect(dashboard.__inputs).toEqual([
+      expect.objectContaining({ name: 'DS_DEFAULT', pluginId: type }),
+    ]);
+    const { datasource, targets } = dashboard.panels[0];
+    expect(datasource).toEqual({ type, uid: '${DS_DEFAULT}' });
+    expect(targets[0].datasource).toEqual(datasource);
+  });
+
+  it('uses the released SQLite and ClickHouse query formats', () => {
+    const sqlite = buildGrafanaImportDashboard({ ...config, databaseType: 'sqlite' })!;
+    const clickhouse = buildGrafanaImportDashboard({ ...config, databaseType: 'clickhouse' })!;
+    expect(sqlite.panels[0].targets[0]).toMatchObject({
+      rawQueryText: config.sourceQuery, queryText: config.sourceQuery,
+      queryType: 'time series', timeColumns: ['time'],
+    });
+    expect(clickhouse.panels[0].targets[0]).toMatchObject({
+      editorType: 'sql', rawSql: config.sourceQuery, format: 0,
+    });
+    expect(buildGrafanaDashboard({ ...config, databaseType: 'clickhouse' })!.dashboard.panels[0].targets[0])
+      .toMatchObject({ rawSql: config.sourceQuery, format: 'time_series' });
+  });
+
+  it('creates a new dashboard with a concrete datasource UID and no existing dashboard identity', () => {
+    const dashboard = buildGrafanaImportDashboard({ ...config, databaseType: 'postgresql' }, 'metrics-db')!;
+    const payload = buildApiPayload({ ...dashboard, id: 7, uid: 'old-dashboard', version: 2 });
+    expect(payload.overwrite).toBe(false);
+    expect(payload.dashboard).not.toHaveProperty('id');
+    expect(payload.dashboard).not.toHaveProperty('uid');
+    expect(payload.dashboard).not.toHaveProperty('version');
+    expect(payload.dashboard).not.toHaveProperty('__inputs');
+    expect(payload.dashboard.panels[0].datasource?.uid).toBe('metrics-db');
+    expect(payload.dashboard.panels[0].targets[0].datasource?.uid).toBe('metrics-db');
+  });
+
+  it('retains a value column when its name is also time', () => {
+    const sql = buildGrafanaTimeSeriesQuery('SELECT ts, time, time_value FROM metrics', {
+      xColumn: 'ts', yColumns: ['time', 'time_value'],
+    }, { function: 'none' }, 'postgresql');
+    expect(sql).toContain('ts AS "time", "time" AS time_value_, time_value');
+  });
+
+  it('projects a sorted time field and retains count and group columns', () => {
+    const sql = buildGrafanaTimeSeriesQuery(
+      'SELECT ts, host, COUNT(*) AS count FROM metrics GROUP BY ts, host',
+      { xColumn: 'ts', yColumns: ['value'], groupByColumn: 'host' },
+      { function: 'count' },
+      'postgresql',
+    );
+    expect(sql).toBe('SELECT ts AS "time", host, count FROM (\nSELECT ts, host, COUNT(*) AS count FROM metrics GROUP BY ts, host\n) AS "chart_data" ORDER BY "time"');
   });
 });

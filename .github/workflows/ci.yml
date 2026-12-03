@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22.14.0
           cache: npm
       - run: npm ci
       - run: npm run lint
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22.14.0
           cache: npm
       - run: npm ci
       - run: npm test
@@ -39,10 +39,58 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22.14.0
           cache: npm
       - run: npm ci
       - run: npm run build
+
+  codex-plugin:
+    name: Codex Plugin Host
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: npm
+      - run: npm ci
+      - name: Install pinned Codex CLI
+        run: npm install --prefix "${{ runner.temp }}/viewstor-codex-cli" --no-audit --no-fund @openai/codex@0.172.0
+      - name: Verify Codex CLI version
+        run: |
+          VERSION="$("${{ runner.temp }}/viewstor-codex-cli/node_modules/.bin/codex" --version)"
+          echo "$VERSION"
+          test "$VERSION" = "codex-cli 0.172.0"
+      - name: Run Codex plugin host smoke
+        run: npm run test:codex-plugin
+        env:
+          CODEX_CLI: ${{ runner.temp }}/viewstor-codex-cli/node_modules/.bin/codex
+
+  vscode-integration:
+    name: VS Code Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: npm
+      - run: npm ci
+      - name: Download VS Code for integration tests
+        shell: bash
+        run: |
+          # Pin VS Code so better-sqlite3 prebuilds remain reproducible.
+          EXECUTABLE=$(node -e '
+            const { downloadAndUnzipVSCode, SilentReporter } = require("@vscode/test-electron");
+            downloadAndUnzipVSCode({ version: "1.106.3", reporter: new SilentReporter() })
+              .then(executable => console.log(executable))
+              .catch(error => { console.error(error); process.exit(1); });
+          ')
+          echo "VIEWSTOR_VSCODE_EXECUTABLE=$EXECUTABLE" >> "$GITHUB_ENV"
+      - name: Run integration tests
+        run: xvfb-run -a npm run test:vscode -- --fail-zero
 
   e2e:
     name: E2E Tests
@@ -51,7 +99,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22.14.0
           cache: npm
       - run: npm ci
       - run: npm run test:e2e
@@ -63,7 +111,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22.14.0
           cache: npm
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high

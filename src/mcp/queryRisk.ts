@@ -10,6 +10,12 @@
  * category.
  */
 
+import { parseRedisCommand } from '../drivers/redis';
+import type { AgentWriteApproval, ConnectionConfig, ConnectionFolder } from '../types/connection';
+import { firstSqlTokenOffset, isReadOnlyQuery } from '../utils/queryHelpers';
+
+export type { AgentWriteApproval } from '../types/connection';
+
 export type QueryRiskKind = 'read' | 'write' | 'ddl' | 'admin' | 'unknown';
 
 export type ReadVerb = 'SELECT' | 'EXPLAIN' | 'SHOW' | 'WITH' | 'DESCRIBE' | 'PRAGMA';
@@ -18,7 +24,7 @@ export type DdlVerb = 'CREATE' | 'ALTER' | 'DROP' | 'TRUNCATE' | 'RENAME';
 export type AdminVerb = 'GRANT' | 'REVOKE' | 'VACUUM' | 'ANALYZE' | 'REINDEX' | 'CLUSTER' | 'OPTIMIZE' | 'ATTACH' | 'DETACH' | 'SET' | 'RESET';
 
 export type QueryRisk =
-  | { kind: 'read'; verb: ReadVerb }
+  | { kind: 'read'; verb: string }
   | { kind: 'write'; verb: WriteVerb }
   | { kind: 'ddl'; verb: DdlVerb }
   | { kind: 'admin'; verb: AdminVerb }
@@ -300,6 +306,67 @@ export function classifyQuery(sql: string): QueryRisk {
   return worst;
 }
 
+const REDIS_READ_COMMANDS = new Set([
+  'PING', 'GET', 'GETRANGE', 'GETBIT', 'BITCOUNT', 'MGET', 'STRLEN', 'EXISTS', 'TYPE', 'TTL', 'PTTL',
+  'INFO', 'DBSIZE', 'KEYS', 'SCAN', 'HGET', 'HGETALL', 'HMGET', 'HKEYS', 'HVALS', 'HLEN',
+  'HSCAN', 'LLEN', 'LINDEX', 'LRANGE', 'SCARD', 'SISMEMBER', 'SMEMBERS', 'SRANDMEMBER', 'SSCAN',
+  'ZCARD', 'ZCOUNT', 'ZRANGE', 'ZRANK', 'ZREVRANGE', 'ZREVRANK', 'ZSCAN', 'ZSCORE',
+  'XLEN', 'XRANGE', 'XREVRANGE',
+]);
+
+const SQLITE_METADATA_QUERY = /^\s*PRAGMA\s+(?:(?:main|temp)\s*\.\s*)?(?:table_info|table_xinfo|index_list|index_info|index_xinfo|foreign_key_list)\s*\(\s*(?:[A-Z_][\w]*|'(?:[^'\\]|'')*'|"(?:[^"\\]|"")*")\s*\)\s*;?\s*$/i;
+const CLICKHOUSE_CREATE_TABLE_INFO = /^\s*SHOW\s+CREATE\s+TABLE\s+(?:[A-Z_][\w]*|`(?:[^`\\]|``)*`|"(?:[^"\\]|"")*")(?:\s*\.\s*(?:[A-Z_][\w]*|`(?:[^`\\]|``)*`|"(?:[^"\\]|"")*"))?\s*;?\s*$/i;
+
+export function isRedisDatabaseSelection(type: ConnectionConfig['type'], query: string): boolean {
+  return type === 'redis' && parseRedisCommand(query)[0]?.toUpperCase() === 'SELECT';
+}
+
+/** Use the established read-only guard to decide whether execution needs consent. */
+export function classifyAgentQuery(type: ConnectionConfig['type'], query: string): QueryRisk {
+  if (type === 'redis') {
+    const verb = parseRedisCommand(query)[0]?.toUpperCase();
+    return verb && REDIS_READ_COMMANDS.has(verb) ? { kind: 'read', verb } : { kind: 'unknown' };
+  }
+
+  if (isReadOnlyQuery(query)) {
+    const token = /^\s*([A-Z]+)/i.exec(query)?.[1] ?? query.slice(firstSqlTokenOffset(query)).match(/^[A-Z]+/i)?.[0];
+    const verb = token?.toUpperCase();
+    return verb ? { kind: 'read', verb } : { kind: 'unknown' };
+  }
+
+  if (type === 'sqlite' && SQLITE_METADATA_QUERY.test(query)) return { kind: 'read', verb: 'PRAGMA' };
+  if (type === 'clickhouse' && CLICKHOUSE_CREATE_TABLE_INFO.test(query)) return { kind: 'read', verb: 'SHOW' };
+  const risk = classifyQuery(query);
+  return risk.kind === 'read' ? { kind: 'unknown' } : risk;
+}
+
+export function parseAgentWriteApproval(value: unknown): AgentWriteApproval | undefined {
+  if (value === 'always' || value === 'ddl-and-admin' || value === 'never') return value;
+  return undefined;
+}
+
+export function resolveAgentWriteApproval(
+  config: ConnectionConfig,
+  getFolder: (id: string) => ConnectionFolder | undefined,
+): AgentWriteApproval {
+  if (config.scope === 'project') return DEFAULT_AGENT_WRITE_APPROVAL;
+  if (config.agentWriteApproval !== undefined) {
+    return parseAgentWriteApproval(config.agentWriteApproval) ?? DEFAULT_AGENT_WRITE_APPROVAL;
+  }
+  const visited = new Set<string>();
+  let folderId = config.folderId;
+  while (folderId && !visited.has(folderId)) {
+    visited.add(folderId);
+    const folder = getFolder(folderId);
+    if (!folder || folder.scope === 'project') break;
+    if (folder.agentWriteApproval !== undefined) {
+      return parseAgentWriteApproval(folder.agentWriteApproval) ?? DEFAULT_AGENT_WRITE_APPROVAL;
+    }
+    folderId = folder.parentFolderId;
+  }
+  return DEFAULT_AGENT_WRITE_APPROVAL;
+}
+
 export function needsApproval(risk: QueryRisk, mode: AgentWriteApproval): boolean {
   if (risk.kind === 'read') return false;
   switch (mode) {
@@ -312,8 +379,6 @@ export function needsApproval(risk: QueryRisk, mode: AgentWriteApproval): boolea
       return true;
   }
 }
-
-export type AgentWriteApproval = 'always' | 'ddl-and-admin' | 'never';
 
 export const DEFAULT_AGENT_WRITE_APPROVAL: AgentWriteApproval = 'always';
 
