@@ -47,8 +47,20 @@ function maskLiteralsAndComments(sql: string): { masked: string; functionScan: s
     masked += spaces;
     functionScan += spaces;
   };
+  const marker = /[Ee]'|['"`$]|--|\/\*/g;
   let i = 0;
   while (i < sql.length) {
+    // Copy ordinary SQL in one span and keep the existing rules for each marker.
+    marker.lastIndex = i;
+    const next = marker.exec(sql)?.index ?? sql.length;
+    if (next > i) {
+      const plain = sql.slice(i, next);
+      masked += plain;
+      functionScan += plain;
+      i = next;
+      if (i === sql.length) break;
+    }
+
     const ch = sql[i];
     // Single-line comment
     if (ch === '-' && sql[i + 1] === '-') {
