@@ -1,5 +1,9 @@
 export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite';
 
+export interface StandaloneMcpSettings {
+  allowAddConnection?: 'off' | 'restricted' | 'unrestricted';
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -26,19 +30,41 @@ export interface ConnectionConfig {
   safeMode?: 'off' | 'warn' | 'block';
   /** Proxy/tunnel configuration */
   proxy?: ProxyConfig;
+  /**
+   * Mask PII in rows returned via the MCP boundary (agent-facing tools).
+   * `off` — no masking. `heuristic` — mask by column-name patterns.
+   * `strict` — mask all text-like columns. Inherited from folder when unset.
+   */
+  agentAnonymization?: 'off' | 'heuristic' | 'strict';
+  /** How masked cells are transformed. Inherited from folder when unset. */
+  agentAnonymizationStrategy?: 'hash' | 'shape' | 'null' | 'redacted';
+  /** Connection was created by an agent via the MCP `add_connection` tool. */
+  agentCreated?: boolean;
 }
 
 export type ProxyType = 'none' | 'ssh' | 'socks5' | 'http';
 
+/** An additional SSH hop, reached through the previous hop's connection (ProxyJump-style chaining). */
+export interface SshHop {
+  host: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+}
+
 export interface ProxyConfig {
   type: ProxyType;
-  /** SSH tunnel */
+  /** SSH tunnel — first hop, dialed directly */
   sshHost?: string;
   sshPort?: number;
   sshUsername?: string;
   sshPassword?: string;
   sshPrivateKey?: string;
   sshPassphrase?: string;
+  /** Further SSH hops, each reached through the previous one. The last hop is the one that forwards to the connection's host:port. */
+  sshHops?: SshHop[];
   /** SOCKS5 / HTTP proxy */
   proxyHost?: string;
   proxyPort?: number;
@@ -54,6 +80,10 @@ export interface ConnectionFolder {
   sortOrder: number;
   parentFolderId?: string;
   scope?: 'user' | 'project';
+  /** Default anonymization policy for connections in this folder (unless overridden). */
+  agentAnonymization?: 'off' | 'heuristic' | 'strict';
+  /** Default anonymization strategy for connections in this folder (unless overridden). */
+  agentAnonymizationStrategy?: 'hash' | 'shape' | 'null' | 'redacted';
 }
 
 export interface ConnectionState {

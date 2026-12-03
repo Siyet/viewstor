@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import Database from 'better-sqlite3';
 import {
   isGrafanaCompatible,
   GRAFANA_TYPE_MAP,
@@ -7,6 +8,7 @@ import {
   GrafanaChartType,
   buildAggregationQuery,
   buildFullDataQuery,
+  pickChartQueryType,
   TIME_BUCKET_PG,
   TIME_BUCKET_CH,
   TIME_BUCKET_SQLITE,
@@ -141,8 +143,20 @@ describe('buildAggregationQuery', () => {
       'events', 'default', 'timestamp', ['count'], 'count', undefined,
       { function: 'count', timeBucketPreset: 'day' }, 'clickhouse',
     );
-    expect(sql).toContain('toStartOfDay');
+    expect(sql).toContain('toStartOfDay("chart_source"."timestamp") AS "timestamp"');
+    expect(sql).toContain('FROM "default"."events" AS "chart_source"');
+    expect(sql).toContain('GROUP BY toStartOfDay("chart_source"."timestamp")');
     expect(sql).toContain('COUNT(*)');
+  });
+
+  it('aggregates a selected query without dropping its filter or limit', () => {
+    const query = 'SELECT ts, value FROM metrics WHERE value > 2 LIMIT 10';
+    const sql = buildAggregationQuery(
+      'metrics', 'public', 'ts', ['value'], 'sum', undefined,
+      { function: 'sum', timeBucketPreset: 'day' }, 'postgresql', undefined, query,
+    );
+    expect(sql).toContain(`FROM (\n${query}\n) AS "chart_source"`);
+    expect(sql).toContain('GROUP BY date_trunc(\'day\', "ts")');
   });
 
   it('builds query with no aggregation', () => {
@@ -182,6 +196,45 @@ describe('buildFullDataQuery', () => {
   it('works without schema', () => {
     const sql = buildFullDataQuery('data', undefined, ['x', 'y']);
     expect(sql).toBe('SELECT "x", "y" FROM "data"');
+  });
+
+  it('empty columns array → SELECT * (guards against narrowing the sidebar after Full Data is on)', () => {
+    // Regression guard: previously the chart panel pre-filtered to axis columns and the sidebar
+    // lost every other column once Full Data was enabled, trapping the user on their initial pick.
+    const sql = buildFullDataQuery('quotes', 'public', []);
+    expect(sql).toBe('SELECT * FROM "public"."quotes"');
+  });
+
+  it('SELECT * works without schema too', () => {
+    const sql = buildFullDataQuery('data', undefined, []);
+    expect(sql).toBe('SELECT * FROM "data"');
+  });
+});
+
+describe('pickChartQueryType', () => {
+  // Shared contract between the host and the webview's "Show full DB data" button.
+  // Webview has an inline copy — this test pins the decision so the two stay aligned.
+
+  it('returns "fullData" when no aggregation function and no time bucket', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'none' } })).toBe('fullData');
+  });
+
+  it('returns "fullData" when aggregation is missing entirely', () => {
+    expect(pickChartQueryType({})).toBe('fullData');
+  });
+
+  it('returns "aggregation" when an aggregation function is picked', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'count' } })).toBe('aggregation');
+    expect(pickChartQueryType({ aggregation: { function: 'sum' } })).toBe('aggregation');
+    expect(pickChartQueryType({ aggregation: { function: 'avg' } })).toBe('aggregation');
+  });
+
+  it('returns "aggregation" when a time bucket is set, even with function=none', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'none', timeBucketPreset: 'month' } })).toBe('aggregation');
+  });
+
+  it('returns "aggregation" when both are set', () => {
+    expect(pickChartQueryType({ aggregation: { function: 'sum', timeBucketPreset: 'hour' } })).toBe('aggregation');
   });
 });
 
@@ -294,14 +347,23 @@ describe('buildAggregationQuery — edge cases', () => {
     }
   });
 
-  it('SQLite month bucket generates strftime with %Y-%m format', () => {
-    const sql = buildAggregationQuery(
-      'records', undefined, 'created_at', ['id'], 'count', undefined,
-      { function: 'count', timeBucketPreset: 'month' }, 'sqlite',
-    );
-    expect(sql).toBe(
-      'SELECT strftime(\'%Y-%m\', "created_at") AS "created_at", COUNT(*) AS "count" FROM "records" GROUP BY strftime(\'%Y-%m\', "created_at") ORDER BY strftime(\'%Y-%m\', "created_at")',
-    );
+  it('groups SQLite text dates, Unix seconds and Unix milliseconds in the same month', () => {
+    const database = new Database(':memory:');
+    try {
+      database.exec('CREATE TABLE records (created_at)');
+      const insert = database.prepare('INSERT INTO records VALUES (?)');
+      insert.run('2026-01-01T00:00:00Z');
+      insert.run(1767225600);
+      insert.run(1767225600000);
+
+      const sql = buildAggregationQuery(
+        'records', undefined, 'created_at', ['id'], 'count', undefined,
+        { function: 'count', timeBucketPreset: 'month' }, 'sqlite',
+      );
+      expect(database.prepare(sql).all()).toEqual([{ created_at: '2026-01', count: 3 }]);
+    } finally {
+      database.close();
+    }
   });
 
   it('custom time bucket for SQLite uses unixepoch arithmetic', () => {

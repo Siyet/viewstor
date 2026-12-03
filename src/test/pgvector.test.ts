@@ -26,36 +26,14 @@ describe('formatVectorType', () => {
 });
 
 describe('pgVectorCompletionItems', () => {
-  const items = pgVectorCompletionItems();
-
-  it('includes the four distance operators as keyword-kind items', () => {
-    const operators = items.filter(i => i.kind === 'keyword').map(i => i.label);
-    expect(operators).toEqual(expect.arrayContaining(['<->', '<#>', '<=>', '<+>']));
-  });
-
-  it('includes the core distance and math functions', () => {
-    const functions = items.filter(i => i.kind === 'function').map(i => i.label);
-    expect(functions).toEqual(expect.arrayContaining([
-      'l2_distance',
-      'l1_distance',
-      'cosine_distance',
-      'inner_product',
-      'vector_dims',
-      'vector_norm',
-      'l2_normalize',
-    ]));
-  });
-
-  it('tags every item with a descriptive detail string', () => {
-    for (const item of items) {
-      expect(item.detail).toBeTruthy();
-      expect(item.detail).toMatch(/pgvector/i);
-    }
-  });
-
-  it('only returns keyword- or function-kind items', () => {
-    for (const item of items) {
-      expect(['keyword', 'function']).toContain(item.kind);
-    }
+  it('suggests only available operators and functions with known signatures', () => {
+    const available = new Set(['<->', 'l1_distance', 'vector_dims', 'vector_in']);
+    const items = pgVectorCompletionItems(available);
+    expect(items.map(({ label, kind }) => [label, kind])).toEqual([
+      ['<->', 'keyword'],
+      ['l1_distance', 'function'],
+      ['vector_dims', 'function'],
+    ]);
+    expect(pgVectorCompletionItems(new Set())).toEqual([]);
   });
 });

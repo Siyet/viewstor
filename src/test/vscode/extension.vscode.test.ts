@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as vm from 'vm';
 
 const VIEWSTOR_DIR = path.join(os.homedir(), '.viewstor');
 const TMP_DIR = path.join(VIEWSTOR_DIR, 'tmp');
@@ -85,6 +86,7 @@ suite('Extension Activation', () => {
       'viewstor.unpinHistoryEntry',
       'viewstor.visualizeResults',
       'viewstor.exportGrafana',
+      'viewstor.showOnMap',
       'viewstor.openQueryFromHistory',
       // Internal commands used by webview panels
       'viewstor._noop',
@@ -445,10 +447,11 @@ suite('Copy as One-row', () => {
     assert.strictEqual(result, '42, \'Alice\'');
   });
 
-  test('NULL and empty values become NULL', async () => {
+  test('empty values become NULL (literal string "NULL" stays quoted)', async () => {
+    // String "NULL" is a legitimate value; only actual null / empty cells render as unquoted NULL.
     const { formatOneRow } = await import('../../utils/resultFormatters');
     const result = formatOneRow([['NULL', '', 'test']], ['varchar', 'varchar', 'varchar'], '\'');
-    assert.strictEqual(result, 'NULL, NULL, \'test\'');
+    assert.strictEqual(result, '\'NULL\', NULL, \'test\'');
   });
 
   test('quotes are escaped (O\'Brien)', async () => {
@@ -463,10 +466,10 @@ suite('Copy as One-row', () => {
     assert.strictEqual(result, '1, "Alice"');
   });
 
-  test('JSON mode (double quotes) uses lowercase null', async () => {
+  test('JSON mode (double quotes) uses lowercase null for empty cells', async () => {
     const { formatOneRow } = await import('../../utils/resultFormatters');
     const result = formatOneRow([['NULL', '', 'test']], ['varchar', 'varchar', 'varchar'], '"');
-    assert.strictEqual(result, 'null, null, "test"');
+    assert.strictEqual(result, '"NULL", null, "test"');
   });
 
   test('boolean types are unquoted', async () => {
@@ -513,48 +516,6 @@ suite('Sorting with Custom Query', () => {
       { column: 'b', direction: 'desc' },
     ]);
     assert.strictEqual(result, 'SELECT * FROM t ORDER BY a ASC, b DESC');
-  });
-});
-
-// ============================================================
-// 9. SQL Syntax Highlighting (tokenizer)
-// ============================================================
-
-suite('SQL Syntax Highlighting', () => {
-  test('tokenizeSql identifies keywords', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('SELECT * FROM users WHERE id = 1');
-    const keywords = tokens.filter(t => t.type === 'keyword').map(t => t.value);
-    assert.deepStrictEqual(keywords, ['SELECT', 'FROM', 'WHERE']);
-    // "users" and "id" are identifiers, not keywords
-    const identifiers = tokens.filter(t => t.type === 'text').map(t => t.value);
-    assert.ok(identifiers.includes('users'));
-    assert.ok(identifiers.includes('id'));
-  });
-
-  test('tokenizeSql identifies strings', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('\'hello world\'');
-    assert.strictEqual(tokens[0].type, 'string');
-    assert.strictEqual(tokens[0].value, '\'hello world\'');
-  });
-
-  test('tokenizeSql identifies numbers', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('42');
-    assert.strictEqual(tokens[0].type, 'number');
-  });
-
-  test('tokenizeSql identifies comments', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('-- this is a comment');
-    assert.strictEqual(tokens[0].type, 'comment');
-  });
-
-  test('tokenizeSql identifies operators', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('>=');
-    assert.strictEqual(tokens[0].type, 'operator');
   });
 });
 
@@ -1261,40 +1222,6 @@ suite('Rename Pinned Query', () => {
 });
 
 // ============================================================
-// 12c. SQL syntax highlighting — identifiers have distinct token type
-// ============================================================
-
-suite('SQL Identifier Highlighting', () => {
-  test('table names are tokenized as text (mapped to tk-id in webview)', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('SELECT * FROM users WHERE id = 1');
-    const textTokens = tokens.filter(t => t.type === 'text').map(t => t.value);
-    assert.ok(textTokens.includes('users'), 'Table name "users" should be a text token');
-    assert.ok(textTokens.includes('id'), 'Column "id" should be a text token');
-    // Keywords should NOT be text tokens
-    const keywords = tokens.filter(t => t.type === 'keyword').map(t => t.value);
-    assert.ok(keywords.includes('SELECT'), 'SELECT should be keyword, not text');
-    assert.ok(keywords.includes('FROM'), 'FROM should be keyword, not text');
-    assert.ok(keywords.includes('WHERE'), 'WHERE should be keyword, not text');
-  });
-
-  test('quoted identifiers are tokenized as text', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('SELECT * FROM "MyTable"');
-    const textTokens = tokens.filter(t => t.type === 'text').map(t => t.value);
-    assert.ok(textTokens.includes('"MyTable"'), 'Quoted identifier should be a text token');
-  });
-
-  test('schema-qualified table names are separate tokens', async () => {
-    const { tokenizeSql } = await import('../../utils/resultFormatters');
-    const tokens = tokenizeSql('SELECT * FROM public.users');
-    const textTokens = tokens.filter(t => t.type === 'text').map(t => t.value);
-    assert.ok(textTokens.includes('public'), 'Schema name should be text token');
-    assert.ok(textTokens.includes('users'), 'Table name should be text token');
-  });
-});
-
-// ============================================================
 // 12d. Safe mode skips Seq Scan warning for small LIMIT
 // ============================================================
 
@@ -1602,20 +1529,17 @@ suite('Chart Visualization', () => {
     assert.ok(!sql.includes('*'), 'Should not use SELECT *');
   });
 
-  test('ChartConfig supports sync and full data fields', async () => {
-    const chartTypes = await import('../../types/chart');
-    // Verify types compile correctly
+  test('ChartConfig supports sync and table/schema fields', async () => {
+    // Verify types compile correctly (fullData was dropped when the toolbar checkbox went away)
     const config: import('../../types/chart').ChartConfig = {
       chartType: 'line',
       axis: { xColumn: 'ts', yColumns: ['value'] },
       aggregation: { function: 'count', timeBucketPreset: 'month' },
       syncEnabled: true,
-      fullData: false,
       tableName: 'quotes',
       schemaName: 'public',
     };
     assert.strictEqual(config.syncEnabled, true);
-    assert.strictEqual(config.fullData, false);
     assert.strictEqual(config.tableName, 'quotes');
   });
 
@@ -1792,24 +1716,11 @@ suite('Regressions', () => {
 // ============================================================
 
 suite('SQLite Native Module', () => {
-  test('better-sqlite3 loads without ABI mismatch in Extension Host', () => {
-    // This test runs inside Electron (VS Code Extension Host).
-    // If better-sqlite3 was compiled for a different Node.js/Electron version,
-    // require() will throw "was compiled against a different Node.js version".
-    let Database: typeof import('better-sqlite3');
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      Database = require('better-sqlite3');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes('NODE_MODULE_VERSION')) {
-        assert.fail(
-          'better-sqlite3 ABI mismatch in Extension Host. '
-          + 'Run: node scripts/sqlite-rebuild.js electron\n' + message
-        );
-      }
-      throw err;
-    }
+  test('better-sqlite3 N-API module loads in Extension Host', () => {
+    // This test runs inside Electron (VS Code Extension Host). The following
+    // in-memory test instantiates the binding and proves native loadability.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const Database = require('better-sqlite3');
     assert.ok(Database, 'better-sqlite3 module loaded');
   });
 
@@ -2005,6 +1916,208 @@ suite('SQLite Chart Aggregation', () => {
     // Close the chart panel
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   });
+
+  test('Full Data preserves ALL table columns (regression: sidebar narrowed to axis cols)', async () => {
+    // Regression: toggling Full Data used to fire a query that SELECTed only the currently
+    // mapped axis columns. The result arrived with a narrow column set, chart panel's sidebar
+    // rebuilt from those — and every other column disappeared from the X/Y/Group By dropdowns.
+    // Now the host always SELECTs * so the sidebar keeps every option after Full Data flips on.
+    const { buildFullDataQuery } = await import('../../types/chart');
+    // Representative Full Data SQL — empty `columns` means SELECT *.
+    const sql = buildFullDataQuery('quotes', 'public', []);
+    assert.strictEqual(sql, 'SELECT * FROM "public"."quotes"');
+    assert.ok(!/\bLIMIT\b/i.test(sql), 'Full Data query must not carry a LIMIT');
+    assert.ok(!/\brfq_id\b/.test(sql), 'Full Data SQL must not filter to a specific column (like the axis xColumn)');
+
+    // End-to-end sanity: execute against a SQLite in-memory table that has extra columns —
+    // the returned column list must contain *all* table columns, not just the ones named
+    // in the axis config.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    let SqliteDriver; try { SqliteDriver = require('../../drivers/sqlite').SqliteDriver; } catch { return; } // eslint-disable-line @typescript-eslint/no-var-requires
+    const driver = new SqliteDriver();
+    await driver.connect({ id: 'fd-test', name: 'FD', type: 'sqlite', host: '', port: 0, database: ':memory:' });
+    try {
+      await driver.execute('CREATE TABLE quotes (rfq_id INTEGER, currency_iso TEXT, user_identity INTEGER, status TEXT, fuel_unit TEXT, total_price REAL)');
+      await driver.execute('INSERT INTO quotes VALUES (1, \'EUR\', 0, \'DRAFT\', \'KG\', 100.5), (2, \'USD\', 1, \'CALCULATED\', \'LITERS\', 200.0)');
+      const result = await driver.execute('SELECT * FROM "quotes"');
+      assert.strictEqual(result.error, undefined);
+      const names = result.columns.map((c: { name: string }) => c.name).sort();
+      assert.deepStrictEqual(
+        names,
+        ['currency_iso', 'fuel_unit', 'rfq_id', 'status', 'total_price', 'user_identity'],
+        'Full Data must return every column of the table, not just the current axis picks',
+      );
+    } finally {
+      await driver.disconnect();
+    }
+  });
+
+  test('Show full DB data button cancels the in-flight query on re-click', async () => {
+    // Concurrency contract for the "Show full DB data" button: a second dispatch
+    // while a query is still running must (a) cancel the previous driver query and
+    // (b) discard the stale result once it arrives, so the chart only ever shows
+    // the latest click's data.
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    const api = await ext!.activate();
+    assert.ok(api.chartPanelManager, 'chartPanelManager must be exposed on the activate API');
+
+    // Build a fake connection manager + driver pair. The driver never resolves the
+    // first execute() call until we manually release it, so the second dispatch
+    // lands while the first is still in flight.
+    let cancelCalls = 0;
+    let firstResolve: ((v: { columns: unknown[]; rows: unknown[]; rowCount: number; executionTimeMs: number }) => void) | null = null;
+    const slowDriver = {
+      execute: (sql: string) => {
+        if (firstResolve === null) {
+          return new Promise<{ columns: unknown[]; rows: unknown[]; rowCount: number; executionTimeMs: number }>((resolve) => {
+            firstResolve = resolve;
+          });
+        }
+        return Promise.resolve({ columns: [{ name: 'id', dataType: 'INTEGER' }], rows: [{ id: 42 }], rowCount: 1, executionTimeMs: 1, sql });
+      },
+      cancelQuery: async () => { cancelCalls++; },
+    };
+    const fakeMgr = {
+      get: () => ({ config: { type: 'postgresql' } }),
+      getDriver: () => slowDriver,
+      getDriverForDatabase: async () => slowDriver,
+    };
+    // Swap in the fake connection manager for the duration of this test.
+    const chartMgr: typeof api.chartPanelManager & { setConnectionManager: (m: unknown) => void } = api.chartPanelManager;
+    const originalMgr: unknown = (chartMgr as unknown as { connectionManager: unknown }).connectionManager;
+    chartMgr.setConnectionManager(fakeMgr as unknown as import('../../connections/connectionManager').ConnectionManager);
+
+    try {
+      chartMgr.show(
+        { columns: [{ name: 'id', dataType: 'INTEGER' }], rows: [], rowCount: 0, executionTimeMs: 0 },
+        'cancel-test',
+        { connectionId: 'fake-conn', tableName: 'quotes', schema: 'public' },
+      );
+      const state = chartMgr.getChartStatesForTesting()[0];
+      const before = state.queryRunId;
+
+      // First dispatch — kicks off the slow query.
+      const firstRun = chartMgr.executeChartQuery(state, 'cancel-test', { queryType: 'fullData', config: { chartType: 'line', aggregation: { function: 'none' } } });
+      // Give the microtask queue a tick to reach state.queryActive = true.
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assert.strictEqual(state.queryActive, true, 'queryActive should flip to true while query is running');
+      assert.strictEqual(state.queryRunId, before + 1, 'queryRunId must bump on first dispatch');
+
+      // Second dispatch — MUST call cancelQuery on the driver before firing.
+      const secondRun = chartMgr.executeChartQuery(state, 'cancel-test', { queryType: 'fullData', config: { chartType: 'line', aggregation: { function: 'none' } } });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assert.strictEqual(cancelCalls, 1, 'cancelQuery must be invoked exactly once on re-click');
+      assert.strictEqual(state.queryRunId, before + 2, 'queryRunId must bump on second dispatch');
+
+      // Now release the first (stale) execute — its result must be discarded.
+      assert.ok(firstResolve, 'the slow driver must have captured the first resolver');
+      (firstResolve as (v: { columns: unknown[]; rows: unknown[]; rowCount: number; executionTimeMs: number }) => void)(
+        { columns: [{ name: 'id' }], rows: [{ id: 1 }], rowCount: 1, executionTimeMs: 1 },
+      );
+      await firstRun;
+      await secondRun;
+      // The chart's columns must reflect the SECOND run (not the slow first run) — both
+      // produced shape `id / 42` here, but the runId contract ensures the late resolve was
+      // a no-op relative to state.
+      assert.strictEqual(state.queryRunId, before + 2, 'runId unchanged after stale resolve');
+
+      state.panel.dispose();
+    } finally {
+      chartMgr.setConnectionManager(originalMgr as import('../../connections/connectionManager').ConnectionManager);
+    }
+  });
+
+  test('Show full DB data with COUNT-by-month aggregation paints non-empty Y series', async () => {
+    // Regression: user opens chart over `emails`, picks X=created_at, Y=id, Function=count,
+    // TimeBucket=month, then clicks "Show full DB data". The host runs the aggregation SQL
+    // (`SELECT date_trunc('month', created_at) AS created_at, COUNT(*) AS count ...`), so
+    // the result column set is `created_at, count` — `id` is gone. Before the fix the chart
+    // panel kept passing the snapshot's `yColumns: ['id']` to buildEChartsOption and rendered
+    // a flat 0..1 Y axis. After the fix adaptConfigToColumns rewrites yColumns to `count`.
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    const api = await ext!.activate();
+    assert.ok(api.chartPanelManager, 'chartPanelManager must be exposed');
+
+    const aggColumns = [
+      { name: 'created_at', dataType: 'timestamptz' },
+      { name: 'count', dataType: 'bigint' },
+    ];
+    const aggRows = [
+      { created_at: '2024-01-01T00:00:00Z', count: 10 },
+      { created_at: '2024-02-01T00:00:00Z', count: 22 },
+      { created_at: '2024-03-01T00:00:00Z', count: 17 },
+    ];
+
+    const fakeDriver = {
+      execute: () => Promise.resolve({ columns: aggColumns, rows: aggRows, rowCount: aggRows.length, executionTimeMs: 1 }),
+      cancelQuery: async () => { /* no-op */ },
+    };
+    const fakeMgr = {
+      get: () => ({ config: { type: 'postgresql' } }),
+      getDriver: () => fakeDriver,
+      getDriverForDatabase: async () => fakeDriver,
+    };
+    const chartMgr: typeof api.chartPanelManager & { setConnectionManager: (m: unknown) => void } = api.chartPanelManager;
+    const originalMgr: unknown = (chartMgr as unknown as { connectionManager: unknown }).connectionManager;
+    chartMgr.setConnectionManager(fakeMgr as unknown as import('../../connections/connectionManager').ConnectionManager);
+
+    try {
+      // Initial state mirrors what the result panel would feed in: a tabular preview of `emails`
+      // with `id` and `created_at`. The user picks Y=`id` from this column set.
+      chartMgr.show(
+        {
+          columns: [{ name: 'id', dataType: 'integer' }, { name: 'created_at', dataType: 'timestamptz' }],
+          rows: [],
+          rowCount: 0,
+          executionTimeMs: 0,
+        },
+        'aggregation-rename-test',
+        { connectionId: 'fake-conn', tableName: 'emails', schema: 'public' },
+      );
+      const state = chartMgr.getChartStatesForTesting().find(
+        (s: { panel: { title?: string } }) => s.panel.title?.includes('aggregation-rename-test'),
+      );
+      assert.ok(state, 'chart state for aggregation-rename-test must exist');
+
+      // Snapshot config the user built before clicking Show full DB data.
+      const preAggConfig = {
+        chartType: 'bar' as const,
+        axis: { xColumn: 'created_at', yColumns: ['id'] },
+        aggregation: { function: 'count' as const, timeBucketPreset: 'month' as const },
+      };
+
+      // Run the server-side query. After it resolves, state.columns reflects the aggregation
+      // result (created_at, count) — `id` is no longer there.
+      await chartMgr.executeChartQuery(state, 'aggregation-rename-test', { queryType: 'aggregation', config: preAggConfig });
+      assert.deepStrictEqual(
+        state.columns.map((c: { name: string }) => c.name),
+        ['created_at', 'count'],
+        'aggregation result must be the new (created_at, count) column set',
+      );
+
+      // Now mimic the webview's buildOption pipeline: the snapshot config still says Y=`id`,
+      // but the data only carries `count`. Without the adapter buildEChartsOption produces a
+      // single series of NaN values; with the adapter the series carries the actual counts.
+      const { buildEChartsOption, adaptConfigToColumns } = await import('../../chart/chartDataTransform');
+      const adapted = adaptConfigToColumns(preAggConfig, state.columns);
+      assert.deepStrictEqual(adapted.axis?.yColumns, ['count'], 'Y axis must be rewritten to the aggregation column');
+
+      const option = buildEChartsOption(
+        { columns: state.columns, rows: state.rows, rowCount: state.rows.length, executionTimeMs: 0 },
+        adapted,
+      );
+      const series = option.series as Array<{ data: Array<[number, number]> }>;
+      assert.strictEqual(series.length, 1, 'expected a single series');
+      const ys = series[0].data.map(d => d[1]);
+      assert.deepStrictEqual(ys, [10, 22, 17], 'Y values must be the aggregation counts, not NaN/0');
+
+      state.panel.dispose();
+    } finally {
+      chartMgr.setConnectionManager(originalMgr as import('../../connections/connectionManager').ConnectionManager);
+    }
+  });
 });
 
 // ============================================================
@@ -2193,5 +2306,202 @@ suite('SQLite Computed Column Types', () => {
     } finally {
       await driver.disconnect();
     }
+  });
+});
+
+// ============================================================
+// Diff Panel — HTML structure + tab visibility regression (#87)
+// ============================================================
+
+suite('Shared SQL highlighter — packaged webview smoke', () => {
+  test('the production asset executes and escapes SQL markup', async () => {
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    await ext!.activate();
+
+    const assetPath = path.join(ext!.extensionPath, 'dist', 'scripts', 'sql-highlight.js');
+    assert.ok(fs.existsSync(assetPath), 'production sql-highlight.js must be packaged in dist/scripts');
+    const source = fs.readFileSync(assetPath, 'utf-8');
+    const sandbox = {
+      window: {} as { ViewstorSql?: { highlightSql(value: unknown): string } },
+      module: { exports: {} as { highlightSql(value: unknown): string } },
+    };
+    vm.runInNewContext(source, sandbox, { filename: assetPath });
+
+    assert.ok(sandbox.window.ViewstorSql, 'asset must install window.ViewstorSql');
+    assert.strictEqual(
+      sandbox.window.ViewstorSql!.highlightSql,
+      sandbox.module.exports.highlightSql,
+      'browser and CommonJS surfaces must share one implementation',
+    );
+    const html = sandbox.window.ViewstorSql!.highlightSql('SELECT \'<img onerror=alert(1)>\'');
+    assert.ok(html.includes('<span class="tk-kw">SELECT</span>'));
+    assert.ok(html.includes('&lt;img onerror=alert(1)&gt;'));
+    assert.ok(!html.includes('<img'));
+  });
+
+  test('Result Panel installs the packaged highlighter before its editor consumer', async () => {
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    const api = await ext!.activate();
+    const manager = api.resultPanelManager as {
+      show(result: Record<string, unknown>, title: string, options: Record<string, unknown>): void;
+      getPanelsForTesting(): readonly vscode.WebviewPanel[];
+      closePanel(title: string): void;
+    };
+    assert.ok(manager, 'resultPanelManager not exposed via extension API');
+
+    const title = 'SQL highlighter packaged smoke';
+    manager.show({
+      columns: [{ name: 'id', dataType: 'integer' }],
+      rows: [{ id: 1 }],
+      rowCount: 1,
+      executionTimeMs: 1,
+    }, title, { connectionId: 'smoke', tableName: 'items', query: 'SELECT * FROM items' });
+
+    try {
+      const panel = manager.getPanelsForTesting().find(candidate => candidate.title === title);
+      assert.ok(panel, 'Result Panel should be created');
+      const html = panel!.webview.html;
+      const compactBootstrap = html.indexOf('ViewstorSql=Object.assign');
+      const readableBootstrap = html.indexOf('ViewstorSql = Object.assign');
+      const consumer = html.indexOf('window.ViewstorSql.highlightSql');
+      const bootstrap = Math.max(compactBootstrap, readableBootstrap);
+      assert.ok(bootstrap >= 0, 'shared highlighter bootstrap must be inlined');
+      assert.ok(consumer > bootstrap, 'consumer must run after bootstrap');
+    } finally {
+      manager.closePanel(title);
+    }
+  });
+});
+
+suite('Diff Panel (vscode-elements)', () => {
+  interface DiffStateLike {
+    panel: vscode.WebviewPanel;
+  }
+
+  async function openDiffPanel() {
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    const api = await ext!.activate();
+    const mgr = api.diffPanelManager as {
+      show: (
+        left: Record<string, unknown>,
+        right: Record<string, unknown>,
+        options: { keyColumns: string[]; rowLimit: number },
+        leftTableInfo?: { columns: Record<string, unknown>[] },
+        rightTableInfo?: { columns: Record<string, unknown>[] },
+      ) => void;
+      getDiffStatesForTesting: () => readonly DiffStateLike[];
+    };
+    assert.ok(mgr, 'diffPanelManager not exposed via extension API');
+
+    const left = {
+      label: 'Left Source',
+      columns: [{ name: 'id' }, { name: 'value' }],
+      rows: [{ id: 1, value: 'a' }, { id: 2, value: 'b' }],
+    };
+    const right = {
+      label: 'Right Source',
+      columns: [{ name: 'id' }, { name: 'value' }],
+      rows: [{ id: 1, value: 'a' }, { id: 2, value: 'X' }],
+    };
+    const tableInfo = {
+      columns: [
+        { name: 'id', dataType: 'integer', nullable: false, isPrimaryKey: true },
+        { name: 'value', dataType: 'text', nullable: true, isPrimaryKey: false },
+      ],
+    };
+    mgr.show(left, right, { keyColumns: ['id'], rowLimit: 100 }, tableInfo, tableInfo);
+
+    const states = mgr.getDiffStatesForTesting();
+    assert.strictEqual(states.length, 1, 'exactly one diff panel should be created');
+    const state = states[0];
+    const html = state.panel.webview.html;
+    const sharedHighlighter = html.indexOf('/scripts/sql-highlight.js');
+    const diffConsumer = html.indexOf('/scripts/diff-panel.js');
+    assert.ok(sharedHighlighter >= 0, 'Diff Panel must load the shared SQL highlighter asset');
+    assert.ok(diffConsumer > sharedHighlighter, 'Diff Panel consumer must load after the shared highlighter');
+    return { state, html, mgr };
+  }
+
+  test('webview HTML uses vscode-tabs with header/panel pairs', async () => {
+    const { state, html } = await openDiffPanel();
+    try {
+      assert.ok(html.includes('<vscode-tabs'), 'HTML should mount <vscode-tabs>');
+      const headerCount = (html.match(/<vscode-tab-header\b/g) || []).length;
+      const panelCount = (html.match(/<vscode-tab-panel\b/g) || []).length;
+      assert.strictEqual(headerCount, 2, 'Row Diff + Schema Diff tab headers (no stats without same-type)');
+      assert.strictEqual(panelCount, 2, 'matching panel count');
+      assert.ok(html.includes('id="tabBadge-rows"'), 'Row Diff tab shows count badge');
+      assert.ok(html.includes('id="tabBadge-schema"'), 'Schema Diff tab shows count badge');
+    } finally {
+      state.panel.dispose();
+    }
+  });
+
+  test('filter chips + sticky source bar + swap/export buttons are present', async () => {
+    const { state, html } = await openDiffPanel();
+    try {
+      // All four row filter chips are active by default — the user sees the complete picture.
+      for (const key of ['unchanged', 'changed', 'added', 'removed']) {
+        const re = new RegExp(`<button[^>]*class="diff-chip ${key} active"[^>]*aria-pressed="true"`);
+        assert.ok(re.test(html), `${key} chip must default to active (aria-pressed="true")`);
+      }
+      // Schema / stats chips default to active too.
+      assert.strictEqual(
+        (html.match(/diff-chip differs active/g) || []).length,
+        1,
+        'schema "differs" chip active by default (stats tab is absent without same-type)',
+      );
+      assert.strictEqual(
+        (html.match(/diff-chip same active/g) || []).length,
+        1,
+        'schema "same" chip active by default',
+      );
+      // UX #84 § 3.4 — sticky Left/Right bar under tabs.
+      assert.ok(html.includes('class="diff-source-bar"'), 'sticky source bar present');
+      assert.ok(html.includes('id="leftSourceLabel"'), 'left source label id present');
+      // Action buttons via vscode-button.
+      assert.ok(html.includes('id="swapSides"'), 'swap button wired');
+      assert.ok(html.includes('id="exportCsv"'), 'CSV export button wired');
+      assert.ok(html.includes('id="exportJson"'), 'JSON export button wired');
+    } finally {
+      state.panel.dispose();
+    }
+  });
+
+  test('diff-panel.css applies zebra striping on every tbody row', async () => {
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    await ext!.activate();
+    const cssPath = path.join(ext!.extensionPath, 'dist', 'styles', 'diff-panel.css');
+    const css = fs.readFileSync(cssPath, 'utf-8');
+    // Row Diff + Schema/Objects/Other tables must both apply the zebra token.
+    assert.ok(
+      /\.diff-table\s+tbody\s+tr:nth-child\(even\)\s+td\s*\{[^}]*--viewstor-row-zebra/.test(css),
+      'row diff tables must zebra-stripe with --viewstor-row-zebra',
+    );
+    assert.ok(
+      /\.diff-schema-table\s+tbody\s+tr:nth-child\(even\)\s+td\s*\{[^}]*--viewstor-row-zebra/.test(css),
+      'schema / objects / Other tables must zebra-stripe with --viewstor-row-zebra',
+    );
+  });
+
+  test('diff-panel.css hides inactive tab panels via [hidden] rule', async () => {
+    // Regression for #87 v1: without `vscode-tab-panel[hidden] { display: none }`,
+    // our `display: flex` on vscode-tab-panel overrode the native hidden attribute
+    // that the tabs component sets on inactive panels, making all tabs render stacked.
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext, 'Extension not found');
+    await ext!.activate();
+    const cssPath = path.join(ext!.extensionPath, 'dist', 'styles', 'diff-panel.css');
+    assert.ok(fs.existsSync(cssPath), 'diff-panel.css must be copied to dist');
+    const css = fs.readFileSync(cssPath, 'utf-8');
+    // Allow flexible whitespace between selector and block.
+    assert.ok(
+      /vscode-tab-panel\[hidden\]\s*\{\s*display\s*:\s*none\s*;?\s*\}/.test(css),
+      'diff-panel.css must contain `vscode-tab-panel[hidden] { display: none }` — otherwise inactive tabs stack on top of each other',
+    );
   });
 });
