@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 const root = path.join(__dirname, '..', '..');
@@ -74,9 +75,7 @@ function writeExecutable(file: string, contents: string): void {
 }
 
 function createReleaseFixture(failSync = false): ReleaseFixture {
-  const tempParent = path.join(root, 'tmp');
-  fs.mkdirSync(tempParent, { recursive: true });
-  const directory = fs.mkdtempSync(path.join(tempParent, 'viewstor codex release '));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'viewstor codex release '));
   const releaseScript = path.join(directory, '.github', 'scripts', 'prepare-release.sh');
   const syncScript = path.join(directory, 'scripts', 'sync-codex-plugin-version.mjs');
   const manifestPath = path.join(directory, 'plugins', 'codex-local', '.codex-plugin', 'plugin.json');
@@ -126,11 +125,12 @@ exit 0
 function runReleaseFixture(fixture: ReleaseFixture) {
   const env = {
     ...process.env,
-    PATH: `${path.join(fixture.directory, 'bin')}${path.delimiter}${process.env.PATH || ''}`,
+    GIT_DIR: path.join(fixture.directory, 'unused-git'),
     VIEWSTOR_TEST_GIT_LOG: fixture.gitLogPath,
   };
   delete env.GITHUB_ENV;
-  return spawnSync('bash', ['.github/scripts/prepare-release.sh'], {
+  // Construct PATH in Bash so Git Bash uses its own path format on Windows.
+  return spawnSync('bash', ['-c', 'export PATH="$PWD/bin:$PATH"; exec bash .github/scripts/prepare-release.sh'], {
     cwd: fixture.directory,
     env,
     encoding: 'utf8',
