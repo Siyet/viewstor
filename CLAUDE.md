@@ -36,6 +36,8 @@ Optional: `getForeignKeys` returns schema-qualified source/target tables and ord
 
 Drivers: `postgres.ts` (pg), `redis.ts` (ioredis), `clickhouse.ts` (@clickhouse/client), `sqlite.ts` (better-sqlite3).
 
+`src/drivers/pgvector.ts` — vector column dimensions and PostgreSQL completion for operators and functions visible from the current session.
+
 ### Connections
 `src/connections/connectionManager.ts` — persists in VS Code `globalState` (keys: `viewstor.connections`, `viewstor.connectionFolders`).
 

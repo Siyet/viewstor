@@ -4,6 +4,9 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+- **PostgreSQL pgvector**. The schema tree and column details include vector dimensions. SQL completion includes visible operators and functions from the installed extension ([#14](https://github.com/Siyet/viewstor/issues/14)).
+
 ### Fixed
 - **Grafana export**. Chart exports use the Grafana import format and prompt for the dashboard name. Direct push verifies the datasource and creates a dashboard without overwriting an existing one. Move any Grafana workspace settings to User Settings and grant the API key permission to read the datasource ([#50](https://github.com/Siyet/viewstor/issues/50)).
 

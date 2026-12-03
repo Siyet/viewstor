@@ -1,4 +1,4 @@
-import { Client, types } from 'pg';
+import { Client, QueryArrayResult, types } from 'pg';
 import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -7,6 +7,7 @@ import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, Inde
 import { createSSHTunnel, createSocks5Connection, TunnelInfo } from '../connections/tunnel';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
+import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, PGVECTOR_COMPLETION_LABELS, POSTGRES_COMPLETION_OBJECTS, pgVectorCompletionItems } from './pgvector';
 
 // Return raw strings for bigint, numeric, etc. instead of JS number
 types.setTypeParser(20, (val: string) => val); // int8
@@ -172,6 +173,7 @@ export class PostgresDriver implements DatabaseDriver {
     const columnsRes = await this.client!.query(`
       SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.udt_name, c.is_nullable,
              c.column_default,
+             ${PGVECTOR_COLUMN_DIMENSION} AS vector_dimension,
              col_description(
                (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass::oid,
                c.ordinal_position::int
@@ -238,7 +240,8 @@ export class PostgresDriver implements DatabaseDriver {
       if (!columnsMap.has(key)) columnsMap.set(key, []);
       const badges = [];
       if (row.is_pk) badges.push('PK');
-      const displayType = row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type;
+      const vectorType = formatVectorType(row.udt_name, row.vector_dimension);
+      const displayType = vectorType ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type);
       const detail = `${displayType}${badges.length ? ' (' + badges.join(', ') + ')' : ''}`;
       const indexNames = columnIndexesMap.get(`${row.table_schema}.${row.table_name}.${row.column_name}`);
       const notNullable = row.is_nullable === 'NO' && !row.is_pk;
@@ -520,6 +523,7 @@ export class PostgresDriver implements DatabaseDriver {
         c.udt_name,
         c.is_nullable,
         c.column_default,
+        ${PGVECTOR_COLUMN_DIMENSION} AS vector_dimension,
         CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END as is_pk,
         col_description(
           (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass::oid,
@@ -539,7 +543,7 @@ export class PostgresDriver implements DatabaseDriver {
 
     const columns: ColumnInfo[] = res.rows.map(row => ({
       name: row.column_name,
-      dataType: row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type,
+      dataType: formatVectorType(row.udt_name, row.vector_dimension) ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type),
       nullable: row.is_nullable === 'YES',
       isPrimaryKey: row.is_pk,
       defaultValue: row.column_default,
@@ -926,50 +930,45 @@ export class PostgresDriver implements DatabaseDriver {
   async getCompletions(): Promise<CompletionItem[]> {
     const items: CompletionItem[] = [];
 
-    // Schemas
-    const schemasRes = await this.client!.query(
-      'SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN (\'pg_catalog\',\'information_schema\',\'pg_toast\') ORDER BY schema_name'
-    );
-    for (const r of schemasRes.rows) {
-      items.push({ label: r.schema_name, kind: 'schema' });
+    // A batch of static catalog reads returns one result per statement.
+    const [objects, columns, enums, vectors] = await this.client!.query({ rowMode: 'array', text: `
+      ${POSTGRES_COMPLETION_OBJECTS};
+      SELECT table_name, column_name, data_type, udt_name
+      FROM information_schema.columns
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY table_name, ordinal_position;
+      SELECT t.typname, e.enumlabel
+      FROM pg_type t
+      JOIN pg_enum e ON t.oid = e.enumtypid
+      JOIN pg_namespace n ON t.typnamespace = n.oid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY t.typname, e.enumsortorder;
+      ${PGVECTOR_COMPLETION_LABELS};
+    ` }) as unknown as [
+      QueryArrayResult<[string, 'schema' | 'view' | 'table', string | null, number]>,
+      QueryArrayResult<[string, string, string, string]>,
+      QueryArrayResult<[string, string]>,
+      QueryArrayResult<[string]>,
+    ];
+    for (const [label, kind, schema] of objects.rows) {
+      if (kind === 'schema') {
+        items.push({ label, kind });
+      } else {
+        items.push({ label, kind, detail: schema !== null && schema !== 'public' ? schema : undefined });
+      }
     }
 
-    // Tables and views
-    const tablesRes = await this.client!.query(
-      'SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_schema, table_name'
-    );
-    for (const r of tablesRes.rows) {
-      items.push({
-        label: r.table_name,
-        kind: r.table_type === 'VIEW' ? 'view' : 'table',
-        detail: r.table_schema !== 'public' ? r.table_schema : undefined,
-      });
-    }
-
-    // Columns
-    const colsRes = await this.client!.query(
-      'SELECT table_name, column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY table_name, ordinal_position'
-    );
-
-    // Enum values per type (exclude system schemas)
-    const enumRes = await this.client!.query(
-      'SELECT t.typname, e.enumlabel FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid JOIN pg_namespace n ON t.typnamespace = n.oid WHERE n.nspname NOT IN (\'pg_catalog\',\'information_schema\') ORDER BY t.typname, e.enumsortorder'
-    );
     const enumMap = new Map<string, string[]>();
-    for (const r of enumRes.rows) {
-      if (!enumMap.has(r.typname)) enumMap.set(r.typname, []);
-      enumMap.get(r.typname)!.push(r.enumlabel);
+    for (const [type, value] of enums.rows) {
+      if (!enumMap.has(type)) enumMap.set(type, []);
+      enumMap.get(type)!.push(value);
     }
 
-    for (const r of colsRes.rows) {
-      items.push({
-        label: r.column_name,
-        kind: 'column',
-        detail: r.data_type,
-        parent: r.table_name,
-        enumValues: enumMap.get(r.udt_name),
-      });
+    for (const [table, label, detail, type] of columns.rows) {
+      items.push({ label, kind: 'column', detail, parent: table, enumValues: enumMap.get(type) });
     }
+
+    items.push(...pgVectorCompletionItems(new Set(vectors.rows.map(([label]) => label))));
 
     return items;
   }

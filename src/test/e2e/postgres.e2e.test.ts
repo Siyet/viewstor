@@ -359,6 +359,60 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     expect(labels).toContain('orders');
   });
 
+  it('uses vector dimensions and visible completions from the current database session', async () => {
+    const vectorLabels = async () => (await driver.getCompletions())
+      .filter(item => item.kind === 'function' || item.kind === 'keyword')
+      .map(item => item.label);
+    expect(await vectorLabels()).not.toContain('l2_distance');
+
+    const setup = await driver.execute(`
+      CREATE SCHEMA vector_types;
+      CREATE EXTENSION vector WITH SCHEMA vector_types;
+      CREATE TABLE "docs.archive" (embedding vector_types.vector(3), arbitrary vector_types.vector);
+      CREATE TABLE docs ("archive.embedding" vector_types.vector(7));
+      CREATE ROLE viewstor_vector_reader NOLOGIN;
+      GRANT SELECT ON public."docs.archive" TO viewstor_vector_reader;
+    `);
+    expect(setup.error).toBeUndefined();
+    try {
+      expect(await vectorLabels()).not.toContain('l2_distance');
+      const schemas = await driver.getSchema();
+      const tables = schemas.find(item => item.name === 'public')?.children;
+      expect(tables?.find(item => item.name === 'docs.archive')?.children?.find(item => item.name === 'embedding')?.detail)
+        .toBe('vector(3)');
+      expect(tables?.find(item => item.name === 'docs')?.children?.find(item => item.name === 'archive.embedding')?.detail)
+        .toBe('vector(7)');
+      const details = await driver.getTableInfo('docs.archive');
+      expect(details.columns.map(column => column.dataType)).toEqual(['vector(3)', 'vector']);
+
+      expect((await driver.execute('SET search_path = public, vector_types')).error).toBeUndefined();
+      expect(await vectorLabels()).toEqual(expect.arrayContaining(['<->', 'l2_distance']));
+      const search = await driver.execute(`
+        SELECT l2_distance('[1,2,3]'::vector, '[1,2,3]'::vector) AS distance
+      `);
+      expect(search.error).toBeUndefined();
+      expect(search.rows).toEqual([{ distance: 0 }]);
+
+      expect((await driver.execute('SET ROLE viewstor_vector_reader')).error).toBeUndefined();
+      const restricted = await driver.getCompletions();
+      expect(restricted.some(item => item.label === 'docs.archive' && item.kind === 'table')).toBe(true);
+      expect(restricted.some(item => item.label === 'l2_distance')).toBe(false);
+      expect((await driver.execute('RESET ROLE')).error).toBeUndefined();
+
+      const removed = await driver.execute('DROP TABLE "docs.archive", docs; DROP EXTENSION vector');
+      expect(removed.error).toBeUndefined();
+      expect(await vectorLabels()).not.toContain('l2_distance');
+    } finally {
+      await driver.execute(`
+        RESET ROLE;
+        RESET search_path;
+        DROP TABLE IF EXISTS "docs.archive", docs;
+        DROP SCHEMA vector_types CASCADE;
+        DROP ROLE viewstor_vector_reader;
+      `);
+    }
+  });
+
   it('getTableData for enum columns includes enumValues', async () => {
     const result = await driver.getTableData('feedback', 'public');
     expect(result.error).toBeUndefined();
