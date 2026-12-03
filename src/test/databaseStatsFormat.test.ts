@@ -1,12 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import {
-  sortTopTables,
-  maxNumericValue,
   clampTopTablesLimit,
   clampAutoRefreshSeconds,
   isValidDatabaseStatistics,
 } from '../stats/databaseStatsFormat';
-import { TopTableEntry } from '../types/schema';
+import type { TopTableEntry } from '../types/schema';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { runInNewContext } from 'vm';
+
+const frame = { window: {} as { ViewstorDatabaseStatsFormat: {
+  sortTopTables(rows: TopTableEntry[], key: string, direction?: 'asc' | 'desc'): TopTableEntry[];
+  maxNumericValue(values: (number | null | undefined)[]): number;
+} } };
+runInNewContext(readFileSync(join(__dirname, '../webview/scripts/database-stats-format.js'), 'utf8'), frame);
+const { sortTopTables, maxNumericValue } = frame.window.ViewstorDatabaseStatsFormat;
 
 function row(overrides: Partial<TopTableEntry>): TopTableEntry {
   return {

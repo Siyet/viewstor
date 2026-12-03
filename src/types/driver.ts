@@ -1,6 +1,6 @@
 import { ConnectionConfig } from './connection';
 import { QueryResult, SortColumn } from './query';
-import { SchemaObject, TableInfo, TableObjects, TableStatistic, DatabaseStatistics } from './schema';
+import { ForeignKeyInfo, SchemaObject, TableInfo, TableObjects, TableStatistic, DatabaseStatistics, DatabaseStatsOptions } from './schema';
 
 /**
  * Unified interface that all database drivers must implement.
@@ -32,8 +32,10 @@ export interface DatabaseDriver {
    * schemas the user has hidden on the current connection.
    */
   getDatabaseStatistics?(
-    options?: { topTablesLimit?: number; hiddenSchemas?: string[] },
+    options?: DatabaseStatsOptions,
   ): Promise<DatabaseStatistics>;
+  /** Returns foreign-key relationships, optionally limited to one source schema. */
+  getForeignKeys?(schema?: string): Promise<ForeignKeyInfo[]>;
 }
 
 export interface CompletionItem {

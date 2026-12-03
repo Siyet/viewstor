@@ -33,6 +33,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--viewstor-border-subtle);
@@ -40,6 +41,8 @@ body {
 
 .stats-header h2 {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--viewstor-font-panel-title-size);
   font-weight: var(--viewstor-font-panel-title-weight);
 }
@@ -82,7 +85,7 @@ body {
 /* ---- Overview tiles ---- */
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
   gap: 8px;
 }
 
@@ -107,9 +110,34 @@ body {
   font-size: 16px;
   font-weight: 600;
   font-family: var(--viewstor-font-mono);
+  overflow-wrap: anywhere;
 }
 
 /* ---- Top tables table ---- */
+.stats-table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.stats-sort,
+.stats-table-link {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.stats-table-link {
+  color: var(--vscode-textLink-foreground);
+  text-align: left;
+}
+
+.stats-table-link:hover {
+  text-decoration: underline;
+}
 .stats-table {
   width: 100%;
   border-collapse: collapse;
@@ -126,7 +154,6 @@ body {
   border-bottom: 1px solid var(--viewstor-border-subtle);
   background: var(--vscode-editor-background);
   user-select: none;
-  cursor: pointer;
   white-space: nowrap;
 }
 

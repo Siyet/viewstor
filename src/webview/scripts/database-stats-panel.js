@@ -12,13 +12,13 @@
  */
 (function () {
   const vscode = acquireVsCodeApi();
+  const { sortTopTables, maxNumericValue } = window.ViewstorDatabaseStatsFormat;
   const $ = (id) => document.getElementById(id);
 
   const state = {
     stats: null,
     sortKey: 'size',
     sortDir: 'desc',
-    databaseName: null,
     lastTimestamp: null,
   };
 
@@ -27,9 +27,12 @@
   const topTables = $('topTables');
   const topTablesBody = topTables.querySelector('tbody');
   const topTablesEmpty = $('topTablesEmpty');
+  const sizeRankingNotice = $('sizeRankingNotice');
   const connectionLevel = $('connectionLevel');
   const statsTimestamp = $('statsTimestamp');
   const btnRefresh = $('btnRefresh');
+
+  setRefreshing(true);
 
   btnRefresh.addEventListener('click', function () {
     vscode.postMessage({ type: 'refresh' });
@@ -37,7 +40,7 @@
   });
 
   topTables.querySelectorAll('th[data-sort]').forEach(function (th) {
-    th.addEventListener('click', function () {
+    th.querySelector('button').addEventListener('click', function () {
       const key = th.getAttribute('data-sort');
       if (state.sortKey === key) {
         state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
@@ -55,15 +58,19 @@
     if (message.type === 'setStats') {
       hideError();
       state.stats = message.stats;
-      state.databaseName = message.databaseName || null;
       state.lastTimestamp = message.timestamp || new Date().toISOString();
       render();
       setRefreshing(false);
     } else if (message.type === 'error') {
+      state.stats = { overview: [], topTables: [], connectionLevel: [] };
+      state.lastTimestamp = null;
+      render();
       showError(message.message || 'Unknown error');
       setRefreshing(false);
     }
   });
+
+  vscode.postMessage({ type: 'ready' });
 
   function setRefreshing(on) {
     if (!btnRefresh) return;
@@ -130,6 +137,7 @@
 
   function renderTopTables() {
     const rows = (state.stats && state.stats.topTables) || [];
+    sizeRankingNotice.hidden = !rows.length || state.stats.tableSizeRanked !== false;
     topTablesBody.innerHTML = '';
     if (!rows.length) {
       topTablesEmpty.hidden = false;
@@ -139,13 +147,23 @@
     topTablesEmpty.hidden = true;
 
     const sorted = sortTopTables(rows, state.sortKey, state.sortDir);
-    const maxSize = maxNumeric(sorted.map(function (r) { return r.sizeBytes; }));
-    const maxIdx = maxNumeric(sorted.map(function (r) { return r.indexesSizeBytes; }));
-    const maxRows = maxNumeric(sorted.map(function (r) { return r.rowCount; }));
+    const maxSize = maxNumericValue(sorted.map(function (r) { return r.sizeBytes; }));
+    const maxIdx = maxNumericValue(sorted.map(function (r) { return r.indexesSizeBytes; }));
+    const maxRows = maxNumericValue(sorted.map(function (r) { return r.rowCount; }));
 
     sorted.forEach(function (row) {
       const tr = document.createElement('tr');
-      tr.appendChild(cellText(row.schema ? row.schema + '.' + row.name : row.name, 'name-cell'));
+      const nameCell = document.createElement('td');
+      nameCell.className = 'name-cell';
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'stats-table-link';
+      open.textContent = row.schema ? row.schema + '.' + row.name : row.name;
+      open.addEventListener('click', function () {
+        vscode.postMessage({ type: 'openTable', name: row.name, schema: row.schema });
+      });
+      nameCell.appendChild(open);
+      tr.appendChild(nameCell);
       tr.appendChild(cellBar(row.rowCount, maxRows, formatCount));
       tr.appendChild(cellBar(row.sizeBytes, maxSize, formatBytes));
       tr.appendChild(cellBar(row.indexesSizeBytes, maxIdx, formatBytes));
@@ -185,9 +203,9 @@
     topTables.querySelectorAll('th[data-sort]').forEach(function (th) {
       const key = th.getAttribute('data-sort');
       th.classList.remove('sort-asc', 'sort-desc');
-      if (key === state.sortKey) {
-        th.classList.add(state.sortDir === 'asc' ? 'sort-asc' : 'sort-desc');
-      }
+      const active = key === state.sortKey;
+      th.setAttribute('aria-sort', !active ? 'none' : state.sortDir === 'asc' ? 'ascending' : 'descending');
+      if (active) th.classList.add(state.sortDir === 'asc' ? 'sort-asc' : 'sort-desc');
     });
   }
 
@@ -218,42 +236,6 @@
     wrap.appendChild(label);
     td.appendChild(wrap);
     return td;
-  }
-
-  // ---- sort + format helpers (duplicated from databaseStatsFormat.ts for the webview bundle) ----
-
-  function sortTopTables(rows, key, direction) {
-    const selector = function (row) {
-      switch (key) {
-        case 'size': return row.sizeBytes;
-        case 'rows': return row.rowCount;
-        case 'indexes': return row.indexesSizeBytes;
-        case 'dead': return row.deadTuplesPct;
-        case 'name': return row.name;
-        default: return null;
-      }
-    };
-    return rows.slice().sort(function (a, b) {
-      const av = selector(a);
-      const bv = selector(b);
-      if (av === null || av === undefined) return bv === null || bv === undefined ? 0 : 1;
-      if (bv === null || bv === undefined) return -1;
-      if (typeof av === 'number' && typeof bv === 'number') {
-        return direction === 'asc' ? av - bv : bv - av;
-      }
-      const as = String(av);
-      const bs = String(bv);
-      return direction === 'asc' ? as.localeCompare(bs) : bs.localeCompare(as);
-    });
-  }
-
-  function maxNumeric(values) {
-    let max = 0;
-    for (let i = 0; i < values.length; i++) {
-      const v = values[i];
-      if (typeof v === 'number' && v > max) max = v;
-    }
-    return max;
   }
 
   function formatStat(stat) {

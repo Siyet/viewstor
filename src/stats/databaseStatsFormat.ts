@@ -1,57 +1,4 @@
-import { DatabaseStatistics, TopTableEntry } from '../types/schema';
-
-/**
- * Pure helpers for the database-statistics view. No vscode / driver deps —
- * safe to unit-test and reuse in the webview bundle.
- */
-
-export type TopTableSortKey = 'size' | 'rows' | 'indexes' | 'dead' | 'name';
-
-export function sortTopTables(
-  rows: TopTableEntry[],
-  key: TopTableSortKey,
-  direction: 'asc' | 'desc' = 'desc',
-): TopTableEntry[] {
-  const selector = (row: TopTableEntry): number | string | null => {
-    switch (key) {
-      case 'size': return row.sizeBytes;
-      case 'rows': return row.rowCount;
-      case 'indexes': return row.indexesSizeBytes;
-      case 'dead': return row.deadTuplesPct;
-      case 'name': return row.name;
-    }
-  };
-
-  const cmp = (leftRow: TopTableEntry, rightRow: TopTableEntry): number => {
-    const leftVal = selector(leftRow);
-    const rightVal = selector(rightRow);
-    // null/undefined always sorted last regardless of direction
-    if (leftVal === null || leftVal === undefined) {
-      return rightVal === null || rightVal === undefined ? 0 : 1;
-    }
-    if (rightVal === null || rightVal === undefined) return -1;
-    if (typeof leftVal === 'number' && typeof rightVal === 'number') {
-      return direction === 'asc' ? leftVal - rightVal : rightVal - leftVal;
-    }
-    const leftStr = String(leftVal);
-    const rightStr = String(rightVal);
-    return direction === 'asc' ? leftStr.localeCompare(rightStr) : rightStr.localeCompare(leftStr);
-  };
-
-  return [...rows].sort(cmp);
-}
-
-/**
- * Given a set of numeric values, return the max (for inline-bar normalization).
- * Missing values contribute 0; all-null → 0.
- */
-export function maxNumericValue(values: (number | null | undefined)[]): number {
-  let max = 0;
-  for (const value of values) {
-    if (typeof value === 'number' && value > max) max = value;
-  }
-  return max;
-}
+import type { DatabaseStatistics } from '../types/schema';
 
 /**
  * Validate+clamp topTablesLimit coming from user settings. Never returns
@@ -74,8 +21,7 @@ export function clampAutoRefreshSeconds(raw: unknown): number {
 
 /**
  * Shape check + guard for a DatabaseStatistics payload. Returns true iff the
- * object has the three expected buckets as arrays. Used by the webview to
- * fall back to an error state when a driver returns an incomplete result.
+ * object has the three expected buckets as arrays.
  */
 export function isValidDatabaseStatistics(value: unknown): value is DatabaseStatistics {
   if (!value || typeof value !== 'object') return false;
