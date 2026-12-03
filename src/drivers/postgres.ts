@@ -1,4 +1,4 @@
-import { Client, QueryResult as PgQueryResult, types } from 'pg';
+import { Client, QueryArrayResult, types } from 'pg';
 import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -931,7 +931,7 @@ export class PostgresDriver implements DatabaseDriver {
     const items: CompletionItem[] = [];
 
     // A batch of static catalog reads returns one result per statement.
-    const [objects, columns, enums] = await this.client!.query(`
+    const [objects, columns, enums] = await this.client!.query({ rowMode: 'array', text: `
       ${POSTGRES_COMPLETION_OBJECTS};
       SELECT table_name, column_name, data_type, udt_name
       FROM information_schema.columns
@@ -943,38 +943,30 @@ export class PostgresDriver implements DatabaseDriver {
       JOIN pg_namespace n ON t.typnamespace = n.oid
       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
       ORDER BY t.typname, e.enumsortorder;
-    `) as unknown as [PgQueryResult<{
-      label: string;
-      kind: 'schema' | 'view' | 'table' | 'pgvector';
-      schema: string | null;
-    }>, PgQueryResult, PgQueryResult];
+    ` }) as unknown as [
+      QueryArrayResult<[string, 'schema' | 'view' | 'table' | 'pgvector', string | null, number]>,
+      QueryArrayResult<[string, string, string, string]>,
+      QueryArrayResult<[string, string]>,
+    ];
     const vectorLabels = new Set<string>();
-    for (const row of objects.rows) {
-      if (row.kind === 'pgvector') {
-        vectorLabels.add(row.label);
+    for (const [label, kind, schema] of objects.rows) {
+      if (kind === 'pgvector') {
+        vectorLabels.add(label);
+      } else if (kind === 'schema') {
+        items.push({ label, kind });
       } else {
-        items.push({
-          label: row.label,
-          kind: row.kind,
-          detail: row.schema && row.schema !== 'public' ? row.schema : undefined,
-        });
+        items.push({ label, kind, detail: schema !== null && schema !== 'public' ? schema : undefined });
       }
     }
 
     const enumMap = new Map<string, string[]>();
-    for (const r of enums.rows) {
-      if (!enumMap.has(r.typname)) enumMap.set(r.typname, []);
-      enumMap.get(r.typname)!.push(r.enumlabel);
+    for (const [type, value] of enums.rows) {
+      if (!enumMap.has(type)) enumMap.set(type, []);
+      enumMap.get(type)!.push(value);
     }
 
-    for (const r of columns.rows) {
-      items.push({
-        label: r.column_name,
-        kind: 'column',
-        detail: r.data_type,
-        parent: r.table_name,
-        enumValues: enumMap.get(r.udt_name),
-      });
+    for (const [table, label, detail, type] of columns.rows) {
+      items.push({ label, kind: 'column', detail, parent: table, enumValues: enumMap.get(type) });
     }
 
     items.push(...pgVectorCompletionItems(vectorLabels));

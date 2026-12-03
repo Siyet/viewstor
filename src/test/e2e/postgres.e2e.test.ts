@@ -370,6 +370,8 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
       CREATE EXTENSION vector WITH SCHEMA vector_types;
       CREATE TABLE "docs.archive" (embedding vector_types.vector(3), arbitrary vector_types.vector);
       CREATE TABLE docs ("archive.embedding" vector_types.vector(7));
+      CREATE ROLE viewstor_vector_reader NOLOGIN;
+      GRANT SELECT ON public."docs.archive" TO viewstor_vector_reader;
     `);
     expect(setup.error).toBeUndefined();
     try {
@@ -390,11 +392,24 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
       `);
       expect(search.error).toBeUndefined();
       expect(search.rows).toEqual([{ distance: 0 }]);
+
+      expect((await driver.execute('SET ROLE viewstor_vector_reader')).error).toBeUndefined();
+      const restricted = await driver.getCompletions();
+      expect(restricted.some(item => item.label === 'docs.archive' && item.kind === 'table')).toBe(true);
+      expect(restricted.some(item => item.label === 'l2_distance')).toBe(false);
+      expect((await driver.execute('RESET ROLE')).error).toBeUndefined();
+
       const removed = await driver.execute('DROP TABLE "docs.archive", docs; DROP EXTENSION vector');
       expect(removed.error).toBeUndefined();
       expect(await vectorLabels()).not.toContain('l2_distance');
     } finally {
-      await driver.execute('RESET search_path; DROP TABLE IF EXISTS "docs.archive", docs; DROP SCHEMA vector_types CASCADE');
+      await driver.execute(`
+        RESET ROLE;
+        RESET search_path;
+        DROP TABLE IF EXISTS "docs.archive", docs;
+        DROP SCHEMA vector_types CASCADE;
+        DROP ROLE viewstor_vector_reader;
+      `);
     }
   });
 

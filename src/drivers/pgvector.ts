@@ -22,6 +22,7 @@ export const POSTGRES_COMPLETION_OBJECTS = `
     FROM pg_catalog.pg_extension e
     JOIN pg_catalog.pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'vector'
     WHERE e.extname = 'vector'
+      AND pg_catalog.has_schema_privilege(e.extnamespace, 'USAGE')
   )
   SELECT s.schema_name::text AS label, 'schema' AS kind, NULL::text AS schema, 0 AS sort_group
   FROM information_schema.schemata s
@@ -37,24 +38,32 @@ export const POSTGRES_COMPLETION_OBJECTS = `
   FROM vector_extension v
   JOIN pg_catalog.pg_operator o
     ON o.oprnamespace = v.schema_oid AND o.oprleft = v.type_oid AND o.oprright = v.type_oid
-  JOIN pg_catalog.pg_depend d
-    ON d.classid = 'pg_catalog.pg_operator'::regclass AND d.objid = o.oid
-    AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = v.extension_oid AND d.deptype = 'e'
   WHERE o.oprname = ANY (ARRAY['<->', '<#>', '<=>', '<+>']::name[])
     AND pg_catalog.pg_operator_is_visible(o.oid)
+    AND (
+      SELECT d.refobjid
+      FROM pg_catalog.pg_depend d
+      WHERE d.classid = 'pg_catalog.pg_operator'::regclass AND d.objid = o.oid
+        AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+      LIMIT 1
+    ) = v.extension_oid
     AND pg_catalog.has_function_privilege(o.oprcode, 'EXECUTE')
   UNION ALL
   SELECT p.proname::text, 'pgvector', NULL, 2
   FROM vector_extension v
   JOIN pg_catalog.pg_proc p ON p.pronamespace = v.schema_oid AND p.proargtypes[0] = v.type_oid
-  JOIN pg_catalog.pg_depend d
-    ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
-    AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = v.extension_oid AND d.deptype = 'e'
   WHERE p.proname = ANY (ARRAY[
     'l2_distance', 'l1_distance', 'cosine_distance', 'inner_product',
     'vector_dims', 'vector_norm', 'l2_normalize'
   ]::name[])
     AND pg_catalog.pg_function_is_visible(p.oid)
+    AND (
+      SELECT d.refobjid
+      FROM pg_catalog.pg_depend d
+      WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
+        AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+      LIMIT 1
+    ) = v.extension_oid
     AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
   ORDER BY sort_group, schema, label
 `;
