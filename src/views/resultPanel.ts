@@ -1133,16 +1133,22 @@ ${getSqlHighlightScript()}
         else sortColumns = [];
       } else { sortColumns = [{ column: colName, direction: 'asc' }]; }
     }
-    showLoading();
 
     // If custom query is active, apply sort to it instead of the default table query
     var customQ = activeCustomQuery();
     if (customQ) {
       var sorted = applySortToQuery(customQ, sortColumns);
+      if (IS_MSSQL && !sortColumns.length && sorted === customQ) {
+        sortColumns = parseOrderByFromQuery(customQ);
+        renderHeader();
+        return;
+      }
+      showLoading();
       queryInput.value = sorted;
       updateQueryHighlight();
       vscode.postMessage({ type: 'runCustomQuery', query: sorted, pageSize: pageSize });
     } else {
+      showLoading();
       vscode.postMessage({ type: 'reloadWithSort', orderBy: sortColumns, pageSize });
     }
   }
@@ -1193,6 +1199,7 @@ ${getSqlHighlightScript()}
 
   function applySortToQuery(query, sorts) {
     var q = query.replace(/;+\\s*$/, '');
+    if (IS_MSSQL && !sorts.length) return query;
     // Remove outermost ORDER BY (skip subqueries)
     var orderPos = findOuterKw(q, /^\\s*ORDER\\s+BY\\b/i);
     if (orderPos >= 0) {
