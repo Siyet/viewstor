@@ -21,6 +21,14 @@ function makeResult(
 }
 
 describe('buildResultHtml', () => {
+  it('preserves the authored ordering in a SQL Server query when the last sort is cleared', () => {
+    const html = buildResultHtml({ columns: [], rows: [], rowCount: 0, executionTimeMs: 0 }, { databaseType: 'mssql' });
+    const script = html.slice(html.indexOf('  function quoteId'), html.indexOf('  // --- Editing ---'));
+    const apply = new Function('IS_MSSQL', 'SQL_RESERVED_SET', script + '\nreturn applySortToQuery;')(true, new Set());
+    const sql = 'SELECT id FROM dbo.items ORDER BY id OFFSET 2 ROWS';
+    expect(apply(sql, [])).toBe(sql);
+  });
+
   it('produces valid HTML with required elements', () => {
     const result = makeResult(
       [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }],

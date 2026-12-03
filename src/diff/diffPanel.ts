@@ -56,6 +56,7 @@ const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
   clickhouse: 'ClickHouse',
   sqlite: 'SQLite',
   kafka: 'Apache Kafka',
+  mssql: 'SQL Server',
   redis: 'Redis',
 };
 
@@ -173,8 +174,8 @@ export class DiffPanelManager {
     const panelTitle = `Diff \u2014 ${left.label} \u2194 ${right.label}`;
     const panelKey = buildDiffPanelKey(left, right);
 
-    const defaultLeftQuery = left.tableName ? buildDefaultDiffQuery(left.tableName, left.schema, options.rowLimit) : '';
-    const defaultRightQuery = right.tableName ? buildDefaultDiffQuery(right.tableName, right.schema, options.rowLimit) : '';
+    const defaultLeftQuery = left.tableName ? buildDefaultDiffQuery(left.tableName, left.schema, options.rowLimit, leftType) : '';
+    const defaultRightQuery = right.tableName ? buildDefaultDiffQuery(right.tableName, right.schema, options.rowLimit, rightType) : '';
     const leftQuery = queryState?.leftQuery ?? defaultLeftQuery;
     const rightQuery = queryState?.rightQuery ?? defaultRightQuery;
     const syncMode = queryState?.syncMode ?? !!(leftType && rightType && leftType === rightType);

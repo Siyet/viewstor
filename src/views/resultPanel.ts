@@ -401,9 +401,10 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   const isEstimatedCount = !!opts?.isEstimatedCount;
   const isKafka = opts?.databaseType === 'kafka';
   const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
-  const defaultQuery = opts?.query || (isTableMode
+  const browseQuery = isTableMode
     ? `SELECT * FROM ${opts?.schema ? quoteIdentifier(opts.schema) + '.' : ''}${quoteIdentifier(opts?.tableName || '')}`
-    : '');
+    : '';
+  const defaultQuery = opts?.query || browseQuery;
 
   return `<!DOCTYPE html>
 <html>
@@ -621,6 +622,10 @@ ${getSqlHighlightScript()}
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
   const IS_READONLY = ${!!opts?.readonly || isKafka};
   const IS_KAFKA = ${isKafka};
+  const IS_MSSQL = ${opts?.databaseType === 'mssql'};
+  const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
+  let singlePage = false;
+  let wasTruncated = false;
   const HAS_TOPIC = ${!!(isKafka && opts?.connectionId && opts?.tableName)};
   const IS_TABLE_MODE = ${isTableMode};
   const IS_QUERY_MODE = ${!!opts?.queryMode};
@@ -811,12 +816,15 @@ ${getSqlHighlightScript()}
       return '<tr' + trClass + '>' + rowNum + cells + '</tr>';
     }).join('');
 
-    totalPages = Math.max(1, Math.ceil(TOTAL_ROW_COUNT / pageSize));
+    totalPages = singlePage ? 1 : Math.max(1, Math.ceil(TOTAL_ROW_COUNT / pageSize));
     const info = 'Page ' + (currentPage+1) + '/' + totalPages;
     document.getElementById('pageInfo').textContent = info;
     document.getElementById('footerPageInfo').textContent = info;
     const prefix = IS_ESTIMATED_COUNT ? '~' : '';
-    document.getElementById('footerRowCount').textContent = prefix + TOTAL_ROW_COUNT + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
+    document.getElementById('footerRowCount').textContent =
+      prefix + TOTAL_ROW_COUNT + (wasTruncated ? '+' : '') + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
+    document.getElementById('pageSize').disabled = singlePage;
+    document.getElementById('refreshCount').disabled = singlePage;
     document.getElementById('prevPage').disabled = currentPage === 0;
     document.getElementById('nextPage').disabled = currentPage >= totalPages - 1;
     document.getElementById('footerPrev').disabled = currentPage === 0;
@@ -1125,16 +1133,22 @@ ${getSqlHighlightScript()}
         else sortColumns = [];
       } else { sortColumns = [{ column: colName, direction: 'asc' }]; }
     }
-    showLoading();
 
     // If custom query is active, apply sort to it instead of the default table query
-    var customQ = queryInput ? queryInput.value.trim() : '';
+    var customQ = activeCustomQuery();
     if (customQ) {
       var sorted = applySortToQuery(customQ, sortColumns);
+      if (IS_MSSQL && !sortColumns.length && sorted === customQ) {
+        sortColumns = parseOrderByFromQuery(customQ);
+        renderHeader();
+        return;
+      }
+      showLoading();
       queryInput.value = sorted;
       updateQueryHighlight();
       vscode.postMessage({ type: 'runCustomQuery', query: sorted, pageSize: pageSize });
     } else {
+      showLoading();
       vscode.postMessage({ type: 'reloadWithSort', orderBy: sortColumns, pageSize });
     }
   }
@@ -1185,6 +1199,7 @@ ${getSqlHighlightScript()}
 
   function applySortToQuery(query, sorts) {
     var q = query.replace(/;+\\s*$/, '');
+    if (IS_MSSQL && !sorts.length) return query;
     // Remove outermost ORDER BY (skip subqueries)
     var orderPos = findOuterKw(q, /^\\s*ORDER\\s+BY\\b/i);
     if (orderPos >= 0) {
@@ -1652,7 +1667,7 @@ ${getSqlHighlightScript()}
   // --- Pagination (server-side for table mode) ---
   function activeCustomQuery() {
     var q = queryInput ? queryInput.value.trim() : '';
-    return q || undefined;
+    return !q || (IS_MSSQL && q === BROWSE_QUERY) ? undefined : q;
   }
   function goPage(delta) {
     const np = currentPage + delta;
@@ -1731,6 +1746,11 @@ ${getSqlHighlightScript()}
     if (!queryInput) return;
     var q = queryInput.value.trim();
     if (!q) return;
+    if (IS_MSSQL && !activeCustomQuery()) {
+      showLoading();
+      vscode.postMessage({ type: 'changePage', page: currentPage, pageSize, orderBy: sortColumns });
+      return;
+    }
     // Parse LIMIT from query to remember for export
     var limitMatch = q.toUpperCase().indexOf('LIMIT') >= 0 ? q.match(/limit[^0-9]*([0-9]+)/i) : null;
     var userLimit = limitMatch ? parseInt(limitMatch[1], 10) : 0;
@@ -1787,6 +1807,11 @@ ${getSqlHighlightScript()}
       columns = msg.columns;
       pageRows = msg.rows;
       TOTAL_ROW_COUNT = msg.rowCount;
+      if (IS_MSSQL) {
+        singlePage = Boolean(msg.singlePage);
+        wasTruncated = Boolean(msg.truncated);
+        customExportQuery = msg.customExportQuery || '';
+      }
       if (msg.currentPage !== undefined) currentPage = msg.currentPage;
       if (msg.totalPages !== undefined) totalPages = msg.totalPages;
       if (msg.isEstimatedCount !== undefined) IS_ESTIMATED_COUNT = msg.isEstimatedCount;

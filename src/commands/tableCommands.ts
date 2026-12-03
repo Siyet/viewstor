@@ -121,7 +121,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const state = connectionManager.get(connectionId);
       const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
 
-      const statements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit) + ';');
+      const statements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit, state?.config.type) + ';');
 
       const confirmEdits = vscode.workspace.getConfiguration('viewstor').get<boolean>('confirmEdits', true);
 
@@ -155,7 +155,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
       const tableInfo = await driver.getTableInfo(tableName, schema);
       const colNames = tableInfo.columns.map(c => c.name);
-      const sql = buildInsertDefaultSql(tableName, schema, colNames) + ';';
+      const sql = buildInsertDefaultSql(tableName, schema, colNames, state?.config.type) + ';';
 
       const confirmEdits = vscode.workspace.getConfiguration('viewstor').get<boolean>('confirmEdits', true);
       if (confirmEdits) {
@@ -179,10 +179,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver) return;
 
-      const statements = rows.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes) + ';');
-      const confirmEdits = vscode.workspace.getConfiguration('viewstor').get<boolean>('confirmEdits', true);
-
       const state = connectionManager.get(connectionId);
+      const statements = rows.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes, state?.config.type) + ';');
+      const confirmEdits = vscode.workspace.getConfiguration('viewstor').get<boolean>('confirmEdits', true);
       const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
 
       if (confirmEdits) {
@@ -218,8 +217,8 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const state = connectionManager.get(connectionId);
       const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
 
-      const insertStatements = inserts.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes) + ';');
-      const editStatements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit) + ';');
+      const insertStatements = inserts.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes, state?.config.type) + ';');
+      const editStatements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit, state?.config.type) + ';');
       const allStatements = [...insertStatements, ...editStatements];
       if (allStatements.length === 0) return;
 
@@ -262,9 +261,8 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver) return;
 
-      const statements = rows.map(pkValues => buildDeleteSql(tableName, schema, pkColumns, pkValues, pkTypes) + ';');
-
       const state = connectionManager.get(connectionId);
+      const statements = rows.map(pkValues => buildDeleteSql(tableName, schema, pkColumns, pkValues, pkTypes, state?.config.type) + ';');
       const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
       await tempFileManager.openSqlEditor(statements.join('\n'), {
         panelKey, connectionId, tableName, databaseName, context: 'deleteRows',
@@ -298,8 +296,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
         // Disable auto-pagination when the user pinned an explicit OFFSET — combining their
         // starting point with our page offset would silently shift the window.
+        const singlePage = state?.config.type === 'mssql';
         const userControlsWindow =
-          userOffset !== undefined ||
+          singlePage || userOffset !== undefined ||
           (userLimit !== undefined && userLimit <= pageSize);
 
         if (userControlsWindow) {
@@ -356,7 +355,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         }
         logQueryToOutput(paginatedQuery, `${result.rowCount} rows, ${result.executionTimeMs} ms`, false);
 
-        if (totalCount === undefined) {
+        if (singlePage) {
+          totalCount = result.rows.length;
+        } else if (totalCount === undefined) {
           // Count unknown — base total on what we see: assume at least one more page if page was full
           const seen = page * pageSize + result.rowCount;
           totalCount = result.rowCount === pageSize ? seen + 1 : seen;
@@ -369,8 +370,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           rows: result.rows,
           rowCount: totalCount,
           executionTimeMs: result.executionTimeMs,
-          currentPage: page,
-          totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
+          currentPage: singlePage ? 0 : page,
+          totalPages: singlePage ? 1 : Math.max(1, Math.ceil(totalCount / pageSize)),
+          ...(singlePage ? { singlePage, truncated: Boolean(result.truncated), customExportQuery: cleaned } : {}),
           isEstimatedCount,
         }, paginatedQuery);
       } catch (err) {

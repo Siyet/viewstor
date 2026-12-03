@@ -84,6 +84,7 @@ const DB_TYPE_TO_GRAFANA_DS: Record<string, { type: string; name: string }> = {
   postgresql: { type: 'grafana-postgresql-datasource', name: 'PostgreSQL' },
   clickhouse: { type: 'grafana-clickhouse-datasource', name: 'ClickHouse' },
   sqlite: { type: 'frser-sqlite-datasource', name: 'SQLite' },
+  mssql: { type: 'mssql', name: 'Microsoft SQL Server' },
 };
 
 const DEFAULT_INPUT_NAME = 'DS_DEFAULT';

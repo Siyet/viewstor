@@ -18,6 +18,8 @@ export interface DatabaseDriver {
   getEstimatedRowCount?(name: string, schema?: string): Promise<number>;
   getDDL?(name: string, type: string, schema?: string): Promise<string>;
   cancelQuery?(): Promise<void>;
+  getQueryPlan?(query: string): Promise<string>;
+  exportQuery?(query: string, maxRows: number): Promise<QueryResult>;
   getCompletions?(): Promise<CompletionItem[]>;
   /** Returns column names that have indexes for a given table */
   getIndexedColumns?(name: string, schema?: string): Promise<Set<string>>;

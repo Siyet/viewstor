@@ -144,7 +144,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     {
       const trimmed = type === 'kafka' ? query.trim() : query.trim().replace(/;+\s*$/, '');
       const upper = trimmed.toUpperCase();
-      if (upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
+      if (type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
         const autoLimit = Math.max(
           vscode.workspace.getConfiguration('viewstor').get<number>('defaultPageSize', 100),
           1000,
@@ -183,68 +183,82 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       return connectionChanged(approval.classification);
     }
 
-    // Safe mode: EXPLAIN check for full table scans
-    const dbType = state?.config.type;
-    const isSafeModeDB = dbType === 'postgresql' || dbType === 'sqlite' || dbType === 'clickhouse';
-    if (safeMode !== 'off' && isSafeModeDB && finalQuery.trim().toUpperCase().startsWith('SELECT') && (!approval || approval.classification.kind === 'read')) {
-      try {
-        const explainCmd = dbType === 'sqlite' ? 'EXPLAIN QUERY PLAN ' : 'EXPLAIN ';
-        const explainResult = await driver.execute(explainCmd + finalQuery);
-        if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
-        const plan = explainResult.rows.map(r => Object.values(r).join(' ')).join('\n');
-        const limitMatch = finalQuery.match(/\bLIMIT\s+(\d+)/i);
-        const limitValue = limitMatch ? parseInt(limitMatch[1], 10) : Infinity;
-        const hasFullScan = dbType === 'postgresql' ? plan.includes('Seq Scan')
-          : dbType === 'sqlite' ? plan.includes('SCAN TABLE')
-          : dbType === 'clickhouse' ? plan.includes('Full') : false;
-        const scanMatch = dbType === 'postgresql' ? plan.match(/Seq Scan on (\w+)/)
-          : dbType === 'sqlite' ? plan.match(/SCAN TABLE (\w+)/)
-          : null;
-        dbg('safeMode', 'fullScan:', hasFullScan, 'limit:', limitValue, 'mode:', safeMode, 'db:', dbType);
-        if (hasFullScan && limitValue > 1000) {
-          const tableName = scanMatch ? scanMatch[1] : 'unknown';
-          const scanLabel = dbType === 'sqlite' ? 'SCAN TABLE' : dbType === 'clickhouse' ? 'Full Scan' : 'Seq Scan';
-          const message = vscode.l10n.t('{0} on "{1}" — may be slow on large tables.', scanLabel, tableName);
-
-          if (safeMode === 'block') {
-            const seeExplainBtn = vscode.l10n.t('See EXPLAIN');
-            const cancelBtn = vscode.l10n.t('Cancel');
-            const action = await vscode.window.showErrorMessage(
-              vscode.l10n.t('Blocked: {0}', message),
-              seeExplainBtn, cancelBtn
-            );
-            if (action === seeExplainBtn) {
-              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
-              const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
-              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
-              await vscode.window.showTextDocument(doc, { preview: true });
-            }
-            return;
-          } else {
-            const runAnywayBtn = vscode.l10n.t('Run Anyway');
-            const seeExplainBtn2 = vscode.l10n.t('See EXPLAIN');
-            const cancelBtn2 = vscode.l10n.t('Cancel');
-            const action = await vscode.window.showWarningMessage(
-              message,
-              runAnywayBtn, seeExplainBtn2, cancelBtn2
-            );
-            if (action === seeExplainBtn2) {
-              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
-              const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
-              if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
-              await vscode.window.showTextDocument(doc, { preview: true });
-              return;
-            }
-            if (action !== runAnywayBtn) return;
-          }
-        }
-      } catch { /* EXPLAIN failed — proceed anyway */ }
-    }
-
     const shortQuery = finalQuery.length > 255 ? finalQuery.substring(0, 255) + '...' : finalQuery;
     clearQueryDecorations(editor);
 
     try {
+      // Safe mode: EXPLAIN check for full table scans
+      const dbType = state?.config.type;
+      const isSafeModeDB = dbType === 'postgresql' || dbType === 'sqlite' || dbType === 'clickhouse' || dbType === 'mssql';
+      if (safeMode !== 'off' && isSafeModeDB && finalQuery.trim().toUpperCase().startsWith('SELECT') && (!approval || approval.classification.kind === 'read')) {
+        try {
+          const explainCmd = dbType === 'sqlite' ? 'EXPLAIN QUERY PLAN ' : 'EXPLAIN ';
+          const plan = dbType === 'mssql'
+            ? await driver.getQueryPlan!(finalQuery)
+            : (await driver.execute(explainCmd + finalQuery)).rows.map(r => Object.values(r).join(' ')).join('\n');
+          if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
+          const limitMatch = dbType === 'mssql'
+            ? finalQuery.match(/^\s*SELECT\s+(?:(?:DISTINCT|ALL)\s+)?TOP\s*\(?(\d+)\)?(?:\s|$)(?!\s+PERCENT\b)/i)
+            : finalQuery.match(/\bLIMIT\s+(\d+)/i);
+          const limitValue = limitMatch ? parseInt(limitMatch[1], 10) : Infinity;
+          const hasFullScan = dbType === 'postgresql' ? plan.includes('Seq Scan')
+            : dbType === 'sqlite' ? plan.includes('SCAN TABLE')
+            : dbType === 'clickhouse' ? plan.includes('Full') : /\|--(?:Table|(?:Clustered )?Index) Scan\b/i.test(plan);
+          const scanMatch = dbType === 'postgresql' ? plan.match(/Seq Scan on (\w+)/)
+            : dbType === 'sqlite' ? plan.match(/SCAN TABLE (\w+)/)
+            : null;
+          dbg('safeMode', 'fullScan:', hasFullScan, 'limit:', limitValue, 'mode:', safeMode, 'db:', dbType);
+          if (hasFullScan && limitValue > 1000) {
+            const tableName = scanMatch ? scanMatch[1] : 'unknown';
+            const scanLabel = dbType === 'sqlite' ? 'SCAN TABLE' : dbType === 'clickhouse' || dbType === 'mssql' ? 'Full Scan' : 'Seq Scan';
+            const message = vscode.l10n.t('{0} on "{1}" — may be slow on large tables.', scanLabel, tableName);
+
+            if (safeMode === 'block') {
+              const seeExplainBtn = vscode.l10n.t('See EXPLAIN');
+              const cancelBtn = vscode.l10n.t('Cancel');
+              const action = await vscode.window.showErrorMessage(
+                vscode.l10n.t('Blocked: {0}', message),
+                seeExplainBtn, cancelBtn
+              );
+              if (action === seeExplainBtn) {
+                if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
+                const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
+                if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
+                await vscode.window.showTextDocument(doc, { preview: true });
+              }
+              return;
+            } else {
+              const runAnywayBtn = vscode.l10n.t('Run Anyway');
+              const seeExplainBtn2 = vscode.l10n.t('See EXPLAIN');
+              const cancelBtn2 = vscode.l10n.t('Cancel');
+              const action = await vscode.window.showWarningMessage(
+                message,
+                runAnywayBtn, seeExplainBtn2, cancelBtn2
+              );
+              if (action === seeExplainBtn2) {
+                if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
+                const doc = await vscode.workspace.openTextDocument({ content: plan, language: 'plaintext' });
+                if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
+                await vscode.window.showTextDocument(doc, { preview: true });
+                return;
+              }
+              if (action !== runAnywayBtn) return;
+            }
+          }
+        } catch (error) {
+          if (dbType === 'mssql') {
+            const message = vscode.l10n.t('Could not check the SQL Server execution plan: {0}', wrapError(error));
+            if (safeMode === 'block') {
+              if (agentRun) return { error: scrubErrorMessage(message, connectionManager.getAnonymizationPolicy(connectionId)) };
+              logAndShowError(message);
+              return;
+            }
+            const runAnyway = vscode.l10n.t('Run Anyway');
+            if (await vscode.window.showWarningMessage(message, runAnyway) !== runAnyway) return;
+          }
+        }
+      }
+
       const result = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: `Running: ${shortQuery}` },
         () => {
