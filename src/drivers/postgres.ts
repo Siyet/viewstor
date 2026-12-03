@@ -7,7 +7,7 @@ import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, Inde
 import { createSSHTunnel, createSocks5Connection, TunnelInfo } from '../connections/tunnel';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
-import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, POSTGRES_COMPLETION_OBJECTS, pgVectorCompletionItems } from './pgvector';
+import { formatVectorType, PGVECTOR_COLUMN_DIMENSION, PGVECTOR_COMPLETION_LABELS, POSTGRES_COMPLETION_OBJECTS, pgVectorCompletionItems } from './pgvector';
 
 // Return raw strings for bigint, numeric, etc. instead of JS number
 types.setTypeParser(20, (val: string) => val); // int8
@@ -931,7 +931,7 @@ export class PostgresDriver implements DatabaseDriver {
     const items: CompletionItem[] = [];
 
     // A batch of static catalog reads returns one result per statement.
-    const [objects, columns, enums] = await this.client!.query({ rowMode: 'array', text: `
+    const [objects, columns, enums, vectors] = await this.client!.query({ rowMode: 'array', text: `
       ${POSTGRES_COMPLETION_OBJECTS};
       SELECT table_name, column_name, data_type, udt_name
       FROM information_schema.columns
@@ -943,16 +943,15 @@ export class PostgresDriver implements DatabaseDriver {
       JOIN pg_namespace n ON t.typnamespace = n.oid
       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
       ORDER BY t.typname, e.enumsortorder;
+      ${PGVECTOR_COMPLETION_LABELS};
     ` }) as unknown as [
-      QueryArrayResult<[string, 'schema' | 'view' | 'table' | 'pgvector', string | null, number]>,
+      QueryArrayResult<[string, 'schema' | 'view' | 'table', string | null, number]>,
       QueryArrayResult<[string, string, string, string]>,
       QueryArrayResult<[string, string]>,
+      QueryArrayResult<[string]>,
     ];
-    const vectorLabels = new Set<string>();
     for (const [label, kind, schema] of objects.rows) {
-      if (kind === 'pgvector') {
-        vectorLabels.add(label);
-      } else if (kind === 'schema') {
+      if (kind === 'schema') {
         items.push({ label, kind });
       } else {
         items.push({ label, kind, detail: schema !== null && schema !== 'public' ? schema : undefined });
@@ -969,7 +968,7 @@ export class PostgresDriver implements DatabaseDriver {
       items.push({ label, kind: 'column', detail, parent: table, enumValues: enumMap.get(type) });
     }
 
-    items.push(...pgVectorCompletionItems(vectorLabels));
+    items.push(...pgVectorCompletionItems(new Set(vectors.rows.map(([label]) => label))));
 
     return items;
   }

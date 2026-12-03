@@ -22,6 +22,12 @@ const SQL_KEYWORDS = [
   'BOOLEAN', 'TIMESTAMP', 'DATE', 'NUMERIC', 'REAL', 'DOUBLE', 'JSON', 'JSONB', 'UUID',
 ];
 
+const SQL_KEYWORD_ITEMS = SQL_KEYWORDS.map(keyword => {
+  const item = new vscode.CompletionItem(keyword, vscode.CompletionItemKind.Keyword);
+  item.sortText = '2_' + keyword;
+  return item;
+});
+
 export class SqlCompletionProvider implements vscode.CompletionItemProvider {
   private readonly schemaCache: SchemaCache;
 
@@ -104,51 +110,47 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
         .map(c => toVscodeItem(c));
     }
 
-    // General context (SELECT, WHERE, etc.) — show columns from referenced tables + keywords + tables
     const referencedTables = extractTableNames(fullText);
-    const results: vscode.CompletionItem[] = [];
-
-    // Columns — only from tables mentioned in the query
-    if (referencedTables.size > 0) {
-      for (const c of dbItems) {
-        if (c.kind === 'column' && c.parent && referencedTables.has(c.parent.toLowerCase())) {
-          const item = new vscode.CompletionItem(c.label, vscode.CompletionItemKind.Field);
-          item.detail = `${c.parent}.${c.label}  ${c.detail || ''}`.trim();
-          item.sortText = '0_' + c.label;
-          results.push(item);
-        }
-      }
-    }
-
-    // Tables/views/schemas
-    for (const c of dbItems) {
-      if (c.kind === 'table' || c.kind === 'view' || c.kind === 'schema') {
-        results.push(toVscodeItem(c));
-      }
-    }
-
-    // SQL keywords
-    for (const kw of SQL_KEYWORDS) {
-      const item = new vscode.CompletionItem(kw, vscode.CompletionItemKind.Keyword);
-      item.sortText = '2_' + kw;
-      results.push(item);
-    }
-
+    const columns: vscode.CompletionItem[] = [];
+    const relations: vscode.CompletionItem[] = [];
+    const suggestions: vscode.CompletionItem[] = [];
     const operatorPrefix = lineText.match(/[<=>#+-]+$/)?.[0] ?? '';
     const operatorStart = position.character - operatorPrefix.length;
     const existingOperator = line.slice(operatorStart).match(/^(?:<[-#+=]>|<=|<>)/)?.[0] ?? '';
-    for (const c of dbItems) {
-      if (c.kind !== 'function' && c.kind !== 'keyword') continue;
-      const item = toVscodeItem(c);
-      if (c.kind === 'keyword' && /^[<=>#+-]+$/.test(c.label)) {
-        if (!c.label.startsWith(operatorPrefix)) continue;
-        const operatorEnd = Math.max(position.character, operatorStart + existingOperator.length);
-        item.range = new vscode.Range(position.line, operatorStart, position.line, operatorEnd);
+    const operatorEnd = Math.max(position.character, operatorStart + existingOperator.length);
+    const operatorRange = new vscode.Range(position.line, operatorStart, position.line, operatorEnd);
+
+    for (const item of dbItems) {
+      switch (item.kind) {
+        case 'column':
+          if (item.parent && referencedTables.has(item.parent.toLowerCase())) {
+            const column = new vscode.CompletionItem(item.label, vscode.CompletionItemKind.Field);
+            column.detail = `${item.parent}.${item.label}  ${item.detail || ''}`.trim();
+            column.sortText = '0_' + item.label;
+            columns.push(column);
+          }
+          break;
+        case 'table':
+        case 'view':
+        case 'schema':
+          relations.push(toVscodeItem(item));
+          break;
+        case 'function':
+          suggestions.push(toVscodeItem(item));
+          break;
+        case 'keyword':
+          if (!/^[<=>#+-]+$/.test(item.label)) {
+            suggestions.push(toVscodeItem(item));
+          } else if (item.label.startsWith(operatorPrefix)) {
+            const operator = toVscodeItem(item);
+            operator.range = operatorRange;
+            suggestions.push(operator);
+          }
+          break;
       }
-      results.push(item);
     }
 
-    return results;
+    return [...columns, ...relations, ...SQL_KEYWORD_ITEMS, ...suggestions];
   }
 
   private async getDbItems(connectionId: string, databaseName?: string): Promise<DriverCompletion[]> {

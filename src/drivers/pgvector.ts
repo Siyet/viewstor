@@ -14,16 +14,7 @@ export const PGVECTOR_COLUMN_DIMENSION = `
   ) END
 `;
 
-// Fetch extension members, schemas, and relations in one round trip. Visibility
-// and privileges depend on the current database session.
 export const POSTGRES_COMPLETION_OBJECTS = `
-  WITH vector_extension AS (
-    SELECT e.oid AS extension_oid, e.extnamespace AS schema_oid, t.oid AS type_oid
-    FROM pg_catalog.pg_extension e
-    JOIN pg_catalog.pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'vector'
-    WHERE e.extname = 'vector'
-      AND pg_catalog.has_schema_privilege(e.extnamespace, 'USAGE')
-  )
   SELECT s.schema_name::text AS label, 'schema' AS kind, NULL::text AS schema, 0 AS sort_group
   FROM information_schema.schemata s
   WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
@@ -33,8 +24,18 @@ export const POSTGRES_COMPLETION_OBJECTS = `
          t.table_schema::text, 1
   FROM information_schema.tables t
   WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
-  UNION ALL
-  SELECT o.oprname::text, 'pgvector', NULL, 2
+  ORDER BY sort_group, schema, label
+`;
+
+export const PGVECTOR_COMPLETION_LABELS = `
+  WITH vector_extension AS (
+    SELECT e.oid AS extension_oid, e.extnamespace AS schema_oid, t.oid AS type_oid
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'vector'
+    WHERE e.extname = 'vector'
+      AND pg_catalog.has_schema_privilege(e.extnamespace, 'USAGE')
+  )
+  SELECT o.oprname::text AS label
   FROM vector_extension v
   JOIN pg_catalog.pg_operator o
     ON o.oprnamespace = v.schema_oid AND o.oprleft = v.type_oid AND o.oprright = v.type_oid
@@ -49,7 +50,7 @@ export const POSTGRES_COMPLETION_OBJECTS = `
     ) = v.extension_oid
     AND pg_catalog.has_function_privilege(o.oprcode, 'EXECUTE')
   UNION ALL
-  SELECT p.proname::text, 'pgvector', NULL, 2
+  SELECT p.proname::text AS label
   FROM vector_extension v
   JOIN pg_catalog.pg_proc p ON p.pronamespace = v.schema_oid AND p.proargtypes[0] = v.type_oid
   WHERE p.proname = ANY (ARRAY[
@@ -65,7 +66,6 @@ export const POSTGRES_COMPLETION_OBJECTS = `
       LIMIT 1
     ) = v.extension_oid
     AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
-  ORDER BY sort_group, schema, label
 `;
 
 export function formatVectorType(udtName: string | null | undefined, typmod: number | null | undefined): string | null {
