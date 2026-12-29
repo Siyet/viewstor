@@ -131,7 +131,7 @@ Right-click a connected connection, database, or schema → **Show ER Diagram**:
 - **Editable SQL bar above the table** — edit the query in place, pagination stays live (host re-applies `LIMIT N OFFSET p*N` and fetches an exact `COUNT(*)` for the user's query); your explicit `LIMIT` acts as a ceiling across pages; only read-only SQL (`SELECT` / `WITH` / `EXPLAIN` / `SHOW` / `VALUES`) runs from the bar
 - Inline editing with PK-based `UPDATE`, type-aware SQL (numeric PKs without quotes, `::jsonb` cast)
 - **Add / delete rows** — insert with DEFAULT values, delete from toolbar or right-click context menu
-- **Resizable columns** — drag column header edge to adjust width
+- **Resizable columns** — drag a header edge or double-click it to fit the visible values. Viewstor remembers column widths for each table in your workspace.
 - **Refresh button** — re-run current query without page reload
 - Column sorting (shift-click for multi-column); manual `ORDER BY` in the SQL bar syncs back to the header indicators
 - Cell selection with drag, Shift+Click range, resize handle
