@@ -136,6 +136,25 @@ describe('DiffPanelManager pending comparison', () => {
     expect(mocks.panels[0].reveal).toHaveBeenCalledOnce();
   });
 
+  it('routes both palette buttons and disposes the placeholder for an existing pair', async () => {
+    const { manager } = setup();
+    const pick = vi.fn(async () => {});
+    const pending = manager.showPending(undefined, pick);
+    expect(manager.showPending(undefined, pick)).toBe(pending);
+    const panel = mocks.panels[0];
+    await panel.webview.handler?.({ type: 'pickRightTable' });
+    await panel.webview.handler?.({ type: 'pickLeftTable' });
+    expect(pick.mock.calls).toEqual([[pending, 'right'], [pending, 'left']]);
+    const left = source('PG items', 'pg');
+    const right = source('CH items', 'ch');
+    const options = { keyColumns: ['id'], rowLimit: 100 };
+    manager.show(left, right, options);
+    manager.show(left, right, options, undefined, undefined, undefined, undefined, undefined, undefined, undefined, pending);
+    expect(panel.disposed).toBe(true);
+    expect(pending.token.isCancellationRequested).toBe(true);
+    expect(manager.getDiffCount()).toBe(1);
+  });
+
   it('replaces the pending tab when the source connection changes', () => {
     const { manager } = setup();
     const left = source('PG items', 'pg');

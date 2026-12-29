@@ -177,7 +177,7 @@ Compare data between tables — even across different connections (dev vs stagin
 - Export diff as CSV or JSON
 - Configure max rows in settings (`viewstor.diffRowLimit`, default 10,000)
 
-Also available via Command Palette: `Viewstor: Compare Data`.
+Run **Viewstor: Compare Data** from the Command Palette to open an empty comparison tab. Choose the tables in either order. The comparison opens in the same tab.
 
 ### Database Statistics
 

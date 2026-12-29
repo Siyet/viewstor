@@ -5,6 +5,7 @@ import type { QueryResult } from '../types/query';
 import type { SchemaObject, TableInfo, TableObjects, TableStatistic } from '../types/schema';
 
 interface PickerPlan {
+  beforeAccept?: () => void;
   cancel?: boolean;
   connectionId?: string;
   tableName?: string;
@@ -54,7 +55,10 @@ vi.mock('vscode', () => ({
             item.connectionId === plan.connectionId && item.tableName === plan.tableName
           );
           selectedItems = selected ? [selected] : [];
-          queueMicrotask(() => acceptHandlers.forEach(handler => handler()));
+          queueMicrotask(() => {
+            plan.beforeAccept?.();
+            acceptHandlers.forEach(handler => handler());
+          });
         },
         get selectedItems() { return selectedItems; },
         show() {
@@ -151,21 +155,29 @@ function setup(connections: Array<{ id: string; name: string; type: string; driv
   };
   let canceled = false;
   const pending = {
+    panel: { webview: { postMessage: vi.fn() } },
     token: {
       get isCancellationRequested() { return canceled; },
       onCancellationRequested() { return { dispose() {} }; },
     },
-  } as PendingDiff;
+  } as unknown as PendingDiff;
   const diffPanelManager = {
     show: vi.fn(),
-    showPending: vi.fn((_source: unknown, onPick: (pending: PendingDiff) => Promise<void>) => {
-      return { ...pending, pick: () => onPick(pending) };
+    showPending: vi.fn((_source: unknown, onPick: (pending: PendingDiff, side: 'left' | 'right') => Promise<void>) => {
+      return { ...pending, pick: (side: 'left' | 'right' = 'right') => onPick(pending, side) };
     }),
   };
   const context = { subscriptions: [] as Array<{ dispose(): void }> };
 
   registerDiffCommands(context as never, { connectionManager, diffPanelManager } as never);
   return { connectionManager, diffPanelManager, cancelPending: () => { canceled = true; } };
+}
+
+async function pickBoth(manager: ReturnType<typeof setup>['diffPanelManager']) {
+  await command('viewstor.compareData')();
+  const pending: PendingDiff = manager.showPending.mock.results[0].value;
+  await pending.pick('left');
+  await pending.pick('right');
 }
 
 function command(name: 'viewstor.compareWith' | 'viewstor.compareData'): CommandHandler {
@@ -403,7 +415,7 @@ describe('Data Diff commands', () => {
     );
     mocks.columnPicks.push([{ label: 'external_id', description: 'text' }]);
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(mocks.showQuickPick).toHaveBeenCalledOnce();
     expect(mocks.showQuickPick.mock.calls[0][0]).toEqual([
@@ -463,7 +475,7 @@ describe('Data Diff commands', () => {
       { id: 'exact:name', label: 'name ↔ name' },
     ]);
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(mocks.showQuickPick).toHaveBeenCalledOnce();
     expect(diffPanelManager.show).toHaveBeenCalledOnce();
@@ -510,7 +522,7 @@ describe('Data Diff commands', () => {
       ],
     );
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(mocks.showQuickPick.mock.calls[0][0]).toEqual([
       expect.objectContaining({ label: 'id', picked: true }),
@@ -536,12 +548,12 @@ describe('Data Diff commands', () => {
     });
   });
 
-  it('Compare Data cancel at the second picker does not fetch data or open a panel', async () => {
+  it('Compare Data cancel at the second picker keeps the picker panel without fetching data', async () => {
     const driver = makeDriver([{ name: 'items', type: 'table' }]);
     const { diffPanelManager } = setup([{ id: 'db', name: 'DB', type: 'sqlite', driver }]);
     mocks.pickerPlans.push({ connectionId: 'db', tableName: 'items' }, { cancel: true });
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(driver.getTableData).not.toHaveBeenCalled();
     expect(diffPanelManager.show).not.toHaveBeenCalled();
@@ -570,7 +582,7 @@ describe('Data Diff commands', () => {
     );
     mocks.columnPicks.push(undefined);
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(mocks.showQuickPick).toHaveBeenCalledOnce();
     expect(diffPanelManager.show).not.toHaveBeenCalled();
@@ -609,7 +621,7 @@ describe('Data Diff commands', () => {
       { connectionId: 'right-db', tableName: 'right' },
     );
 
-    await command('viewstor.compareData')();
+    await pickBoth(diffPanelManager);
 
     expect(diffPanelManager.show).not.toHaveBeenCalled();
     expect(mocks.showErrorMessage).toHaveBeenCalledWith('Compare failed: table disappeared');
@@ -637,6 +649,40 @@ describe('Data Diff commands', () => {
     const args = diffPanelManager.show.mock.calls[0];
     expect(args.slice(5, 9)).toEqual([undefined, undefined, undefined, undefined]);
     expect(mocks.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a stale first pick before showing its label', async () => {
+    const driver = makeDriver([{ name: 'a', type: 'table' }]);
+    const { connectionManager, diffPanelManager } = setup([{ id: 'db', name: 'DB', type: 'sqlite', driver }]);
+    await command('viewstor.compareData')();
+    const pending: PendingDiff = diffPanelManager.showPending.mock.results[0].value;
+    const states = connectionManager.getAll();
+    mocks.pickerPlans.push({
+      connectionId: 'db', tableName: 'a',
+      beforeAccept: () => { states[0] = { ...states[0] }; },
+    });
+    await pending.pick('left');
+    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('connection changed'));
+    expect(pending.panel.webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'selected' }));
+    expect(driver.getTableData).not.toHaveBeenCalled();
+  });
+
+  it('opens before discovery, accepts right first and permits retry after cancellation', async () => {
+    const driver = makeDriver([{ name: 'a', type: 'table' }, { name: 'b', type: 'table' }]);
+    const { diffPanelManager } = setup([{ id: 'db', name: 'DB', type: 'sqlite', driver }]);
+    await command('viewstor.compareData')();
+    expect(driver.getSchema).not.toHaveBeenCalled();
+    const pending: PendingDiff = diffPanelManager.showPending.mock.results[0].value;
+    mocks.pickerPlans.push(
+      { connectionId: 'db', tableName: 'b' }, { cancel: true }, { connectionId: 'db', tableName: 'a' },
+    );
+    await Promise.all([pending.pick('right'), pending.pick('left')]);
+    await pending.pick('left');
+    expect(driver.getTableData).not.toHaveBeenCalled();
+    await pending.pick('left');
+    expect(diffPanelManager.show).toHaveBeenCalledOnce();
+    expect(diffPanelManager.show.mock.calls[0].slice(0, 2).map(item => item.tableName)).toEqual(['a', 'b']);
+    expect(diffPanelManager.show.mock.calls[0].at(-1)).toMatchObject({ token: pending.token });
   });
 
   it('Compare Data warns and exits when no connection is connected', async () => {

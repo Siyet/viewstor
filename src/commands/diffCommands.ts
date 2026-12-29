@@ -31,132 +31,14 @@ export function registerDiffCommands(context: vscode.ExtensionContext, ctx: Comm
         return;
       }
 
-      const label = [leftState.config.name, databaseName, [table.schema, table.name].filter(Boolean).join('.')]
-        .filter(Boolean).join(' → ');
-      let picking = false;
-      const runPicker = async (pending: PendingDiff) => {
-        if (picking || pending.token.isCancellationRequested) return;
-        picking = true;
-        try {
-          const current = (right?: TablePickItem) => {
-            if (pending.token.isCancellationRequested) return false;
-            if (connectionManager.get(connectionId) !== leftState || !leftState.connected ||
-                (right && (connectionManager.get(right.connectionId) !== right.origin || !right.origin.connected))) {
-              throw new Error(vscode.l10n.t('A comparison connection changed. Reopen Compare With from the table.'));
-            }
-            return true;
-          };
-          if (!current()) return;
-          const picked = await pickTableWithLoading(
-            connectionManager,
-            vscode.l10n.t('Select table to compare with "{0}"', table.name),
-            pending.token,
-          );
-          if (!picked || !current(picked)) return;
-
-          const leftDriver = await getRequiredDriver(connectionManager, connectionId, databaseName);
-          if (!current(picked) || !leftDriver) return;
-          const rightDriver = await getRequiredDriver(connectionManager, picked.connectionId, picked.databaseName);
-          if (!current(picked) || !rightDriver) return;
-          const rowLimit = vscode.workspace.getConfiguration('viewstor').get<number>('diffRowLimit', 10000);
-
-          await vscode.window.withProgress(
-            { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Comparing data...') },
-            async () => {
-              if (!current(picked)) return;
-              dbg('compareWith', 'fetching table info and data...');
-              const [leftInfo, rightInfo, leftData, rightData] = await Promise.all([
-                leftDriver.getTableInfo(table.name, table.schema),
-                rightDriver.getTableInfo(picked.tableName, picked.schema),
-                leftDriver.getTableData(table.name, table.schema, rowLimit, 0),
-                rightDriver.getTableData(picked.tableName, picked.schema, rowLimit, 0),
-              ]);
-              if (!current(picked)) return;
-              assertDiffDataLoaded(leftData, rightData);
-
-              // Fetch table objects (indexes, constraints, etc.) — non-critical, fallback to undefined
-              let leftObjects, rightObjects;
-              try {
-                [leftObjects, rightObjects] = await Promise.all([
-                  leftDriver.getTableObjects ? leftDriver.getTableObjects(table.name, table.schema) : undefined,
-                  rightDriver.getTableObjects ? rightDriver.getTableObjects(picked.tableName, picked.schema) : undefined,
-                ]);
-              } catch { /* schema objects unavailable — diff will show columns only */ }
-
-              // Fetch table statistics from both sides when both drivers support it.
-              // Cross-type comparisons (e.g. PG ↔ ClickHouse) are no longer gated out —
-              // `computeStatsDiff` (called in DiffPanelManager) restricts the view to the
-              // explicit semantic allowlist and reports the hidden per-side counts so the
-              // user can compare row counts without presenting same-named but incompatible
-              // storage metrics as equivalent.
-              let leftStats, rightStats;
-              if (!current(picked)) return;
-              if (leftDriver.getTableStatistics && rightDriver.getTableStatistics) {
-                try {
-                  [leftStats, rightStats] = await Promise.all([
-                    leftDriver.getTableStatistics(table.name, table.schema),
-                    rightDriver.getTableStatistics(picked.tableName, picked.schema),
-                  ]);
-                } catch { /* statistics unavailable — diff will omit stats tab */ }
-              }
-
-              if (!current(picked)) return;
-              const keyColumns = await chooseKeyColumns(leftInfo, rightInfo, pending.token);
-              if (!keyColumns || !current(picked)) return;
-              const columnMappings = await chooseCompareColumns(leftInfo, rightInfo, keyColumns, pending.token);
-              if (!columnMappings || !current(picked)) return;
-
-              const leftSource: DiffSource = {
-                label: `${leftState.config.name} → ${table.name}`,
-                columns: leftData.columns,
-                rows: leftData.rows,
-                connectionId,
-                tableName: table.name,
-                schema: table.schema,
-                databaseName,
-              };
-
-              const rightSource: DiffSource = {
-                label: `${picked.origin.config.name} → ${picked.tableName}`,
-                columns: rightData.columns,
-                rows: rightData.rows,
-                connectionId: picked.connectionId,
-                tableName: picked.tableName,
-                schema: picked.schema,
-                databaseName: picked.databaseName,
-              };
-
-              const options: DiffOptions = { keyColumns, columnMappings, rowLimit };
-
-              diffPanelManager.show(leftSource, rightSource, options,
-                { columns: leftInfo.columns },
-                { columns: rightInfo.columns },
-                leftObjects,
-                rightObjects,
-                leftStats,
-                rightStats,
-                undefined,
-                pending,
-              );
-            },
-          );
-        } catch (err) {
-          if (pending.token.isCancellationRequested) return;
-          const message = wrapError(err);
-          dbg('compareWith', 'ERROR:', message, err instanceof Error ? err.stack : '');
-          void vscode.window.showErrorMessage(vscode.l10n.t('Compare failed: {0}', message));
-        } finally {
-          picking = false;
-        }
-      };
-
+      const initial = { connectionId, databaseName, schema: table.schema, tableName: table.name, origin: leftState };
       await diffPanelManager.showPending({
-        label,
+        label: tableLabel(initial),
         connectionId,
         databaseName,
         schema: table.schema,
         tableName: table.name,
-      }, runPicker, leftState).pick();
+      }, createPicker(initial), leftState).pick();
     }),
 
     // Command palette: "Compare Data"
@@ -168,97 +50,148 @@ export function registerDiffCommands(context: vscode.ExtensionContext, ctx: Comm
         return;
       }
 
-      const leftPick = await pickTableWithLoading(
-        connectionManager,
-        vscode.l10n.t('Select LEFT table'),
-      );
-      if (!leftPick) return;
-
-      const rightPick = await pickTableWithLoading(
-        connectionManager,
-        vscode.l10n.t('Select RIGHT table'),
-      );
-      if (!rightPick) return;
-
-      const rowLimit = vscode.workspace.getConfiguration('viewstor').get<number>('diffRowLimit', 10000);
-
-      try {
-      await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Comparing data...') },
-        async () => {
-          const leftDriver = await getRequiredDriver(connectionManager, leftPick.connectionId, leftPick.databaseName);
-          const rightDriver = await getRequiredDriver(connectionManager, rightPick.connectionId, rightPick.databaseName);
-          if (!leftDriver || !rightDriver) return;
-
-          const [leftInfo, rightInfo, leftData, rightData] = await Promise.all([
-            leftDriver.getTableInfo(leftPick.tableName, leftPick.schema),
-            rightDriver.getTableInfo(rightPick.tableName, rightPick.schema),
-            leftDriver.getTableData(leftPick.tableName, leftPick.schema, rowLimit, 0),
-            rightDriver.getTableData(rightPick.tableName, rightPick.schema, rowLimit, 0),
-          ]);
-          assertDiffDataLoaded(leftData, rightData);
-
-          let leftObjects, rightObjects;
-          try {
-            [leftObjects, rightObjects] = await Promise.all([
-              leftDriver.getTableObjects ? leftDriver.getTableObjects(leftPick.tableName, leftPick.schema) : undefined,
-              rightDriver.getTableObjects ? rightDriver.getTableObjects(rightPick.tableName, rightPick.schema) : undefined,
-            ]);
-          } catch { /* schema objects unavailable — diff will show columns only */ }
-
-          // Fetch stats from both sides regardless of DB type; see note in
-          // `viewstor.compareWith` — the diff panel applies the cross-type metric contract.
-          let leftStats, rightStats;
-          if (leftDriver.getTableStatistics && rightDriver.getTableStatistics) {
-            try {
-              [leftStats, rightStats] = await Promise.all([
-                leftDriver.getTableStatistics(leftPick.tableName, leftPick.schema),
-                rightDriver.getTableStatistics(rightPick.tableName, rightPick.schema),
-              ]);
-            } catch { /* statistics unavailable — diff will omit stats tab */ }
-          }
-
-          const keyColumns = await chooseKeyColumns(leftInfo, rightInfo);
-          if (!keyColumns) return;
-          const columnMappings = await chooseCompareColumns(leftInfo, rightInfo, keyColumns);
-          if (!columnMappings) return;
-
-          const leftState = connectionManager.get(leftPick.connectionId);
-          const rightState = connectionManager.get(rightPick.connectionId);
-
-          const leftSource: DiffSource = {
-            label: `${leftState?.config.name || 'Unknown'} → ${leftPick.tableName}`,
-            columns: leftData.columns,
-            rows: leftData.rows,
-            connectionId: leftPick.connectionId,
-            tableName: leftPick.tableName,
-            schema: leftPick.schema,
-          };
-
-          const rightSource: DiffSource = {
-            label: `${rightState?.config.name || 'Unknown'} → ${rightPick.tableName}`,
-            columns: rightData.columns,
-            rows: rightData.rows,
-            connectionId: rightPick.connectionId,
-            tableName: rightPick.tableName,
-            schema: rightPick.schema,
-          };
-
-          diffPanelManager.show(leftSource, rightSource, { keyColumns, columnMappings, rowLimit },
-            { columns: leftInfo.columns },
-            { columns: rightInfo.columns },
-            leftObjects,
-            rightObjects,
-            leftStats,
-            rightStats,
-          );
-        },
-      );
-      } catch (err) {
-        vscode.window.showErrorMessage(vscode.l10n.t('Compare failed: {0}', wrapError(err)));
-      }
+      diffPanelManager.showPending(undefined, createPicker());
     }),
   );
+
+  function createPicker(initial?: TableChoice) {
+    let picking = false;
+    const selected: { left?: TableChoice; right?: TableChoice } = { left: initial };
+    return async (pending: PendingDiff, side: 'left' | 'right') => {
+      if (picking || pending.token.isCancellationRequested || !diffPanelManager) return;
+      picking = true;
+      try {
+        const current = (choices = [selected.left, selected.right]) => {
+          if (pending.token.isCancellationRequested) return false;
+          for (const choice of choices) {
+            if (choice && (connectionManager.get(choice.connectionId) !== choice.origin || !choice.origin.connected)) {
+              throw new Error(initial
+                ? vscode.l10n.t('A comparison connection changed. Reopen Compare With from the table.')
+                : vscode.l10n.t('A comparison connection changed. Select the table again.'));
+            }
+          }
+          return true;
+        };
+        if (initial && !current([initial])) return;
+        const prompt = initial
+          ? vscode.l10n.t('Select table to compare with "{0}"', initial.tableName)
+          : side === 'left' ? vscode.l10n.t('Select LEFT table') : vscode.l10n.t('Select RIGHT table');
+        const picked = await pickTableWithLoading(connectionManager, prompt, pending.token);
+        if (!picked || !current([picked])) return;
+        selected[side] = picked;
+        if (!initial) {
+          void pending.panel.webview.postMessage({ type: 'selected', side, label: tableLabel(picked) });
+        }
+        const { left, right } = selected;
+        if (!left || !right || !current()) return;
+        if (!initial) void pending.panel.webview.postMessage({ type: 'loading', active: true });
+
+        const leftDriver = await getRequiredDriver(connectionManager, left.connectionId, left.databaseName);
+        if (!current() || !leftDriver) return;
+        const rightDriver = await getRequiredDriver(connectionManager, right.connectionId, right.databaseName);
+        if (!current() || !rightDriver) return;
+        const rowLimit = vscode.workspace.getConfiguration('viewstor').get<number>('diffRowLimit', 10000);
+
+        await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Comparing data...') },
+          async () => {
+            if (!current()) return;
+            dbg('compareWith', 'fetching table info and data...');
+            const [leftInfo, rightInfo, leftData, rightData] = await Promise.all([
+              leftDriver.getTableInfo(left.tableName, left.schema),
+              rightDriver.getTableInfo(right.tableName, right.schema),
+              leftDriver.getTableData(left.tableName, left.schema, rowLimit, 0),
+              rightDriver.getTableData(right.tableName, right.schema, rowLimit, 0),
+            ]);
+            if (!current()) return;
+            assertDiffDataLoaded(leftData, rightData);
+
+            // Fetch table objects (indexes, constraints, etc.) — non-critical, fallback to undefined
+            let leftObjects, rightObjects;
+            try {
+              [leftObjects, rightObjects] = await Promise.all([
+                leftDriver.getTableObjects ? leftDriver.getTableObjects(left.tableName, left.schema) : undefined,
+                rightDriver.getTableObjects ? rightDriver.getTableObjects(right.tableName, right.schema) : undefined,
+              ]);
+            } catch { /* schema objects unavailable — diff will show columns only */ }
+
+            // Fetch table statistics from both sides when both drivers support it.
+            // Cross-type comparisons (e.g. PG ↔ ClickHouse) are no longer gated out —
+            // `computeStatsDiff` (called in DiffPanelManager) restricts the view to the
+            // explicit semantic allowlist and reports the hidden per-side counts so the
+            // user can compare row counts without presenting same-named but incompatible
+            // storage metrics as equivalent.
+            let leftStats, rightStats;
+            if (!current()) return;
+            if (leftDriver.getTableStatistics && rightDriver.getTableStatistics) {
+              try {
+                [leftStats, rightStats] = await Promise.all([
+                  leftDriver.getTableStatistics(left.tableName, left.schema),
+                  rightDriver.getTableStatistics(right.tableName, right.schema),
+                ]);
+              } catch { /* statistics unavailable — diff will omit stats tab */ }
+            }
+
+            if (!current()) return;
+            const keyColumns = await chooseKeyColumns(leftInfo, rightInfo, pending.token);
+            if (!keyColumns || !current()) return;
+            const columnMappings = await chooseCompareColumns(leftInfo, rightInfo, keyColumns, pending.token);
+            if (!columnMappings || !current()) return;
+
+            const leftSource: DiffSource = {
+              label: `${left.origin.config.name} → ${left.tableName}`,
+              columns: leftData.columns,
+              rows: leftData.rows,
+              connectionId: left.connectionId,
+              tableName: left.tableName,
+              schema: left.schema,
+              databaseName: left.databaseName,
+            };
+
+            const rightSource: DiffSource = {
+              label: `${right.origin.config.name} → ${right.tableName}`,
+              columns: rightData.columns,
+              rows: rightData.rows,
+              connectionId: right.connectionId,
+              tableName: right.tableName,
+              schema: right.schema,
+              databaseName: right.databaseName,
+            };
+
+            const options: DiffOptions = { keyColumns, columnMappings, rowLimit };
+
+            diffPanelManager.show(leftSource, rightSource, options,
+              { columns: leftInfo.columns },
+              { columns: rightInfo.columns },
+              leftObjects,
+              rightObjects,
+              leftStats,
+              rightStats,
+              undefined,
+              pending,
+            );
+          },
+        );
+      } catch (err) {
+        if (pending.token.isCancellationRequested) return;
+        const message = wrapError(err);
+        dbg('compareWith', 'ERROR:', message, err instanceof Error ? err.stack : '');
+        void vscode.window.showErrorMessage(vscode.l10n.t('Compare failed: {0}', message));
+      } finally {
+        picking = false;
+        if (!initial && !pending.token.isCancellationRequested) {
+          void pending.panel.webview.postMessage({ type: 'loading', active: false });
+        }
+      }
+    };
+  }
+}
+
+type TableChoice = Omit<TablePickItem, 'label' | 'description'>;
+
+function tableLabel(choice: TableChoice): string {
+  return [choice.origin.config.name, choice.databaseName, [choice.schema, choice.tableName].filter(Boolean).join('.')]
+    .filter(Boolean).join(' → ');
 }
 
 function assertDiffDataLoaded(left: QueryResult, right: QueryResult): void {

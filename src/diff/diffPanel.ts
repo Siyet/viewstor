@@ -13,7 +13,7 @@ export interface PendingDiff {
   readonly sourceKey: string;
   readonly panel: vscode.WebviewPanel;
   readonly token: vscode.CancellationToken;
-  pick(): Promise<void>;
+  pick(side?: 'left' | 'right'): Promise<void>;
 }
 
 interface PendingDiffEntry extends PendingDiff {
@@ -90,11 +90,13 @@ export class DiffPanelManager {
   }
 
   showPending(
-    source: PendingSource,
-    onPick: (pending: PendingDiff) => Promise<void>,
+    source: PendingSource | undefined,
+    onPick: (pending: PendingDiff, side: 'left' | 'right') => Promise<void>,
     origin?: ConnectionState,
   ): PendingDiff {
-    const sourceKey = JSON.stringify([source.connectionId, source.databaseName, source.schema, source.tableName]);
+    const sourceKey = source
+      ? JSON.stringify([source.connectionId, source.databaseName, source.schema, source.tableName])
+      : 'palette';
     const existing = this.pendingDiffs.get(sourceKey);
     if (existing && existing.origin === origin) {
       existing.panel.reveal();
@@ -102,14 +104,14 @@ export class DiffPanelManager {
     }
     existing?.panel.dispose();
 
-    const panel = this.createPanel(`Diff — ${source.label} ↔ …`);
+    const panel = this.createPanel(source ? `Diff — ${source.label} ↔ …` : vscode.l10n.t('Compare Data'));
     const cancellation = new vscode.CancellationTokenSource();
     const entry: PendingDiffEntry = {
       sourceKey,
       origin,
       panel,
       token: cancellation.token,
-      pick: () => onPick(entry),
+      pick: (side = 'right') => onPick(entry, side),
       release: cancel => {
         if (this.pendingDiffs.get(sourceKey) !== entry) return;
         this.pendingDiffs.delete(sourceKey);
@@ -120,11 +122,12 @@ export class DiffPanelManager {
       },
     };
     const messages = panel.webview.onDidReceiveMessage(message => {
+      if (!source && message?.type === 'pickLeftTable') void entry.pick('left');
       if (message?.type === 'pickRightTable') void entry.pick();
     });
     const closed = panel.onDidDispose(() => entry.release(true));
     this.pendingDiffs.set(sourceKey, entry);
-    panel.webview.html = this.buildPendingHtml(panel.webview, source.label);
+    panel.webview.html = this.buildPendingHtml(panel.webview, source?.label);
     return entry;
   }
 
@@ -447,10 +450,19 @@ export class DiffPanelManager {
     });
   }
 
-  private buildPendingHtml(webview: vscode.Webview, leftLabel: string): string {
+  private buildPendingHtml(webview: vscode.Webview, leftLabel?: string): string {
     const dist = vscode.Uri.file(path.join(this.context.extensionPath, 'dist'));
     const asset = (...parts: string[]) => webview.asWebviewUri(vscode.Uri.joinPath(dist, ...parts));
     const cspSource = webview.cspSource;
+
+    const picker = (side: 'Left' | 'Right', prompt: string) => `
+      <div class="diff-pending-pane diff-pending-placeholder">
+        <button type="button" id="pick${side}" class="diff-pending-picker">
+          <span aria-hidden="true">+</span>
+          ${esc(prompt)}
+        </button>
+        <div class="diff-pending-value" id="label${side}" aria-live="polite" hidden></div>
+      </div>`;
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -460,21 +472,18 @@ export class DiffPanelManager {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource}; script-src ${cspSource};">
 <link rel="stylesheet" href="${asset('styles', 'tokens.css')}">
 <link rel="stylesheet" href="${asset('styles', 'diff-pending.css')}">
-<title>${esc(vscode.l10n.t('Compare With'))}</title>
+<title>${esc(leftLabel === undefined ? vscode.l10n.t('Compare Data') : vscode.l10n.t('Compare With'))}</title>
 </head>
 <body>
   <main class="diff-pending" aria-label="${esc(vscode.l10n.t('Comparison sources'))}">
-    <div class="diff-pending-pane">
-      <div class="diff-pending-label">${esc(vscode.l10n.t('Left table'))}</div>
-      <div class="diff-pending-value" id="leftSourceLabel">${esc(leftLabel)}</div>
-    </div>
+    ${leftLabel === undefined ? picker('Left', vscode.l10n.t('Select LEFT table')) : `
+      <div class="diff-pending-pane">
+        <div class="diff-pending-label">${esc(vscode.l10n.t('Left table'))}</div>
+        <div class="diff-pending-value" id="leftSourceLabel">${esc(leftLabel)}</div>
+      </div>`}
     <span class="diff-pending-arrow" aria-hidden="true">↔</span>
-    <div class="diff-pending-pane diff-pending-placeholder">
-      <button type="button" id="pickRight" class="diff-pending-picker">
-        <span aria-hidden="true">+</span>
-        ${esc(vscode.l10n.t('Pick a table to compare with'))}
-      </button>
-    </div>
+    ${picker('Right', leftLabel === undefined ? vscode.l10n.t('Select RIGHT table') : vscode.l10n.t('Pick a table to compare with'))}
+    <div id="loading" role="status" hidden>${esc(vscode.l10n.t('Comparing data...'))}</div>
   </main>
   <script src="${asset('scripts', 'diff-pending.js')}"></script>
 </body>
