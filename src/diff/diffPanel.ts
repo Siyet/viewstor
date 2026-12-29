@@ -1,10 +1,26 @@
+import type { SchemaCache } from '../editors/schemaCache';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { DiffSource, DiffOptions, RowDiffResult, SchemaDiffResult, ObjectsDiffResult, StatsDiffResult } from './diffTypes';
 import { buildDefaultDiffQuery, computeRowDiff, computeSchemaDiff, computeObjectsDiff, computeStatsDiff, exportDiffAsCsv, exportDiffAsJson, isReadOnlyStatement } from './diffEngine';
 import { ColumnInfo, TableObjects, TableStatistic } from '../types/schema';
 import type { ConnectionManager } from '../connections/connectionManager';
+import type { ConnectionState, DatabaseType } from '../types/connection';
 import { wrapError } from '../utils/errors';
+
+type PendingSource = Pick<DiffSource, 'connectionId' | 'databaseName' | 'schema' | 'tableName' | 'label'>;
+
+export interface PendingDiff {
+  readonly sourceKey: string;
+  readonly panel: vscode.WebviewPanel;
+  readonly token: vscode.CancellationToken;
+  pick(side?: 'left' | 'right'): Promise<void>;
+}
+
+interface PendingDiffEntry extends PendingDiff {
+  origin?: ConnectionState;
+  release(cancel: boolean): void;
+}
 
 interface DiffState {
   panel: vscode.WebviewPanel;
@@ -21,22 +37,39 @@ interface DiffState {
   rightObjects?: TableObjects;
   leftStats?: TableStatistic[];
   rightStats?: TableStatistic[];
+  /** DB type of the left connection (undefined when we have no connection manager / the source is a query-only DiffSource). */
+  leftType?: DatabaseType;
+  /** DB type of the right connection. */
+  rightType?: DatabaseType;
   leftQuery: string;
   rightQuery: string;
   syncMode: boolean;
   /** Monotonic token; drops stale `runDiffQuery` results on swap/rerun races. */
   queryRunId: number;
+  disposed: boolean;
   disposable: vscode.Disposable;
 }
 
 export type { DiffState };
 
+const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
+  postgresql: 'PostgreSQL',
+  clickhouse: 'ClickHouse',
+  sqlite: 'SQLite',
+  kafka: 'Apache Kafka',
+  mssql: 'SQL Server',
+  qdrant: 'Qdrant',
+  redis: 'Redis',
+};
+
 export class DiffPanelManager {
   private readonly diffs = new Map<string, DiffState>();
+  private readonly pendingDiffs = new Map<string, PendingDiffEntry>();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly connectionManager?: ConnectionManager,
+    private readonly schemaCache?: SchemaCache,
   ) {}
 
   // --- Read-only query API (production + tests) ---
@@ -46,7 +79,7 @@ export class DiffPanelManager {
     return this.diffs.size;
   }
 
-  /** Whether a diff panel exists for the given key (`diff:<title>`). */
+  /** Whether a diff panel exists for the given canonical source-pair key. */
   hasDiff(panelKey: string): boolean {
     return this.diffs.has(panelKey);
   }
@@ -57,6 +90,61 @@ export class DiffPanelManager {
    */
   getDiffStatesForTesting(): readonly DiffState[] {
     return [...this.diffs.values()];
+  }
+
+  showPending(
+    source: PendingSource | undefined,
+    onPick: (pending: PendingDiff, side: 'left' | 'right') => Promise<void>,
+    origin?: ConnectionState,
+  ): PendingDiff {
+    const sourceKey = source
+      ? JSON.stringify([source.connectionId, source.databaseName, source.schema, source.tableName])
+      : 'palette';
+    const existing = this.pendingDiffs.get(sourceKey);
+    if (existing && existing.origin === origin) {
+      existing.panel.reveal();
+      return existing;
+    }
+    existing?.panel.dispose();
+
+    const panel = this.createPanel(source ? `Diff — ${source.label} ↔ …` : vscode.l10n.t('Compare Data'));
+    const cancellation = new vscode.CancellationTokenSource();
+    const entry: PendingDiffEntry = {
+      sourceKey,
+      origin,
+      panel,
+      token: cancellation.token,
+      pick: (side = 'right') => onPick(entry, side),
+      release: cancel => {
+        if (this.pendingDiffs.get(sourceKey) !== entry) return;
+        this.pendingDiffs.delete(sourceKey);
+        messages.dispose();
+        closed.dispose();
+        if (cancel) cancellation.cancel();
+        cancellation.dispose();
+      },
+    };
+    const messages = panel.webview.onDidReceiveMessage(message => {
+      if (!source && message?.type === 'pickLeftTable') void entry.pick('left');
+      if (message?.type === 'pickRightTable') void entry.pick();
+    });
+    const closed = panel.onDidDispose(() => entry.release(true));
+    this.pendingDiffs.set(sourceKey, entry);
+    panel.webview.html = this.buildPendingHtml(panel.webview, source?.label);
+    return entry;
+  }
+
+  private createPanel(title: string): vscode.WebviewPanel {
+    return vscode.window.createWebviewPanel(
+      'viewstor.diff',
+      title,
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, 'dist'))],
+      },
+    );
   }
 
   show(
@@ -70,7 +158,14 @@ export class DiffPanelManager {
     leftStats?: TableStatistic[],
     rightStats?: TableStatistic[],
     queryState?: { leftQuery?: string; rightQuery?: string; syncMode?: boolean },
+    pending?: PendingDiff,
   ) {
+    const pendingEntry = pending ? this.pendingDiffs.get(pending.sourceKey) : undefined;
+    if (pending && pendingEntry !== pending) return;
+    const leftType = left.connectionId ? this.connectionManager?.get(left.connectionId)?.config.type : undefined;
+    const rightType = right.connectionId ? this.connectionManager?.get(right.connectionId)?.config.type : undefined;
+    const crossType = !!(leftType && rightType && leftType !== rightType);
+
     const rowDiff = computeRowDiff(left, right, options);
     const schemaDiff = leftTableInfo && rightTableInfo
       ? computeSchemaDiff(leftTableInfo.columns, rightTableInfo.columns)
@@ -79,23 +174,23 @@ export class DiffPanelManager {
       ? computeObjectsDiff(leftObjects, rightObjects)
       : null;
     const statsDiff = (leftStats || rightStats)
-      ? computeStatsDiff(leftStats, rightStats)
+      ? computeStatsDiff(leftStats, rightStats, { crossType })
       : null;
 
     const panelTitle = `Diff \u2014 ${left.label} \u2194 ${right.label}`;
-    const panelKey = `diff:${panelTitle}`;
+    const panelKey = buildDiffPanelKey(left, right);
 
-    const defaultLeftQuery = left.tableName ? buildDefaultDiffQuery(left.tableName, left.schema, options.rowLimit) : '';
-    const defaultRightQuery = right.tableName ? buildDefaultDiffQuery(right.tableName, right.schema, options.rowLimit) : '';
+    const defaultLeftQuery = left.tableName ? buildDefaultDiffQuery(left.tableName, left.schema, options.rowLimit, leftType) : '';
+    const defaultRightQuery = right.tableName ? buildDefaultDiffQuery(right.tableName, right.schema, options.rowLimit, rightType) : '';
     const leftQuery = queryState?.leftQuery ?? defaultLeftQuery;
     const rightQuery = queryState?.rightQuery ?? defaultRightQuery;
-    const leftType = left.connectionId ? this.connectionManager?.get(left.connectionId)?.config.type : undefined;
-    const rightType = right.connectionId ? this.connectionManager?.get(right.connectionId)?.config.type : undefined;
     const syncMode = queryState?.syncMode ?? !!(leftType && rightType && leftType === rightType);
 
     let state = this.diffs.get(panelKey);
     if (state) {
+      pendingEntry?.panel.dispose();
       state.panel.reveal();
+      state.panel.title = panelTitle;
       state.left = left;
       state.right = right;
       state.options = options;
@@ -109,6 +204,8 @@ export class DiffPanelManager {
       state.rightObjects = rightObjects;
       state.leftStats = leftStats;
       state.rightStats = rightStats;
+      state.leftType = leftType;
+      state.rightType = rightType;
       state.leftQuery = leftQuery;
       state.rightQuery = rightQuery;
       state.syncMode = syncMode;
@@ -116,19 +213,18 @@ export class DiffPanelManager {
       // is treated as stale and its result is dropped.
       state.queryRunId++;
     } else {
-      const panel = vscode.window.createWebviewPanel(
-        'viewstor.diff',
-        panelTitle,
-        vscode.ViewColumn.Active,
-        {
-          enableScripts: true,
-          retainContextWhenHidden: true,
-          localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, 'dist'))],
-        },
-      );
+      const panel = pendingEntry?.panel ?? this.createPanel(panelTitle);
+      if (pendingEntry) {
+        pendingEntry.release(false);
+        panel.title = panelTitle;
+      }
       panel.onDidDispose(() => {
         const diffState = this.diffs.get(panelKey);
-        if (diffState) diffState.disposable.dispose();
+        if (diffState) {
+          diffState.disposed = true;
+          diffState.queryRunId++;
+          diffState.disposable.dispose();
+        }
         this.diffs.delete(panelKey);
       });
 
@@ -147,10 +243,13 @@ export class DiffPanelManager {
         rightObjects,
         leftStats,
         rightStats,
+        leftType,
+        rightType,
         leftQuery,
         rightQuery,
         syncMode,
         queryRunId: 0,
+        disposed: false,
         disposable: new vscode.Disposable(() => {}),
       };
       this.diffs.set(panelKey, state);
@@ -164,6 +263,16 @@ export class DiffPanelManager {
   private registerMessageHandler(state: DiffState): vscode.Disposable {
     return state.panel.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
+        case 'editorSchema': {
+          const source = msg.id === 'diffQueryLeft' ? state.left : msg.id === 'diffQueryRight' ? state.right : undefined;
+          if (!source?.connectionId || !this.schemaCache) break;
+          const current = state.disposable;
+          const tables = await this.schemaCache.editorSchema(source.connectionId, source.databaseName);
+          if (!state.disposed && state.disposable === current) {
+            await state.panel.webview.postMessage({ type: 'editorSchema', id: msg.id, tables });
+          }
+          break;
+        }
         case 'exportDiff': {
           const content = msg.format === 'csv'
             ? exportDiffAsCsv(state.rowDiff, state.options.keyColumns)
@@ -237,10 +346,20 @@ export class DiffPanelManager {
     // Readonly gate: the diff editor runs arbitrary user SQL. When the
     // connection is marked readonly (own setting or inherited from folder),
     // reject any statement that isn't SELECT / WITH / EXPLAIN.
-    const leftReadonlyErr = readonlyError(cm, state.left, state.leftQuery);
-    const rightReadonlyErr = readonlyError(cm, state.right, state.rightQuery);
+    const runId = ++state.queryRunId;
+    const leftSnapshot = state.left;
+    const rightSnapshot = state.right;
+    const leftQuerySnapshot = state.leftQuery;
+    const rightQuerySnapshot = state.rightQuery;
+    const isCurrent = () => !state.disposed
+      && state.queryRunId === runId
+      && state.left === leftSnapshot
+      && state.right === rightSnapshot;
+
+    const leftReadonlyErr = readonlyError(cm, leftSnapshot, leftQuerySnapshot);
+    const rightReadonlyErr = readonlyError(cm, rightSnapshot, rightQuerySnapshot);
     if (leftReadonlyErr || rightReadonlyErr) {
-      state.panel.webview.postMessage({
+      if (isCurrent()) state.panel.webview.postMessage({
         type: 'diffQueryError',
         leftError: leftReadonlyErr,
         rightError: rightReadonlyErr,
@@ -248,18 +367,17 @@ export class DiffPanelManager {
       return;
     }
 
+    const driverPromises = new Map<string, Promise<Awaited<ReturnType<ConnectionManager['ensureDriver']>>>>();
     const getDriver = async (source: DiffSource) => {
       if (!source.connectionId) return undefined;
-      if (source.databaseName) {
-        return cm.getDriverForDatabase(source.connectionId, source.databaseName);
+      const key = `${source.connectionId}\u0000${source.databaseName || ''}`;
+      let promise = driverPromises.get(key);
+      if (!promise) {
+        promise = cm.ensureDriver(source.connectionId, source.databaseName);
+        driverPromises.set(key, promise);
       }
-      return cm.getDriver(source.connectionId);
+      return promise;
     };
-
-    // Snapshot identity markers so a swap-while-running drops the result.
-    const runId = state.queryRunId;
-    const leftSnapshot = state.left;
-    const rightSnapshot = state.right;
 
     state.panel.webview.postMessage({ type: 'diffQueryRunning' });
 
@@ -269,9 +387,9 @@ export class DiffPanelManager {
     const [leftResult, rightResult] = await Promise.all([
       (async () => {
         try {
-          const driver = await getDriver(state.left);
+          const driver = await getDriver(leftSnapshot);
           if (!driver) throw new Error('left driver unavailable');
-          return await driver.execute(state.leftQuery);
+          return await driver.execute(leftQuerySnapshot);
         } catch (err) {
           leftError = wrapError(err);
           return undefined;
@@ -279,9 +397,9 @@ export class DiffPanelManager {
       })(),
       (async () => {
         try {
-          const driver = await getDriver(state.right);
+          const driver = await getDriver(rightSnapshot);
           if (!driver) throw new Error('right driver unavailable');
-          return await driver.execute(state.rightQuery);
+          return await driver.execute(rightQuerySnapshot);
         } catch (err) {
           rightError = wrapError(err);
           return undefined;
@@ -289,9 +407,7 @@ export class DiffPanelManager {
       })(),
     ]);
 
-    if (state.queryRunId !== runId || state.left !== leftSnapshot || state.right !== rightSnapshot) {
-      return;
-    }
+    if (!isCurrent()) return;
 
     if (leftError || rightError) {
       state.panel.webview.postMessage({
@@ -314,8 +430,30 @@ export class DiffPanelManager {
       return;
     }
 
-    state.left = { ...state.left, columns: leftResult!.columns, rows: leftResult!.rows };
-    state.right = { ...state.right, columns: rightResult!.columns, rows: rightResult!.rows };
+    const compareColumns = (state.options.compareColumns || []).filter(column => !keyColumns.includes(column));
+    const mappedLeftColumns = (state.options.columnMappings || [])
+      .map(mapping => mapping.left)
+      .filter((column): column is string => typeof column === 'string')
+      .filter(column => !keyColumns.includes(column));
+    const mappedRightColumns = (state.options.columnMappings || [])
+      .map(mapping => mapping.right)
+      .filter((column): column is string => typeof column === 'string')
+      .filter(column => !keyColumns.includes(column));
+    const missingLeftCompare = [...compareColumns, ...mappedLeftColumns]
+      .filter(column => !leftResult!.columns.some(c => c.name === column));
+    const missingRightCompare = [...compareColumns, ...mappedRightColumns]
+      .filter(column => !rightResult!.columns.some(c => c.name === column));
+    if (missingLeftCompare.length > 0 || missingRightCompare.length > 0) {
+      state.panel.webview.postMessage({
+        type: 'diffQueryError',
+        leftError: missingLeftCompare.length > 0 ? `Query results must include compared column(s): ${missingLeftCompare.join(', ')}` : undefined,
+        rightError: missingRightCompare.length > 0 ? `Query results must include compared column(s): ${missingRightCompare.join(', ')}` : undefined,
+      });
+      return;
+    }
+
+    state.left = { ...leftSnapshot, columns: leftResult!.columns, rows: leftResult!.rows };
+    state.right = { ...rightSnapshot, columns: rightResult!.columns, rows: rightResult!.rows };
     state.rowDiff = computeRowDiff(state.left, state.right, state.options);
 
     state.panel.webview.postMessage({
@@ -325,15 +463,59 @@ export class DiffPanelManager {
     });
   }
 
+  private buildPendingHtml(webview: vscode.Webview, leftLabel?: string): string {
+    const dist = vscode.Uri.file(path.join(this.context.extensionPath, 'dist'));
+    const asset = (...parts: string[]) => webview.asWebviewUri(vscode.Uri.joinPath(dist, ...parts));
+    const cspSource = webview.cspSource;
+
+    const picker = (side: 'Left' | 'Right', prompt: string) => `
+      <div class="diff-pending-pane diff-pending-placeholder">
+        <button type="button" id="pick${side}" class="diff-pending-picker">
+          <span aria-hidden="true">+</span>
+          ${esc(prompt)}
+        </button>
+        <div class="diff-pending-value" id="label${side}" aria-live="polite" hidden></div>
+      </div>`;
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource}; script-src ${cspSource};">
+<link rel="stylesheet" href="${asset('styles', 'tokens.css')}">
+<link rel="stylesheet" href="${asset('styles', 'diff-pending.css')}">
+<title>${esc(leftLabel === undefined ? vscode.l10n.t('Compare Data') : vscode.l10n.t('Compare With'))}</title>
+</head>
+<body>
+  <main class="diff-pending" aria-label="${esc(vscode.l10n.t('Comparison sources'))}">
+    ${leftLabel === undefined ? picker('Left', vscode.l10n.t('Select LEFT table')) : `
+      <div class="diff-pending-pane">
+        <div class="diff-pending-label">${esc(vscode.l10n.t('Left table'))}</div>
+        <div class="diff-pending-value" id="leftSourceLabel">${esc(leftLabel)}</div>
+      </div>`}
+    <span class="diff-pending-arrow" aria-hidden="true">↔</span>
+    ${picker('Right', leftLabel === undefined ? vscode.l10n.t('Select RIGHT table') : vscode.l10n.t('Pick a table to compare with'))}
+    <div id="loading" role="status" hidden>${esc(vscode.l10n.t('Comparing data...'))}</div>
+  </main>
+  <script src="${asset('scripts', 'diff-pending.js')}"></script>
+</body>
+</html>`;
+  }
+
   private buildHtml(webview: vscode.Webview, state: DiffState): string {
     const distUri = vscode.Uri.file(path.join(this.context.extensionPath, 'dist'));
     const tokensUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'tokens.css'));
     const codiconUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'codicon.css'));
     const cssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'diff-panel.css'));
     const ctxMenuCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'context-menu.css'));
+    const dataGridCssUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'data-grid.css'));
     const shellUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'webview-shell.js'));
     const elementsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'vscode-elements.js'));
     const ctxMenuJsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'context-menu.js'));
+    const dataGridJsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'data-grid.js'));
+    const gridSelectionUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'grid-selection.js'));
+    const sqlHighlightJsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'sql-highlight.js'));
     const jsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'diff-panel.js'));
     const echartsUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'echarts.min.js'));
     const cspSource = webview.cspSource;
@@ -352,11 +534,17 @@ export class DiffPanelManager {
       rightQuery: state.rightQuery,
       syncMode: state.syncMode,
       canEditQueries,
+      editorUri: canEditQueries ? webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'sql-editor.js')).toString() : undefined,
+      leftType: state.leftType,
+      rightType: state.rightType,
     };
 
     const summary = state.rowDiff.summary;
     const hasSchema = !!state.schemaDiff;
-    const hasStats = !!state.statsDiff;
+    const hiddenStats = (state.statsDiff?.summary.leftHiddenCount || 0)
+      + (state.statsDiff?.summary.rightHiddenCount || 0);
+    const hasStats = !!state.statsDiff && (state.statsDiff.items.length > 0 || hiddenStats > 0);
+    const hasComparableStats = !!state.statsDiff?.items.length;
 
     // Counts for Schema Diff tab badge
     let schemaDiffers = 0, schemaSame = 0;
@@ -401,8 +589,12 @@ export class DiffPanelManager {
 <link rel="stylesheet" href="${tokensUri}">
 <link rel="stylesheet" href="${ctxMenuCssUri}">
 <link rel="stylesheet" href="${cssUri}">
+<link rel="stylesheet" href="${dataGridCssUri}">
 <script src="${shellUri}"></script>
 <script src="${ctxMenuJsUri}"></script>
+<script src="${dataGridJsUri}"></script>
+<script src="${gridSelectionUri}"></script>
+<script src="${sqlHighlightJsUri}"></script>
 <script type="module" src="${elementsUri}"></script>
 </head>
 <body>
@@ -427,6 +619,11 @@ export class DiffPanelManager {
             <span class="diff-chip-count" id="chip-removed">${esc(String(summary.removed))}</span> removed
           </button>
           <span class="diff-filter-hint" title="Shift+click to toggle multiple at once">Click to solo \u00B7 Shift+click to toggle</span>
+        </div>
+        <div class="diff-search" role="search" aria-label="Search row diff">
+          <span class="codicon codicon-search" aria-hidden="true"></span>
+          <input type="search" id="diffSearchInput" class="diff-search-input" placeholder="Search rows..." aria-label="Search row values" />
+          <span id="diffSearchCount" class="diff-search-count" aria-live="polite"></span>
         </div>
         <span class="diff-toolbar-spacer"></span>
         <vscode-button id="swapSides" secondary title="Swap left and right sides">
@@ -474,7 +671,7 @@ export class DiffPanelManager {
               <div class="diff-query-editor-label" data-role="side-label">${esc(state.left.label)}</div>
               <div class="diff-query-editor-wrap">
                 <div class="diff-query-editor-highlight" id="diffQueryLeftHighlight" aria-hidden="true"></div>
-                <textarea class="diff-query-editor-textarea has-highlight" id="diffQueryLeft" rows="1" spellcheck="false">${esc(state.leftQuery)}</textarea>
+                <textarea class="diff-query-editor-textarea has-highlight" id="diffQueryLeft" rows="1" wrap="off" spellcheck="false">${esc(state.leftQuery)}</textarea>
               </div>
               <div class="diff-query-editor-error" id="diffQueryLeftError" hidden></div>
             </div>
@@ -482,7 +679,7 @@ export class DiffPanelManager {
               <div class="diff-query-editor-label" data-role="side-label">${esc(state.right.label)}</div>
               <div class="diff-query-editor-wrap">
                 <div class="diff-query-editor-highlight" id="diffQueryRightHighlight" aria-hidden="true"></div>
-                <textarea class="diff-query-editor-textarea has-highlight" id="diffQueryRight" rows="1" spellcheck="false">${esc(state.rightQuery)}</textarea>
+                <textarea class="diff-query-editor-textarea has-highlight" id="diffQueryRight" rows="1" wrap="off" spellcheck="false">${esc(state.rightQuery)}</textarea>
               </div>
               <div class="diff-query-editor-error" id="diffQueryRightError" hidden></div>
             </div>
@@ -562,7 +759,7 @@ export class DiffPanelManager {
       <span class="${statsTabBadgeClass}" id="tabBadge-stats" aria-hidden="true">${esc(String(statsDiffers))}</span>
     </vscode-tab-header>
     <vscode-tab-panel>
-      <div class="diff-toolbar" data-tab="stats">
+      ${hasComparableStats ? `<div class="diff-toolbar" data-tab="stats">
         <div class="diff-summary-filters" data-for="stats">
           <button type="button" class="diff-chip differs active" data-filter="differs" aria-pressed="true">
             <span class="diff-chip-count" id="chip-stats-differs">${esc(String(statsDiffers))}</span> differs
@@ -573,7 +770,7 @@ export class DiffPanelManager {
           <span class="diff-filter-hint" title="Shift+click to toggle multiple at once">Click to solo \u00B7 Shift+click to toggle</span>
         </div>
         <span class="diff-toolbar-spacer"></span>
-      </div>
+      </div>` : ''}
 
       <div class="diff-source-bar">
         <div class="diff-source-item">
@@ -587,17 +784,19 @@ export class DiffPanelManager {
         </div>
       </div>
 
-      <div class="diff-stats-container">
+      ${renderCrossTypeBanner(state)}
+
+      ${hasComparableStats ? `<div class="diff-stats-container">
         <div id="statsZeroSummary" class="diff-stats-zero-summary" hidden></div>
         <div id="statsChart"></div>
         <div id="statsNonNumeric"></div>
-      </div>
+      </div>` : '<div class="diff-stats-empty"><vscode-icon name="info" aria-hidden="true"></vscode-icon><span>No comparable statistics are available for these database types.</span></div>'}
     </vscode-tab-panel>
     ` : ''}
   </vscode-tabs>
 
   <script>window.diffData = ${safeJsonForScript(diffData)};</script>
-  ${hasStats ? `<script src="${echartsUri}"></script>` : ''}
+  ${hasComparableStats ? `<script src="${echartsUri}"></script>` : ''}
   <script src="${jsUri}"></script>
 </body>
 </html>`;
@@ -617,6 +816,37 @@ function readonlyError(cm: Pick<ConnectionManager, 'isConnectionReadonly'>, sour
 
 function esc(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/**
+ * Render the cross-type stats info banner. It explains the narrower semantic
+ * metric contract and discloses PostgreSQL's estimated row counts.
+ */
+function renderCrossTypeBanner(state: DiffState): string {
+  const summary = state.statsDiff?.summary;
+  if (!summary || !summary.crossType) return '';
+  const common = state.statsDiff!.items.length;
+  const leftName = state.leftType ? DATABASE_TYPE_LABELS[state.leftType] : 'Left';
+  const rightName = state.rightType ? DATABASE_TYPE_LABELS[state.rightType] : 'Right';
+  const parts: string[] = [];
+  if (summary.leftHiddenCount > 0) parts.push(`${summary.leftHiddenCount} ${esc(leftName)} metric${summary.leftHiddenCount === 1 ? '' : 's'}`);
+  if (summary.rightHiddenCount > 0) parts.push(`${summary.rightHiddenCount} ${esc(rightName)} metric${summary.rightHiddenCount === 1 ? '' : 's'}`);
+  const hiddenClause = parts.length > 0 ? ` ${parts.join(' and ')} not comparable and hidden.` : '';
+  const estimateNote = state.leftType === 'postgresql' || state.rightType === 'postgresql'
+    ? ' PostgreSQL row counts may be estimated.'
+    : '';
+  return `<div class="diff-cross-type-banner" role="note"><vscode-icon name="info" aria-hidden="true"></vscode-icon> <span>Comparing ${esc(leftName)} \u2194 ${esc(rightName)} \u2014 showing ${common} comparable metric${common === 1 ? '' : 's'}.${hiddenClause}${estimateNote}</span></div>`;
+}
+
+function buildDiffPanelKey(left: DiffSource, right: DiffSource): string {
+  const identity = (source: DiffSource) => [
+    source.connectionId || '',
+    source.databaseName || '',
+    source.schema || '',
+    source.tableName || '',
+    source.label,
+  ].join('\u0000');
+  return `diff:${[identity(left), identity(right)].sort().join('\u0001')}`;
 }
 
 function safeJsonForScript(data: unknown): string {

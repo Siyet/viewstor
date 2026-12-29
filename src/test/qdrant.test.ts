@@ -1,6 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import { parseQdrantCommand } from '../drivers/qdrant';
 
+describe('Qdrant options', () => {
+  it.each(['SEARCH docs limti=1', 'COUNT docs filter=x', 'SCROLL docs with_vector=bad'])('rejects %s', text => {
+    expect(() => parseQdrantCommand(text)).toThrow();
+  });
+  it.each(['garbage', 'id=1 id=2', 'label="unterminated', 'vector=[1,2]junk'])('rejects %s', text => {
+    expect(() => parseQdrantCommand('UPSERT docs ' + text)).toThrow();
+  });
+});
+
 describe('parseQdrantCommand', () => {
   describe('LIST', () => {
     it('parses LIST COLLECTIONS', () => {
@@ -100,7 +109,7 @@ describe('parseQdrantCommand', () => {
       expect(result).toEqual({
         command: 'UPSERT',
         collection: 'docs',
-        options: { id: 'abc', vector: '[0.1,0.2]', title: 'hello world' },
+        options: { id: 'abc', vector: '[0.1,0.2]', title: '"hello world"' },
       });
     });
   });

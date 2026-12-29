@@ -3,70 +3,22 @@ import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, MAX_RESULT_ROWS } from '../types/query';
 import { SchemaObject, TableInfo, ColumnInfo } from '../types/schema';
 import { wrapError } from '../utils/errors';
-
-interface QdrantClientType {
-  getCollections(): Promise<{ collections: Array<{ name: string }> }>;
-  getCollection(name: string): Promise<{
-    points_count: number | null;
-    vectors_count: number | null;
-    config: {
-      params: {
-        vectors?: Record<string, { size: number; distance: string }> | { size: number; distance: string };
-      };
-    };
-    payload_schema?: Record<string, { data_type: string; points?: number }>;
-    status: string;
-  }>;
-  scroll(name: string, opts: {
-    limit: number;
-    offset?: string | number | null;
-    with_payload: boolean;
-    with_vector: boolean;
-  }): Promise<{
-    points: Array<{
-      id: string | number;
-      payload?: Record<string, unknown>;
-      vector?: number[] | Record<string, number[]>;
-    }>;
-    next_page_offset: string | number | null;
-  }>;
-  search(name: string, opts: {
-    vector: number[] | { name: string; vector: number[] };
-    limit: number;
-    with_payload: boolean;
-    filter?: unknown;
-  }): Promise<Array<{
-    id: string | number;
-    score: number;
-    payload?: Record<string, unknown>;
-    vector?: number[] | Record<string, number[]>;
-  }>>;
-  upsert(name: string, opts: { points: Array<unknown> }): Promise<unknown>;
-  delete(name: string, opts: { points: Array<string | number> }): Promise<unknown>;
-  count(name: string, opts?: { exact: boolean }): Promise<{ count: number }>;
-  retrieve(name: string, opts: {
-    ids: Array<string | number>;
-    with_payload: boolean;
-    with_vector: boolean;
-  }): Promise<Array<{
-    id: string | number;
-    payload?: Record<string, unknown>;
-    vector?: number[] | Record<string, number[]>;
-  }>>;
-  collectionExists(name: string): Promise<{ exists: boolean }>;
-}
+import type { QdrantClient, Schemas } from '@qdrant/js-client-rest';
 
 export class QdrantDriver implements DatabaseDriver {
-  private client: QdrantClientType | undefined;
+  private client?: QdrantClient;
+  private readonlyMode = false;
 
   async connect(config: ConnectionConfig): Promise<void> {
-    const { QdrantClient } = await loadQdrant();
-    const url = `${config.ssl ? 'https' : 'http'}://${config.host}:${config.port}`;
-    this.client = new QdrantClient({
-      url,
-      apiKey: config.password || undefined,
-      checkCompatibility: false,
-    }) as unknown as QdrantClientType;
+    if (config.password && !config.ssl) throw new Error('Enable TLS to use a Qdrant API key.');
+    const { QdrantClient } = await import('@qdrant/js-client-rest');
+    const client = new QdrantClient({
+      host: config.host, port: config.port, https: !!config.ssl,
+      apiKey: config.password || undefined, checkCompatibility: false,
+    });
+    await client.getCollections();
+    this.client = client;
+    this.readonlyMode = !!config.readonly;
   }
 
   async disconnect(): Promise<void> {
@@ -89,6 +41,9 @@ export class QdrantDriver implements DatabaseDriver {
         };
       }
 
+      if (this.readonlyMode && (parsed.command === 'UPSERT' || parsed.command === 'DELETE')) {
+        throw new Error('This Qdrant connection is read-only.');
+      }
       switch (parsed.command) {
         case 'LIST': return await this.execList(start);
         case 'DESCRIBE': return await this.execDescribe(parsed.collection!, start);
@@ -112,24 +67,9 @@ export class QdrantDriver implements DatabaseDriver {
     for (const col of collections) {
       try {
         const info = await this.client!.getCollection(col.name);
-        const children: SchemaObject[] = [];
-
-        const vectors = info.config.params.vectors;
-        if (vectors) {
-          if ('size' in vectors && 'distance' in vectors) {
-            children.push({ name: 'vector', type: 'column', detail: `vector(${vectors.size}) ${vectors.distance}` });
-          } else {
-            for (const [vecName, vecConf] of Object.entries(vectors)) {
-              children.push({ name: vecName, type: 'column', detail: `vector(${vecConf.size}) ${vecConf.distance}` });
-            }
-          }
-        }
-
-        if (info.payload_schema) {
-          for (const [fieldName, fieldInfo] of Object.entries(info.payload_schema)) {
-            children.push({ name: fieldName, type: 'column', detail: fieldInfo.data_type });
-          }
-        }
+        const children: SchemaObject[] = collectionColumns(info).map(c => ({
+          name: c.name, type: 'column', detail: [c.dataType, c.comment].filter(Boolean).join(' '),
+        }));
 
         result.push({
           name: col.name,
@@ -147,46 +87,35 @@ export class QdrantDriver implements DatabaseDriver {
 
   async getTableInfo(name: string): Promise<TableInfo> {
     const info = await this.client!.getCollection(name);
-    const columns: ColumnInfo[] = [
-      { name: 'id', dataType: 'uuid/integer', nullable: false, isPrimaryKey: true },
-    ];
-
-    const vectors = info.config.params.vectors;
-    if (vectors) {
-      if ('size' in vectors && 'distance' in vectors) {
-        columns.push({ name: 'vector', dataType: `vector(${vectors.size})`, nullable: false, isPrimaryKey: false, comment: `Distance: ${vectors.distance}` });
-      } else {
-        for (const [vecName, vecConf] of Object.entries(vectors)) {
-          columns.push({ name: vecName, dataType: `vector(${vecConf.size})`, nullable: true, isPrimaryKey: false, comment: `Distance: ${vecConf.distance}` });
-        }
-      }
-    }
-
-    if (info.payload_schema) {
-      for (const [fieldName, fieldInfo] of Object.entries(info.payload_schema)) {
-        columns.push({ name: fieldName, dataType: fieldInfo.data_type, nullable: true, isPrimaryKey: false });
-      }
-    }
-
     return {
       name,
-      columns,
+      columns: collectionColumns(info),
       rowCount: info.points_count ?? undefined,
     };
   }
 
-  async getTableData(name: string, _schema?: string, limit?: number, offset?: number): Promise<QueryResult> {
+  async getTableData(name: string, _schema?: string, limit = 100, offset = 0): Promise<QueryResult> {
     const start = Date.now();
-    const pageSize = Math.min(limit || 100, MAX_RESULT_ROWS);
-
-    const scrollResult = await this.client!.scroll(name, {
-      limit: pageSize,
-      offset: offset && offset > 0 ? offset : null,
-      with_payload: true,
-      with_vector: false,
-    });
-
-    return this.formatPoints(scrollResult.points, Date.now() - start);
+    if (![offset, limit].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error('Invalid page');
+    // Qdrant offsets are inclusive point IDs. Skip by cursor without fetching discarded payloads.
+    let cursor: string | number | undefined;
+    const points: Schemas['Record'][] = [];
+    while (points.length < limit) {
+      const skip = offset > 0;
+      const page = await this.client!.scroll(name, {
+        limit: Math.min(skip ? offset : limit - points.length, MAX_RESULT_ROWS),
+        offset: cursor, with_payload: !skip, with_vector: false,
+      });
+      if (skip) offset -= page.points.length;
+      else points.push(...page.points);
+      if (page.next_page_offset == null) {
+        cursor = undefined;
+        break;
+      }
+      if (typeof page.next_page_offset === 'object') throw new Error('Invalid Qdrant cursor');
+      cursor = page.next_page_offset;
+    }
+    return { ...this.formatPoints(points, Date.now() - start), truncated: cursor != null };
   }
 
   async getEstimatedRowCount(name: string): Promise<number> {
@@ -249,89 +178,39 @@ export class QdrantDriver implements DatabaseDriver {
     ];
     const rows: Record<string, unknown>[] = [
       { property: 'points_count', value: info.points_count },
-      { property: 'vectors_count', value: info.vectors_count },
+      { property: 'indexed_vectors_count', value: info.indexed_vectors_count },
       { property: 'status', value: info.status },
     ];
 
-    const vectors = info.config.params.vectors;
-    if (vectors) {
-      if ('size' in vectors && 'distance' in vectors) {
-        rows.push({ property: 'vector_size', value: vectors.size });
-        rows.push({ property: 'distance', value: vectors.distance });
-      } else {
-        for (const [vecName, vecConf] of Object.entries(vectors)) {
-          rows.push({ property: `vector.${vecName}.size`, value: vecConf.size });
-          rows.push({ property: `vector.${vecName}.distance`, value: vecConf.distance });
-        }
-      }
-    }
-
-    if (info.payload_schema) {
-      for (const [fieldName, fieldInfo] of Object.entries(info.payload_schema)) {
-        rows.push({ property: `payload.${fieldName}`, value: fieldInfo.data_type });
-      }
+    for (const c of collectionColumns(info)) {
+      rows.push({ property: c.name, value: [c.dataType, c.comment].filter(Boolean).join(' ') });
     }
 
     return { columns, rows, rowCount: rows.length, executionTimeMs: Date.now() - start };
   }
 
   private async execScroll(collection: string, options: Record<string, string>, start: number): Promise<QueryResult> {
-    const limit = Math.min(parseInt(options.limit || '100', 10), MAX_RESULT_ROWS);
-    const scrollResult = await this.client!.scroll(collection, {
-      limit,
-      offset: options.offset || null,
-      with_payload: true,
-      with_vector: options.with_vector === 'true',
+    const page = await this.client!.scroll(collection, {
+      limit: parseLimit(options.limit, 100),
+      offset: options.offset == null ? undefined : scrollOffset(options.offset),
+      with_payload: true, with_vector: options.with_vector === 'true',
     });
-    return this.formatPoints(scrollResult.points, Date.now() - start);
+    const result = this.formatPoints(page.points, Date.now() - start);
+    if (page.next_page_offset != null) {
+      const cursor = displayValue(page.next_page_offset);
+      result.columns.push({ name: 'next_page_offset', dataType: 'string' });
+      for (const row of result.rows) row.next_page_offset = cursor;
+    }
+    return result;
   }
 
   private async execSearch(collection: string, options: Record<string, string>, start: number): Promise<QueryResult> {
-    if (!options.vector) {
-      return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'SEARCH requires vector=[...] parameter' };
-    }
-
-    let vector: number[];
-    try {
-      vector = JSON.parse(options.vector);
-    } catch {
-      return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'Invalid vector format. Use vector=[0.1,0.2,...]' };
-    }
-
-    const limit = Math.min(parseInt(options.limit || '10', 10), MAX_RESULT_ROWS);
-
-    const searchOpts: { vector: number[] | { name: string; vector: number[] }; limit: number; with_payload: boolean } = {
+    const vector = parseVector(options.vector);
+    const results = await this.client!.search(collection, {
       vector: options.vector_name ? { name: options.vector_name, vector } : vector,
-      limit,
-      with_payload: true,
-    };
-
-    const results = await this.client!.search(collection, searchOpts);
-
-    const columns: QueryColumn[] = [
-      { name: 'id', dataType: 'string' },
-      { name: 'score', dataType: 'float' },
-    ];
-
-    const payloadKeys = new Set<string>();
-    for (const r of results) {
-      if (r.payload) Object.keys(r.payload).forEach(k => payloadKeys.add(k));
-    }
-    for (const key of payloadKeys) {
-      columns.push({ name: key, dataType: 'json' });
-    }
-
-    const rows = results.map(r => {
-      const row: Record<string, unknown> = { id: r.id, score: r.score };
-      if (r.payload) {
-        for (const [k, v] of Object.entries(r.payload)) {
-          row[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
-        }
-      }
-      return row;
+      limit: parseLimit(options.limit, 10), with_payload: true,
     });
-
-    return { columns, rows, rowCount: rows.length, executionTimeMs: Date.now() - start };
+    return this.formatPoints(results, Date.now() - start);
   }
 
   private async execCount(collection: string, start: number): Promise<QueryResult> {
@@ -348,27 +227,17 @@ export class QdrantDriver implements DatabaseDriver {
     if (!options.id) {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'UPSERT requires id=<id>' };
     }
-    if (!options.vector) {
-      return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'UPSERT requires vector=[...]' };
-    }
-
-    let vector: number[];
-    try {
-      vector = JSON.parse(options.vector);
-    } catch {
-      return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'Invalid vector format' };
-    }
-
-    const payload: Record<string, unknown> = {};
+    const vector = parseVector(options.vector);
+    const payload: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(options)) {
-      if (k !== 'id' && k !== 'vector') {
+      if (k !== 'id' && k !== 'vector' && k !== 'vector_name') {
         payload[k] = tryParseJson(v);
       }
     }
 
-    const id = /^\d+$/.test(options.id) ? parseInt(options.id, 10) : options.id;
+    const id = pointId(options.id);
     await this.client!.upsert(collection, {
-      points: [{ id, vector, payload: Object.keys(payload).length > 0 ? payload : undefined }],
+      wait: true, points: [{ id, vector: options.vector_name ? { [options.vector_name]: vector } : vector, payload }],
     });
 
     return {
@@ -385,8 +254,8 @@ export class QdrantDriver implements DatabaseDriver {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: 'DELETE requires at least one point ID' };
     }
 
-    const ids: (string | number)[] = idList.split(/\s+/).map(s => /^\d+$/.test(s) ? parseInt(s, 10) : s);
-    await this.client!.delete(collection, { points: ids });
+    const ids = idList.split(/\s+/).map(pointId);
+    await this.client!.delete(collection, { wait: true, points: ids });
 
     return {
       columns: [{ name: 'result', dataType: 'string' }],
@@ -397,7 +266,7 @@ export class QdrantDriver implements DatabaseDriver {
   }
 
   private formatPoints(
-    points: Array<{ id: string | number; payload?: Record<string, unknown>; vector?: number[] | Record<string, number[]>; score?: number }>,
+    points: Array<Schemas['Record'] & { score?: number }>,
     executionTimeMs: number,
   ): QueryResult {
     const columns: QueryColumn[] = [{ name: 'id', dataType: 'string' }];
@@ -407,7 +276,7 @@ export class QdrantDriver implements DatabaseDriver {
     let hasScore = false;
 
     for (const p of points) {
-      if (p.payload) Object.keys(p.payload).forEach(k => payloadKeys.add(k));
+      if (p.payload) Object.keys(p.payload).forEach(k => payloadKeys.add(payloadKey(k)));
       if (p.vector) hasVector = true;
       if (p.score !== undefined) hasScore = true;
     }
@@ -419,15 +288,15 @@ export class QdrantDriver implements DatabaseDriver {
     if (hasVector) columns.push({ name: 'vector', dataType: 'vector' });
 
     const rows = points.map(p => {
-      const row: Record<string, unknown> = { id: p.id };
+      const row: Record<string, unknown> = { id: displayValue(p.id) };
       if (hasScore) row.score = p.score;
       if (p.payload) {
         for (const [k, v] of Object.entries(p.payload)) {
-          row[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
+          row[payloadKey(k)] = typeof v === 'object' && v !== null ? JSON.stringify(v, (_, value) => displayValue(value)) : displayValue(v);
         }
       }
       if (hasVector && p.vector) {
-        row.vector = Array.isArray(p.vector) ? truncateVector(p.vector) : JSON.stringify(p.vector);
+        row.vector = Array.isArray(p.vector) && typeof p.vector[0] === 'number' ? truncateVector(p.vector as number[]) : JSON.stringify(p.vector);
       }
       return row;
     });
@@ -436,13 +305,49 @@ export class QdrantDriver implements DatabaseDriver {
   }
 }
 
+function collectionColumns(info: Schemas['CollectionInfo']): ColumnInfo[] {
+  const columns: ColumnInfo[] = [{ name: 'id', dataType: 'uuid/integer', nullable: false, isPrimaryKey: true }];
+  const vectors = info.config.params.vectors;
+  const addVector = (name: string, v: Schemas['VectorParams']) => {
+    columns.push({ name, dataType: `vector(${v.size})`, comment: v.distance, nullable: true, isPrimaryKey: false });
+  };
+  if (vectors && isSingleVector(vectors)) addVector('vector', vectors);
+  else for (const [name, v] of Object.entries(vectors ?? {})) {
+    if (v) addVector('vector.' + name, v);
+  }
+  for (const [key, field] of Object.entries(info.payload_schema ?? {})) {
+    if (field) columns.push({ name: payloadKey(key), dataType: field.data_type, nullable: true, isPrimaryKey: false });
+  }
+  return columns;
+}
+
+function isSingleVector(v: Schemas['VectorsConfig']): v is Schemas['VectorParams'] {
+  return typeof v.size === 'number' && typeof v.distance === 'string';
+}
+
+// The SDK decodes 64-bit IDs and payload values to bigint at runtime.
+function displayValue(value: unknown): unknown {
+  return typeof value === 'bigint' ? String(value) : value;
+}
+
 function truncateVector(v: number[], maxDisplay: number = 8): string {
   if (v.length <= maxDisplay) return `[${v.join(', ')}]`;
   return `[${v.slice(0, maxDisplay).join(', ')}, ... (${v.length} dims)]`;
 }
 
 function tryParseJson(v: string): unknown {
-  try { return JSON.parse(v); } catch { return v; }
+  if (v.startsWith('\'')) return v.slice(1, -1);
+  try {
+    return JSON.parse(v, (_, value) => {
+      if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+        throw new Error('Unsafe number in payload');
+      }
+      return value;
+    });
+  } catch (error) {
+    if (!(error instanceof SyntaxError) || ['{', '"', '['].includes(v[0])) throw error;
+    return v;
+  }
 }
 
 interface ParsedCommand {
@@ -482,25 +387,66 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
   }
 
   const options = parseOptions(optionsStr);
+  if (cmd !== 'UPSERT') {
+    const allowed = cmd === 'SCROLL' ? ['limit', 'offset', 'with_vector']
+      : cmd === 'SEARCH' ? ['limit', 'vector', 'vector_name'] : [];
+    for (const key of Object.keys(options)) {
+      if (!allowed.includes(key)) throw new Error('Unsupported option: ' + key);
+    }
+    if (options.with_vector && !['true', 'false'].includes(options.with_vector)) {
+      throw new Error('Expected with_vector=true or false');
+    }
+  }
   return { command: cmd, collection, options };
 }
 
 function parseOptions(str: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!str) return result;
-
-  const re = /(\w+)\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|\S+)/g;
-  let m;
-  while ((m = re.exec(str)) !== null) {
-    let val = m[2];
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith('\'') && val.endsWith('\''))) {
-      val = val.slice(1, -1);
-    }
-    result[m[1]] = val;
+  const result: Record<string, string> = Object.create(null);
+  const re = /(\w+)\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
+  while (re.lastIndex < str.length) {
+    const m = re.exec(str);
+    if (!m || Object.hasOwn(result, m[1])) throw new Error('Invalid or duplicate command option');
+    const value = m[2];
+    result[m[1]] = value;
   }
   return result;
 }
 
-async function loadQdrant(): Promise<{ QdrantClient: new (opts: { url: string; apiKey?: string; checkCompatibility?: boolean }) => unknown }> {
-  return await import('@qdrant/js-client-rest');
+function scrollOffset(value: string): string | number {
+  if (/^\d+$/.test(value) && !Number.isSafeInteger(Number(value))) {
+    const id = BigInt(value);
+    if (id > 0xffffffffffffffffn) throw new Error('Invalid Qdrant cursor');
+    // The SDK supports bigint on the wire but omits it from its generated offset type.
+    return id as unknown as number;
+  }
+  return pointId(value);
+}
+
+function pointId(value: string): string | number {
+  if (!/^\d+$/.test(value)) {
+    if (/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value)) return value;
+    throw new Error('Expected a UUID or non-negative integer point ID');
+  }
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id < 0) throw new Error('Point ID outside the safe integer range');
+  return id;
+}
+
+function parseVector(value?: string): number[] {
+  const vector = JSON.parse(value ?? 'null');
+  if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) {
+    throw new Error('Expected vector=[...] with finite numbers');
+  }
+  return vector;
+}
+
+function parseLimit(value: string | undefined, fallback: number): number {
+  if (value == null) return fallback;
+  if (!/^\d+$/.test(value) || Number(value) < 1) throw new Error('Invalid limit');
+  return Math.min(Number(value), MAX_RESULT_ROWS);
+}
+
+function payloadKey(key: string): string {
+  return key.startsWith('vector.') || ['id', 'score', 'vector', 'next_page_offset', '__proto__'].includes(key) || key.startsWith('payload.')
+    ? 'payload.' + key : key;
 }

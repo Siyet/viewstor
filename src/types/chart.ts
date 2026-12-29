@@ -107,6 +107,18 @@ export const TIME_BUCKET_CH: Record<Exclude<TimeBucketPreset, 'custom'>, string>
 };
 
 /**
+ * Map time bucket preset to MSSQL DATETRUNC datepart argument.
+ */
+export const TIME_BUCKET_MSSQL: Record<Exclude<TimeBucketPreset, 'custom'>, string> = {
+  second: 'second',
+  minute: 'minute',
+  hour: 'hour',
+  day: 'day',
+  month: 'month',
+  year: 'year',
+};
+
+/**
  * Map time bucket preset to SQLite strftime() format.
  * SQLite has no date_trunc — use strftime() to truncate timestamps.
  */
@@ -193,18 +205,28 @@ export function buildAggregationQuery(
   timeBucket: AggregationConfig,
   databaseType?: string,
   limit?: number,
+  sourceQuery?: string,
+  options?: { asDerivedTable?: boolean },
 ): string {
   const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
+  // ClickHouse can resolve an unqualified input name to the SELECT alias.
+  const qualifyTimeSource = databaseType === 'clickhouse' && !!timeBucket.timeBucketPreset;
+  const source = sourceQuery ? `(\n${sourceQuery}\n)` : table;
+  const from = sourceQuery || qualifyTimeSource ? `${source} AS "chart_source"` : source;
+  const xRef = qualifyTimeSource ? `"chart_source"."${xColumn}"` : `"${xColumn}"`;
 
   // Build X expression with time bucketing
-  let xExpr = `"${xColumn}"`;
+  let xExpr = xRef;
   if (timeBucket.timeBucketPreset && timeBucket.timeBucketPreset !== 'custom') {
     if (databaseType === 'clickhouse') {
       const chFunc = TIME_BUCKET_CH[timeBucket.timeBucketPreset];
-      xExpr = `${chFunc}("${xColumn}")`;
+      xExpr = `${chFunc}(${xRef})`;
     } else if (databaseType === 'sqlite') {
       const fmt = TIME_BUCKET_SQLITE[timeBucket.timeBucketPreset];
-      xExpr = `strftime('${fmt}', "${xColumn}")`;
+      xExpr = `strftime('${fmt}', ${sqliteTimeInput(xRef)})`;
+    } else if (databaseType === 'mssql') {
+      const part = TIME_BUCKET_MSSQL[timeBucket.timeBucketPreset];
+      xExpr = `DATETRUNC(${part}, "${xColumn}")`;
     } else {
       // PostgreSQL (default)
       const pgTrunc = TIME_BUCKET_PG[timeBucket.timeBucketPreset];
@@ -214,9 +236,11 @@ export function buildAggregationQuery(
     // Custom bucket: parse '2h' → interval '2 hours'
     const interval = parseCustomBucket(timeBucket.timeBucket);
     if (databaseType === 'clickhouse') {
-      xExpr = `toStartOfInterval("${xColumn}", INTERVAL ${interval})`;
+      xExpr = `toStartOfInterval(${xRef}, INTERVAL ${interval})`;
     } else if (databaseType === 'sqlite') {
-      xExpr = buildSqliteCustomBucket(xColumn, timeBucket.timeBucket);
+      xExpr = buildSqliteCustomBucket(xRef, timeBucket.timeBucket);
+    } else if (databaseType === 'mssql') {
+      xExpr = buildMssqlCustomBucket(xColumn, timeBucket.timeBucket);
     } else {
       // PostgreSQL (date_bin requires PG >= 14)
       xExpr = `date_bin('${interval}', "${xColumn}", '2000-01-01')`;
@@ -237,7 +261,8 @@ export function buildAggregationQuery(
   yExprs.forEach((expr) => selectParts.push(expr));
   if (groupByColumn) selectParts.push(`"${groupByColumn}"`);
 
-  let sql = `SELECT ${selectParts.join(', ')} FROM ${table}`;
+  const topClause = (limit && databaseType === 'mssql') ? `TOP(${limit}) ` : '';
+  let sql = `SELECT ${topClause}${selectParts.join(', ')} FROM ${from}`;
 
   // GROUP BY when aggregating
   if (aggFunction !== 'none') {
@@ -246,8 +271,11 @@ export function buildAggregationQuery(
     sql += ` GROUP BY ${groupParts.join(', ')}`;
   }
 
-  sql += ` ORDER BY ${xExpr}`;
-  if (limit) sql += ` LIMIT ${limit}`;
+  // SQL Server permits ORDER BY inside a derived table when it selects a TOP subset.
+  if (!options?.asDerivedTable || databaseType !== 'mssql' || topClause) {
+    sql += ` ORDER BY ${xExpr}`;
+  }
+  if (limit && databaseType !== 'mssql') sql += ` LIMIT ${limit}`;
 
   return sql;
 }
@@ -267,14 +295,29 @@ export function buildFullDataQuery(
   return `SELECT ${cols} FROM ${table}`;
 }
 
+function buildMssqlCustomBucket(column: string, bucket: string): string {
+  const duration = parseCustomBucketSeconds(bucket);
+  const seconds = Number.isSafeInteger(duration) && duration > 0 ? duration : 3600;
+  const epoch = 'CAST(\'2000-01-01\' AS datetime2)';
+  const elapsed = `DATEDIFF_BIG(second, ${epoch}, "${column}")`;
+  const rounded = `(${elapsed} - ((${elapsed} % ${seconds} + ${seconds}) % ${seconds}))`;
+  // SQL Server 2022 accepts int offsets for DATEADD. Split the displacement into days and seconds.
+  return `DATEADD(second, CAST(${rounded} % 86400 AS int), DATEADD(day, CAST(${rounded} / 86400 AS int), ${epoch}))`;
+}
+
 /**
  * Build a SQLite-compatible expression for custom time buckets.
  * SQLite lacks date_bin/date_trunc, so we round via integer arithmetic on unixepoch.
  */
 function buildSqliteCustomBucket(column: string, bucket: string): string {
   const seconds = parseCustomBucketSeconds(bucket);
-  // Round unix timestamp down to nearest bucket, then convert back to ISO string
-  return `strftime('%Y-%m-%d %H:%M:%S', (unixepoch("${column}") / ${seconds}) * ${seconds}, 'unixepoch')`;
+  // Round unix timestamp down to nearest bucket, then convert back to ISO string.
+  return `strftime('%Y-%m-%d %H:%M:%S', (unixepoch(${sqliteTimeInput(column)}) / ${seconds}) * ${seconds}, 'unixepoch')`;
+}
+
+function sqliteTimeInput(column: string): string {
+  const seconds = `CASE WHEN ${column} >= 1000000000000 THEN ${column} / 1000.0 ELSE ${column} END`;
+  return `CASE WHEN typeof(${column}) IN ('integer', 'real') THEN datetime(${seconds}, 'unixepoch') ELSE ${column} END`;
 }
 
 function parseCustomBucketSeconds(bucket: string): number {

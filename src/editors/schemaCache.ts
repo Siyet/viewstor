@@ -42,6 +42,16 @@ export class SchemaCache {
     }
   }
 
+  async editorSchema(connectionId: string, databaseName?: string): Promise<Record<string, string[]>> {
+    const items = await this.get(connectionId, databaseName);
+    const tables: Record<string, string[]> = Object.create(null);
+    for (const item of items) {
+      if (item.kind === 'table' || item.kind === 'view') tables[item.label] ??= [];
+      if (item.kind === 'column' && item.parent) (tables[item.parent] ??= []).push(item.label);
+    }
+    return tables;
+  }
+
   /** Clear one connection's entries (including database-scoped) or all. */
   clear(connectionId?: string): void {
     if (!connectionId) {
