@@ -4,19 +4,34 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-29
+
+### Before you upgrade
+
+Viewstor now installs the PostgreSQL, SQLite, Redis and ClickHouse adapters on demand. Installation requires `npm` on your `PATH` and access to the npm registry. SQLite also requires a prebuilt binary for your platform ([#76](https://github.com/Siyet/viewstor/issues/76)).
+
+VS Code asks before installing a missing adapter for a saved connection. Chat and the standalone MCP server install missing adapters automatically.
+
+- **VS Code** — before going offline, run **Viewstor: Manage Database Adapters** and choose **Install all missing adapters**.
+- **Standalone MCP** — connect to each database type you need while online. The server stores its own adapters in `~/.viewstor/adapters`.
+
 ### Added
-- The diff engine can compare rows, columns and statistics across two to five sources. The panel still shows two sources ([#74](https://github.com/Siyet/viewstor/issues/74)).
-- Browse Qdrant collections, search vectors and manage points over REST.
-- Browse MongoDB collections and run document queries.
-- Browse Neo4j node labels and run Cypher queries.
-- Browse MySQL and MariaDB databases and run SQL queries.
+
+- **MySQL and MariaDB** — browse tables, run SQL, edit table rows and cancel queries. Custom query results are read-only.
+- **MongoDB** — browse collections, query documents and run aggregation pipelines. You can specify a separate authentication database.
+- **Neo4j** — explore node labels and relationship types and run Cypher queries.
+- **Qdrant** — browse collections, search by vector and manage points over REST.
 
 ### Changed
-- Result and Diff now share the copy menu, formatters and selection borders. Press Escape in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).
-- **Result Grid** uses VS Code controls, sizes columns by data type, and remembers resized columns per table ([#89](https://github.com/Siyet/viewstor/issues/89)).
-- **Compare Data** opens a comparison tab where you can pick either table first ([#74](https://github.com/Siyet/viewstor/issues/74)).
-- **SQL editing** in table and comparison panels now supports CodeMirror completion and Ctrl/Cmd+Enter ([#90](https://github.com/Siyet/viewstor/issues/90)).
-- Download the PostgreSQL, SQLite, Redis and ClickHouse adapters on first use or from **Manage Database Adapters** ([#76](https://github.com/Siyet/viewstor/issues/76)).
+
+- **Result and Diff** now offer SQL completion and inline warnings for unknown tables and qualified columns. Press `Ctrl+Enter` or `Cmd+Enter` to run a query or comparison ([#90](https://github.com/Siyet/viewstor/issues/90)).
+- **Compare Data** lets you choose either table first. The engine can compare rows, columns and statistics across two to five sources. The panel still compares two tables ([#74](https://github.com/Siyet/viewstor/issues/74)).
+- **Result Grid** uses VS Code controls, sizes columns by data type and remembers column widths per table ([#89](https://github.com/Siyet/viewstor/issues/89)).
+- **Result and Diff** share the same copy menu, formats and selection borders. Press `Escape` in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).
+
+### Security
+
+- Updated the SQL Server driver and its dependencies to address security advisories.
 
 ## [0.6.0] — 2026-12-03
 
