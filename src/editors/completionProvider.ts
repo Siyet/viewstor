@@ -3,6 +3,7 @@ import { ConnectionManager } from '../connections/connectionManager';
 import { CompletionItem as DriverCompletion } from '../types/driver';
 import { QueryEditorProvider } from './queryEditor';
 import { SchemaCache } from './schemaCache';
+import { sqlValue } from '../utils/queryHelpers';
 import { dbg } from '../utils/debug';
 
 const SQL_KEYWORDS = [
@@ -33,7 +34,7 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
   private readonly schemaCache: SchemaCache;
 
   constructor(
-    connectionManager: ConnectionManager,
+    private readonly connectionManager: ConnectionManager,
     private readonly queryEditorProvider: QueryEditorProvider,
     schemaCache?: SchemaCache,
   ) {
@@ -56,31 +57,31 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
     const lineText = line.substring(0, position.character);
 
     // After "column = ", "column != ", "column <> ", "column IN (" — suggest enum values
-    const enumMatch = lineText.match(/\b(\w+)\s*(?:=|!=|<>)\s*'?[\w]*$/i)
-      || lineText.match(/\b(\w+)\s+IN\s*\(\s*(?:'[^']*'\s*,\s*)*'?[\w]*$/i);
+    const enumMatch = lineText.match(/\b(\w+)(?:\s*(?:=|!=|<>)|\s+IN\s*\(((?:\s*'(?:[^']|'')*'\s*,)*))\s*('?\w*)$/i);
     if (enumMatch) {
-      const colName = enumMatch[1].toLowerCase();
+      const [, column, previous = '', prefix] = enumMatch;
+      const colName = column.toLowerCase();
       const referencedTables = extractTableNames(fullText);
 
       for (const c of dbItems) {
         if (c.kind === 'column' && c.enumValues && c.label.toLowerCase() === colName) {
           // Check column belongs to a referenced table
           if (c.parent && referencedTables.has(c.parent.toLowerCase())) {
-            // Find already-used values in IN clause to exclude them
-            const alreadyUsed = new Set<string>();
-            const inMatch = lineText.match(/IN\s*\(\s*((?:'[^']*'\s*,\s*)*)/i);
-            if (inMatch) {
-              const used = inMatch[1].matchAll(/'([^']*)'/g);
-              for (const u of used) alreadyUsed.add(u[1]);
-            }
+            const used = previous.matchAll(/'((?:[^']|'')*)'/g);
+            const alreadyUsed = new Set(Array.from(used, m => m[1].replace(/''/g, '\'')));
+            const paired = prefix.startsWith('\'') && line[position.character] === '\'';
+            const range = new vscode.Range(position.line, position.character - prefix.length,
+              position.line, position.character + (paired ? 1 : 0));
+            const dbType = this.connectionManager.get(connectionId)?.config.type;
 
             return c.enumValues
               .filter(v => !alreadyUsed.has(v))
               .map(v => {
                 const item = new vscode.CompletionItem(`'${v}'`, vscode.CompletionItemKind.EnumMember);
+                item.range = range;
                 item.detail = `${c.parent}.${c.label}`;
                 item.sortText = '0_' + v;
-                item.insertText = `'${v}'`;
+                item.insertText = sqlValue(v, undefined, dbType);
                 return item;
               });
           }

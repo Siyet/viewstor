@@ -1,13 +1,32 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
 import { buildUpdateSql, buildInsertRowSql, buildDeleteSql } from '../../utils/queryHelpers';
 import { buildGrafanaTimeSeriesQuery } from '../../chart/grafanaExport';
 import { MysqlDriver } from '../../drivers/mysql';
 import { buildAggregationQuery, buildFullDataQuery } from '../../types/chart';
 import type { ConnectionConfig } from '../../types/connection';
+import type * as vscode from 'vscode';
+import type { ConnectionManager } from '../../connections/connectionManager';
+import type { QueryEditorProvider } from '../../editors/queryEditor';
+import { SqlCompletionProvider } from '../../editors/completionProvider';
+
+vi.mock('../../utils/debug', () => ({ dbg: vi.fn() }));
+vi.mock('vscode', () => ({
+  CompletionItemKind: { Keyword: 13, EnumMember: 19 },
+  CompletionItem: class { constructor(public label: string) {} },
+  Range: class {
+    start: { character: number };
+    end: { character: number };
+    constructor(_line: number, start: number, _lastLine: number, end: number) {
+      this.start = { character: start };
+      this.end = { character: end };
+    }
+  },
+}));
 
 describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
   let container: StartedTestContainer;
+  let config: ConnectionConfig;
   const driver = new MysqlDriver();
   const reader = new MysqlDriver();
   const database = 'fixture';
@@ -15,7 +34,7 @@ describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
     container = await new GenericContainer(image)
       .withEnvironment({ MYSQL_ROOT_PASSWORD: 'test-db-root', MYSQL_DATABASE: database, MYSQL_USER: 'fixture', MYSQL_PASSWORD: 'test-db-user' })
       .withExposedPorts(3306).withWaitStrategy(Wait.forLogMessage(/port: 3306/i)).start();
-    const config: ConnectionConfig = { id: 'mysql', type: 'mysql', name: 'mysql',
+    config = { id: 'mysql', type: 'mysql', name: 'mysql',
       host: container.getHost(), port: container.getMappedPort(3306), database,
       username: 'fixture', password: 'test-db-user' };
     if (image.startsWith('mysql:')) {
@@ -51,6 +70,59 @@ describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
     expect((await driver.getTableStatistics('events', database)).map(s => s.key)).toContain('last_modified');
     expect(await driver.getQueryPlan('SELECT * FROM events')).toMatch(/^ALL\t/);
     expect(await driver.getQueryPlan('SELECT * FROM events WHERE id = 9007199254740992')).not.toMatch(/^ALL\t/);
+  });
+
+  it('browses a database without selecting it as the connection default', async () => {
+    const browser = new MysqlDriver();
+    await browser.connect({ ...config, database: undefined, readonly: true });
+    try {
+      expect(await browser.getCompletions()).toContainEqual({ label: database, kind: 'schema' });
+      const schema = (await browser.getSchema()).find(item => item.name === database);
+      expect(schema?.children).toContainEqual(expect.objectContaining({ name: 'events', schema: database }));
+      expect(await browser.getDDL('events', 'table', database)).toContain('idx_value');
+      expect(await browser.getTableRowCount('events', database)).toBe(2);
+      const page = await browser.getTableData('events', database, 1, 1, [{ column: 'id', direction: 'asc' }]);
+      expect(page.rows[0].id).toBe('9007199254740993');
+    } finally {
+      await browser.disconnect();
+    }
+  });
+
+  it('suggests tables, columns and quoted enum values in the selected database', async () => {
+    const items = await reader.getCompletions();
+    expect(items).toContainEqual(expect.objectContaining({ kind: 'table', label: 'events' }));
+    expect(items).toContainEqual(expect.objectContaining({
+      kind: 'column', parent: 'events', label: 'status', enumValues: ['x,y', 'z\'z'],
+    }));
+  });
+
+  it('inserts enum suggestions as usable SQL and skips previous IN values', async () => {
+    const provider = new SqlCompletionProvider(
+      { getDriver: () => reader, get: () => ({ config }) } as unknown as ConnectionManager,
+      { getConnectionIdFromUri: () => config.id, getDatabaseNameFromUri: () => undefined } as unknown as QueryEditorProvider,
+    );
+    const complete = async (text: string) => {
+      const character = text.indexOf('|');
+      const line = text.replace('|', '');
+      const document = { uri: 'test.sql', getText: () => line, lineAt: () => ({ text: line }) };
+      const items = await provider.provideCompletionItems(
+        document as unknown as vscode.TextDocument, { line: 0, character } as vscode.Position,
+      );
+      return items.map(item => {
+        const range = item.range as vscode.Range | undefined;
+        return line.slice(0, range?.start.character ?? character) + item.insertText + line.slice(range?.end.character ?? character);
+      });
+    };
+    try {
+      const query = 'SELECT status FROM events WHERE status';
+      const choices = await complete(`${query} = 'z|'`);
+      expect(choices).toEqual([`${query} = 'x,y'`, `${query} = 'z''z'`]);
+      const result = await reader.execute(choices[1]);
+      expect(result.rows).toEqual([{ status: 'z\'z' }]);
+      expect(await complete(`${query} IN ('z''z', |)`)).toEqual([`${query} IN ('z''z', 'x,y')`]);
+    } finally {
+      provider.clearCache();
+    }
   });
 
   it('executes chart queries and rejects edits on a read-only connection', async () => {
@@ -118,10 +190,15 @@ describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
   });
 
   it('cancels the running statement and keeps the pool usable', async () => {
-    const pending = driver.execute('SELECT SLEEP(10)');
-    await new Promise(resolve => setTimeout(resolve, 300));
+    const sql = 'SELECT id FROM events WHERE SLEEP(10) = 0 LIMIT 1';
+    const pending = driver.execute(sql);
+    await vi.waitFor(async () => {
+      const processes = await reader.execute('SHOW FULL PROCESSLIST');
+      expect(processes.rows.map(row => row.Info)).toContain(sql);
+    }, { timeout: 5000 });
     await driver.cancelQuery();
     const result = await pending;
+    expect(result.error).toMatch(/interrupted/i);
     expect(result.executionTimeMs).toBeLessThan(9000);
     expect(await driver.ping()).toBe(true);
   }, 15000);
