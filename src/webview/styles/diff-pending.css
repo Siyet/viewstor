@@ -1,0 +1,98 @@
+:root {
+  font-family: var(--vscode-font-family);
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-size: var(--viewstor-font-table-data-size);
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+}
+
+.diff-pending {
+  display: grid;
+  grid-template-columns: minmax(0, 420px) auto minmax(0, 420px);
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.diff-pending-pane {
+  align-self: stretch;
+  min-width: 0;
+  border: 1px solid var(--viewstor-border-subtle);
+  border-radius: 6px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+}
+
+.diff-pending-label {
+  color: var(--viewstor-text-dimmed);
+  font-size: var(--viewstor-font-meta-size);
+}
+
+.diff-pending-value {
+  overflow-wrap: anywhere;
+  font-size: var(--viewstor-font-table-data-size);
+}
+
+.diff-pending-placeholder {
+  border-style: dashed;
+  align-items: center;
+}
+
+.diff-pending-arrow {
+  color: var(--viewstor-text-dimmed);
+  justify-self: center;
+  font-size: 16px;
+}
+
+.diff-pending-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--viewstor-border-subtle);
+  border-radius: 4px;
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  background: var(--vscode-button-secondaryBackground, transparent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.diff-pending-picker:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.diff-pending-picker:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .diff-pending {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px;
+  }
+
+  .diff-pending-arrow {
+    transform: rotate(90deg);
+  }
+}

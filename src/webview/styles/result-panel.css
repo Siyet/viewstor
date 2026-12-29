@@ -24,6 +24,13 @@ body {
   height: 100vh;
 }
 
+@media (max-height: 400px) {
+  .toolbar, .footer {
+    max-height: 24vh;
+    overflow: auto;
+  }
+}
+
 /* ---- Toolbar / Footer ---- */
 
 .toolbar {
@@ -31,6 +38,7 @@ body {
   font-size: 12px;
   color: var(--vscode-descriptionForeground);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--viewstor-toolbar-item-gap, 8px);
   border-bottom: 1px solid var(--vscode-panel-border);
@@ -42,6 +50,7 @@ body {
   font-size: 12px;
   color: var(--vscode-descriptionForeground);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--viewstor-toolbar-item-gap, 8px);
   border-top: 1px solid var(--vscode-panel-border);
@@ -51,6 +60,7 @@ body {
 /* Toolbar group separators */
 .toolbar-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--viewstor-toolbar-item-gap, 8px);
 }
@@ -91,6 +101,7 @@ body {
 /* ---- Grid container ---- */
 
 .container {
+  min-height: 110px;
   overflow: auto;
   flex: 1;
   position: relative;
@@ -129,7 +140,7 @@ th {
 th .col-resize-handle {
   position: absolute;
   top: 0;
-  right: -2px;
+  right: 0;
   width: 5px;
   height: 100%;
   cursor: col-resize;
@@ -165,7 +176,7 @@ th .sort-icon {
   position: sticky;
   left: 0;
   z-index: 2;
-  background: var(--vscode-editor-background);
+  background: var(--vscode-editor-background) !important;
   color: var(--viewstor-text-dimmed, var(--vscode-descriptionForeground));
   text-align: right;
   padding: 4px 8px;
@@ -186,21 +197,10 @@ th .sort-icon {
 
 /* ---- Zebra striping ---- */
 
-tbody tr:nth-child(even) {
-  background: var(--viewstor-row-zebra, color-mix(in srgb, var(--vscode-foreground) 4%, transparent));
-}
-
-tbody tr:nth-child(even) .row-num {
-  background: color-mix(in srgb, var(--vscode-editor-background) 96%, var(--vscode-foreground));
-}
-
-tbody tr:hover {
-  background: var(--vscode-list-hoverBackground);
-}
-
-tbody tr:hover .row-num {
-  background: var(--vscode-list-hoverBackground);
-}
+  tbody tr:nth-child(even) td { background:var(--viewstor-row-zebra, color-mix(in srgb, var(--vscode-foreground) 4%, transparent)); }
+  tbody tr.new-row td { background:var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)); }
+  tr.new-row:nth-child(even) td { background:color-mix(in srgb, var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)), var(--vscode-foreground) 6%); }
+  tbody tr:hover td, tbody tr.new-row:hover td { background:var(--vscode-list-hoverBackground); }
 
 /* ---- NULL values ---- */
 
@@ -209,27 +209,7 @@ tbody tr:hover .row-num {
   font-style: italic;
 }
 
-/* ---- Selection (box-shadow inset) ---- */
-
-td.selected {
-  background: color-mix(in srgb, var(--vscode-list-activeSelectionBackground) 30%, transparent) !important;
-  --sh-top: 0 0 0 0 transparent;
-  --sh-bottom: 0 0 0 0 transparent;
-  --sh-left: 0 0 0 0 transparent;
-  --sh-right: 0 0 0 0 transparent;
-  box-shadow:
-    inset var(--sh-top),
-    inset var(--sh-bottom),
-    inset var(--sh-left),
-    inset var(--sh-right);
-}
-
-td.sel-top    { --sh-top:    0  2px 0 0 var(--vscode-focusBorder); }
-td.sel-bottom { --sh-bottom: 0 -2px 0 0 var(--vscode-focusBorder); }
-td.sel-left   { --sh-left:  2px  0  0 0 var(--vscode-focusBorder); }
-td.sel-right  { --sh-right: -2px 0  0 0 var(--vscode-focusBorder); }
-
-td.has-handle { overflow: visible !important; }
+td.has-handle { position: relative; overflow: visible !important; }
 
 .resize-handle {
   position: absolute;
@@ -275,18 +255,11 @@ td.modified {
   border-left: 3px solid var(--vscode-inputValidation-warningBorder);
 }
 
-tbody tr.new-row {
-  background: var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08));
-}
-
 tbody tr.out-of-query-row {
   opacity: 0.4;
 }
 
-td.invalid-cell {
-  border-left: 3px solid var(--vscode-inputValidation-errorBorder, #f44);
-  background: var(--vscode-inputValidation-errorBackground, rgba(255,0,0,0.1));
-}
+  td.invalid-cell { border-left:3px solid var(--vscode-inputValidation-errorBorder, #f44); background:var(--vscode-inputValidation-errorBackground, rgba(255,0,0,0.1)) !important; }
 
 .default-val {
   color: var(--viewstor-text-dimmed, var(--vscode-descriptionForeground));
@@ -351,70 +324,35 @@ td.invalid-cell {
   align-items: center;
 }
 
-.query-editor-wrap {
-  flex: 1;
-  position: relative;
-  font-family: var(--vscode-editor-font-family);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.query-editor-highlight {
-  position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
-  padding: 4px 8px;
-  white-space: pre;
-  overflow: hidden;
-  pointer-events: none;
-  color: transparent;
-  border: 1px solid transparent;
-  border-radius: 2px;
-}
-
-.query-editor-textarea {
-  display: block;
-  width: 100%;
-  padding: 4px 8px;
-  font: inherit;
-  line-height: inherit;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
-  border-radius: 2px;
-  outline: none;
-  resize: none;
-  overflow: hidden;
-  caret-color: var(--vscode-input-foreground);
-}
-
-.query-editor-textarea:focus {
-  border-color: var(--vscode-focusBorder);
-}
-
-.query-editor-textarea.has-highlight {
-  color: transparent;
-  background: var(--vscode-input-background);
-}
-
-/* SQL syntax tokens */
-.tk-op  { color: var(--vscode-descriptionForeground); }
-.tk-kw  { color: var(--vscode-debugTokenExpression-name, #569cd6); font-weight: 600; }
-.tk-str { color: var(--vscode-debugTokenExpression-string, #ce9178); }
-.tk-num { color: var(--vscode-debugTokenExpression-number, #b5cea8); }
-.tk-id  { color: var(--vscode-debugTokenExpression-value, #9cdcfe); }
-.tk-cmt { color: var(--vscode-descriptionForeground); font-style: italic; }
-.tk-bool { color: var(--vscode-debugTokenExpression-boolean, #569cd6); }
-.tk-null { color: var(--vscode-descriptionForeground); }
-.tk-key  { color: var(--vscode-debugTokenExpression-name, #9cdcfe); }
+  .query-editor-wrap { flex:1; min-width:0; position:relative; font-family:var(--vscode-editor-font-family); font-size:12px; line-height:1.4; }
+  .query-editor-highlight { position:absolute; top:0; left:0; right:0; bottom:0; padding:4px 8px; white-space:pre; overflow:hidden; pointer-events:none; color:var(--vscode-input-foreground); border:1px solid transparent; border-radius:2px; }
+  .query-editor-textarea { display:block; width:100%; padding:4px 8px; font:inherit; line-height:inherit; white-space:pre; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius:2px; outline:none; resize:none; overflow-x:auto; overflow-y:hidden; caret-color:var(--vscode-input-foreground); }
+  .query-editor-textarea:focus { border-color:var(--vscode-focusBorder); }
+  .query-editor-textarea.has-highlight { color:transparent; background:var(--vscode-input-background); }
+.tk-op { color:var(--vscode-descriptionForeground); }
+.tk-kw { color:var(--vscode-debugTokenExpression-name, #569cd6); font-weight:600; }
+.tk-str { color:var(--vscode-debugTokenExpression-string, #ce9178); }
+.tk-num { color:var(--vscode-debugTokenExpression-number, #b5cea8); }
+.tk-id { color:var(--vscode-debugTokenExpression-value, #9cdcfe); }
+.tk-cmt { color:var(--vscode-descriptionForeground); font-style:italic; }
+.tk-bool { color:var(--vscode-debugTokenExpression-boolean, #569cd6); }
+.tk-null { color:var(--vscode-descriptionForeground); }
+.tk-key { color:var(--vscode-debugTokenExpression-name, #9cdcfe); }
 
 /* ---- Popups ---- */
+
+#unsaved {
+  background: var(--vscode-editorWidget-background);
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-focusBorder);
+}
 
 .popup {
   position: fixed;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: 60vw;
+  max-width: calc(100vw - 24px);
   max-height: 70vh;
   background: var(--vscode-editor-background);
   border: 1px solid var(--vscode-panel-border);
@@ -439,26 +377,6 @@ td.invalid-cell {
   padding: 12px;
 }
 
-.json-editor {
-  width: 100%;
-  min-height: 200px;
-  max-height: 50vh;
-  font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
-  padding: 8px;
-  white-space: pre;
-  tab-size: 2;
-  outline: none;
-  resize: vertical;
-}
-
-.json-editor:focus {
-  border-color: var(--vscode-focusBorder);
-}
-
 .export-form label {
   display: block;
   margin-bottom: 4px;
@@ -475,15 +393,6 @@ td.invalid-cell {
   font-size: 12px;
   color: var(--vscode-descriptionForeground);
   margin: 0 0 12px;
-}
-
-.code-preview {
-  padding: 8px;
-  font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
-  white-space: pre-wrap;
-  word-break: break-word;
-  line-height: 1.5;
 }
 
 .overlay {
@@ -526,3 +435,16 @@ td[data-type-class="boolean"] {
   min-width: 60px;
   max-width: 80px;
 }
+
+  .kafka-result .toolbar-group-pagination, .kafka-result #refreshCount,
+  .kafka-result #footerPrev, .kafka-result #footerPageInfo, .kafka-result #footerNext,
+  .kafka-query #refreshBtn, .kafka-query #footerRefreshBtn { display:none; }
+  .kafka-result th { cursor:default; }
+  @media (max-width:640px) {
+    .toolbar { align-items:flex-start; }
+    .toolbar-spacer, .toolbar-sep { display:none; }
+    .toolbar-group-search { flex:1 1 180px; }
+  }
+  @media (forced-colors:active) {
+    .toolbar-sep { background:CanvasText; }
+  }
