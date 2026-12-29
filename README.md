@@ -124,6 +124,12 @@ Right-click a connected connection, database, or schema → **Show ER Diagram**:
 - **Index hints** — warning diagnostics on `WHERE`/`ORDER BY` columns without an index
 - Cancel running queries (PG: `pg_cancel_backend`, CH: `AbortController`)
 
+### On-demand database adapters
+
+PostgreSQL, SQLite, Redis and ClickHouse need npm on PATH and registry access for the first install. In the Command Palette, use **Viewstor: Manage Database Adapters** to install all four before working offline or remove a single adapter after disconnecting. SQLite requires an N-API prebuild for your platform. SQL Server and Kafka keep their existing packaging. Chat automatically installs a missing adapter for the active connection.
+
+The standalone MCP server uses its own directory in `~/.viewstor/adapters`. When permitted by your connection policy, `add_connection` installs the required adapter before saving. A first connection to a previously saved database also needs registry access if its adapter is missing.
+
 ### Result Grid
 
 - Server-side pagination (50 / 100 / 500 / 1000 rows)

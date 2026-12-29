@@ -6,13 +6,7 @@ import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, Inde
 import { quoteIdentifier } from '../utils/queryHelpers';
 import { wrapError } from '../utils/errors';
 
-// Lazy-load better-sqlite3 to avoid crashing the entire extension on native load failure.
-// Top-level require of this native module runs at bundle load time, which means
-// a broken or missing prebuild prevents activate() from ever executing — no
-// commands get registered and all connections "disappear".
-function loadSqlite(): typeof BetterSqlite3 {
-  return require('better-sqlite3');
-}
+import { requireAdapter } from '../adapters/adapterManager';
 
 export class SqliteDriver implements DatabaseDriver {
   private db: BetterSqlite3.Database | undefined;
@@ -20,7 +14,7 @@ export class SqliteDriver implements DatabaseDriver {
   async connect(config: ConnectionConfig): Promise<void> {
     const filePath = config.database || ':memory:';
     try {
-      const Database = loadSqlite();
+      const Database = requireAdapter('sqlite');
       this.db = new Database(filePath, {
         readonly: config.readonly || false,
       });
@@ -28,7 +22,7 @@ export class SqliteDriver implements DatabaseDriver {
       if (err instanceof Error && err.message.includes('NODE_MODULE_VERSION')) {
         throw new Error(
           'SQLite native module is incompatible with this runtime. '
-          + 'Reinstall Viewstor or its dependencies to restore the bundled N-API prebuild.',
+          + 'Reinstall the SQLite adapter from Manage Database Adapters.',
         );
       }
       throw err;

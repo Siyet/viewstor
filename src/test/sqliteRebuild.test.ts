@@ -16,15 +16,10 @@ function runScript(target?: string): string {
 }
 
 describe('better-sqlite3 package.json consistency', () => {
-  it('better-sqlite3 must be in dependencies (not only devDependencies)', () => {
+  it('keeps the SQLite prebuild available in development and out of the VSIX', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    expect(pkg.dependencies).toHaveProperty('better-sqlite3');
-    expect(pkg.dependencies['better-sqlite3']).toMatch(/^\^13\./);
-  });
-
-  it('better-sqlite3 must NOT appear in devDependencies (avoids version mismatch in VSIX)', () => {
-    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    expect(pkg.devDependencies).not.toHaveProperty('better-sqlite3');
+    expect(pkg.devDependencies['better-sqlite3']).toMatch(/^\^13\./);
+    expect(pkg.dependencies).not.toHaveProperty('better-sqlite3');
   });
 
   it('ships the N-API prebuild for the current platform and architecture', () => {

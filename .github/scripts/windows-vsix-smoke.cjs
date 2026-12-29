@@ -45,6 +45,13 @@ const expectedVersion = process.env.VSCODE_EXPECT_VERSION || '1.147.0';
     });
     assert.equal(install.status, 0, `VSIX installation failed: ${install.error || install.status}`);
 
+    const adapterDir = path.join(userData, 'User', 'globalStorage', 'siyet.viewstor', 'adapters', 'sqlite-13.2.0');
+    mkdirSync(adapterDir, { recursive: true });
+    const provision = spawnSync('npm.cmd', [
+      'install', '--prefix', '.', '--ignore-scripts', '--no-audit', '--no-fund', 'better-sqlite3@13.2.0',
+    ], { cwd: adapterDir, shell: true, stdio: 'inherit', timeout: 120000 });
+    assert.equal(provision.status, 0, 'SQLite pre-provisioning failed');
+
     const harness = path.join(work, 'harness');
     mkdirSync(harness, { recursive: true });
     copyFileSync(path.join(__dirname, 'windows-vsix-runner.cjs'), path.join(harness, 'runner.cjs'));
@@ -66,6 +73,7 @@ const expectedVersion = process.env.VSCODE_EXPECT_VERSION || '1.147.0';
         ...process.env,
         HOME: work,
         VIEWSTOR_PRODUCTION_NATIVE_EVIDENCE: evidenceFile,
+        VIEWSTOR_SQLITE_ADAPTER: adapterDir,
       },
       launchArgs: [`--user-data-dir=${userData}`, `--extensions-dir=${extensions}`],
     });

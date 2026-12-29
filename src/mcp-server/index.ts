@@ -16,6 +16,11 @@ import { anonymizeRows, scrubErrorMessage } from '../mcp/anonymizer';
 import { wrapError } from '../utils/errors';
 import { formatTableData, formatTableInfo, flattenSchema } from '../mcp/mcpFormatters';
 
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { setAdapterDir } from '../adapters/adapterManager';
+
+setAdapterDir(path.join(os.homedir(), '.viewstor', 'adapters'));
 const store = new ConnectionStore();
 
 const server = new Server(

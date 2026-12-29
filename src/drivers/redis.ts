@@ -1,4 +1,5 @@
-import Redis from 'ioredis';
+import { requireAdapter } from '../adapters/adapterManager';
+import type Redis from 'ioredis';
 import { DatabaseDriver } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -9,7 +10,8 @@ export class RedisDriver implements DatabaseDriver {
   private client: Redis | undefined;
 
   async connect(config: ConnectionConfig): Promise<void> {
-    this.client = new Redis({
+    const RedisClient = requireAdapter('redis');
+    this.client = new RedisClient({
       host: config.host,
       port: config.port,
       password: config.password,

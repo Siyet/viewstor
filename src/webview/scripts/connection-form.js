@@ -55,7 +55,13 @@
     paletteEl: $('colorPalette'),
   });
 
+  const installButton = $('downloadAdapter');
+  installButton.addEventListener('click', () => {
+    installButton.disabled = true;
+    vscode.postMessage({ type: 'installAdapter', databaseType: dbType.value });
+  });
   function updateFieldVisibility() {
+    vscode.postMessage({ type: 'adapterStatus', databaseType: dbType.value });
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
     const isKafka = dbType.value === 'kafka';
@@ -87,18 +93,25 @@
   proxyType.addEventListener('change', updateProxyVisibility);
   sshHop2Enabled.addEventListener('change', updateProxyVisibility);
 
+  let testId = 0;
   let portManuallyChanged = false;
-  dbType.addEventListener('change', function () {
+  function refreshConnectionFields() {
+    testId++;
+    testResult.className = 'test-result hidden';
+    btnSave.disabled = btnTest.disabled = true;
     updateFieldVisibility();
+  }
+
+  dbType.addEventListener('change', function () {
+    refreshConnectionFields();
     if (!portManuallyChanged) {
       port.value = String(defaultPorts[dbType.value] ?? '');
     }
-    testResult.className = 'test-result hidden';
   });
 
   port.addEventListener('input', function () { portManuallyChanged = true; });
 
-  updateFieldVisibility();
+  customElements.whenDefined('vscode-single-select').then(() => dbType.updateComplete).then(updateFieldVisibility);
 
   // Databases chips
   const databases = $('databases');
@@ -339,7 +352,7 @@
     btnTest.disabled = true;
     testResult.textContent = 'Testing connection...';
     testResult.className = 'test-result testing';
-    vscode.postMessage({ type: 'testConnection', config: getFormData() });
+    vscode.postMessage({ type: 'testConnection', testId: ++testId, config: getFormData() });
   });
 
   btnCancel.addEventListener('click', function () {
@@ -349,7 +362,16 @@
   window.addEventListener('message', function (event) {
     const message = event.data;
     switch (message.type) {
+      case 'adapterStatus':
+        if (message.databaseType !== dbType.value) break;
+        $('adapterStep').hidden = !message.missing;
+        $('connectionSettings').hidden = !!message.missing;
+        btnSave.disabled = btnTest.disabled = !!message.missing;
+        installButton.disabled = false;
+        if (message.missing) installButton.textContent = 'Download ' + message.missing + ' adapter';
+        break;
       case 'testResult':
+        if (message.testId !== testId) break;
         btnTest.disabled = false;
         testResult.textContent = message.message || '';
         if (message.status === 'success') testResult.className = 'test-result success';
@@ -406,12 +428,12 @@
             $('proxyUsername').value = c.proxy.proxyUsername || '';
             $('proxyPassword').value = c.proxy.proxyPassword || '';
           }
-          updateFieldVisibility();
         } else {
           const defaults = message.defaults || {};
           if (defaults.folderId) folderId.value = defaults.folderId;
           if (defaults.readonly) readonlyMode.checked = true;
         }
+        refreshConnectionFields();
         break;
 
       case 'databaseList':

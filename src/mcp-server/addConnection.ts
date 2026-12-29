@@ -1,3 +1,4 @@
+import { isAdapterInstalled, installAdapter } from '../adapters/adapterManager';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -55,7 +56,7 @@ export interface AddConnectionAuditEntry {
   timestamp: string;
   tool: 'add_connection';
   mode: AddConnectionMode;
-  outcome: 'disabled' | 'rejected' | 'resolved' | 'persist_failed';
+  outcome: 'disabled' | 'rejected' | 'resolved' | 'adapter_install_failed' | 'persist_failed';
   config?: ReturnType<typeof connectionConfigForAudit>;
 }
 
@@ -165,6 +166,18 @@ export async function handleAddConnection(store: ConnectionStore, args: unknown)
   // Write the resolved, secret-free record before persisting the connection. If the
   // audit log is unavailable, fail the call instead of creating an unaudited handle.
   await appendAddConnectionAudit({ ...auditBase, outcome: 'resolved', config: auditConfig });
+  const needsAdapter = !isAdapterInstalled(config.type);
+  if (needsAdapter) {
+    try {
+      await installAdapter(config.type);
+    } catch (err) {
+      await appendAddConnectionAudit({ ...auditBase, outcome: 'adapter_install_failed', config: auditConfig });
+      return {
+        ...jsonResponse({ error: 'adapter_install_failed', type: config.type, reason: String(err) }),
+        isError: true,
+      };
+    }
+  }
   try {
     await store.add(config);
   } catch (err) {
@@ -187,6 +200,7 @@ export async function handleAddConnection(store: ConnectionStore, args: unknown)
     message: mode === 'restricted'
       ? 'Connection added (restricted mode: read-only, project-scoped)'
       : 'Connection added',
+    ...(needsAdapter ? { installed: [config.type] } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   });
 }

@@ -9,6 +9,7 @@ import {
   toolDefinitionsForMode,
   type ToolDef,
 } from '../mcp-server/addConnection';
+import { setAdapterDir } from '../adapters/adapterManager';
 import { handleBuildChart, handleExecuteQuery } from '../mcp-server/queryExecutor';
 
 const TEST_DIR = path.join(os.tmpdir(), `viewstor-add-conn-test-${process.pid}-${Date.now()}`);
@@ -316,6 +317,20 @@ describe('add_connection modes', () => {
     expect(response.isError).toBe(true);
     expect(payload(response).error).toContain('Connection is read-only');
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('reports adapter installation failure without persisting a connection', async () => {
+    writeUserConfig({ connections: [], settings: { allowAddConnection: 'restricted' } });
+    const store = await loadStore();
+    setAdapterDir(USER_CONFIG_FILE); // A file cannot serve as the installation directory.
+    try {
+      const response = await handleAddConnection(store, input());
+      expect(payload(response)).toMatchObject({ error: 'adapter_install_failed', type: 'sqlite', reason: expect.any(String) });
+      expect(fs.existsSync(PROJECT_CONFIG_FILE)).toBe(false);
+      expect(auditEntries().at(-1).outcome).toBe('adapter_install_failed');
+    } finally {
+      setAdapterDir(undefined);
+    }
   });
 
   it('audits malformed calls without creating a connection', async () => {

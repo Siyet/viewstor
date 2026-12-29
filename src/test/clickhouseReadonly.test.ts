@@ -11,7 +11,7 @@ const { createClientMock, client } = vi.hoisted(() => {
   return { createClientMock: vi.fn(() => client), client };
 });
 
-vi.mock('@clickhouse/client', () => ({ createClient: createClientMock }));
+vi.mock('../adapters/adapterManager', () => ({ requireAdapter: () => ({ createClient: createClientMock }) }));
 
 import { ClickHouseDriver } from '../drivers/clickhouse';
 

@@ -74,6 +74,9 @@ vi.mock('vscode', () => {
   };
 
   return {
+    CancellationError: class extends Error {},
+    l10n: { t: (text: string) => text },
+    window: { showInformationMessage: vi.fn() },
     EventEmitter: class {
       private listeners: Array<(...args: unknown[]) => void> = [];
       event = (listener: (...args: unknown[]) => void) => {
@@ -137,6 +140,9 @@ vi.mock('fs', () => ({
   mkdirSync: vi.fn(),
 }));
 
+import * as vscode from 'vscode';
+import * as adapterManager from '../adapters/adapterManager';
+import { connectAgentDriver } from '../mcp/queryApproval';
 import { ConnectionManager } from '../connections/connectionManager';
 import { ConnectionConfig } from '../types/connection';
 import { createDriver } from '../drivers';
@@ -518,6 +524,52 @@ describe('ConnectionManager', () => {
   // Multi-DB driver caching (getDriverForDatabase)
   // -----------------------------------------------------------------------
   describe('getDriverForDatabase', () => {
+    it('offers the missing adapter before opening a secondary database or isolated Redis driver', async () => {
+      const manager = createManager();
+      const pg = makeConfig({ id: 'cold-pg' });
+      const redis = makeConfig({ id: 'cold-redis', type: 'redis' });
+      await manager.add(pg);
+      await manager.add(redis);
+      const installed = vi.spyOn(adapterManager, 'isAdapterInstalled').mockReturnValue(false);
+      try {
+        const before = vi.mocked(createDriver).mock.calls.length;
+        await expect(manager.ensureDriver(pg.id, 'analytics')).rejects.toBeInstanceOf(vscode.CancellationError);
+        await expect(manager.getSchemaForDatabase(pg.id, 'analytics')).rejects.toBeInstanceOf(vscode.CancellationError);
+        await expect(connectAgentDriver(manager, redis, '1', '1')).rejects.toBeInstanceOf(vscode.CancellationError);
+        expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(3);
+        expect(createDriver).toHaveBeenCalledTimes(before);
+      } finally {
+        installed.mockRestore();
+      }
+    });
+
+    it('does not open a driver if disconnected while the adapter prompt is open', async () => {
+      const manager = createManager();
+      await manager.add(makeConfig({ id: 'stale' }));
+      vi.mocked(vscode.window.showInformationMessage).mockImplementationOnce(async () => {
+        await manager.disconnect('stale');
+        return 'Install';
+      });
+      const installed = vi.spyOn(adapterManager, 'isAdapterInstalled').mockReturnValueOnce(false);
+      try {
+        const before = vi.mocked(createDriver).mock.calls.length;
+        await expect(manager.ensureDriver('stale', 'analytics')).rejects.toThrow('Connection changed');
+        expect(createDriver).toHaveBeenCalledTimes(before);
+      } finally {
+        installed.mockRestore();
+      }
+    });
+
+    it('keeps the adapter in use until a secondary-only connection is disconnected', async () => {
+      const manager = createManager();
+      await manager.add(makeConfig({ id: 'secondary' }));
+      await manager.ensureDriver('secondary', 'analytics');
+      expect(manager.isAdapterInUse('postgresql')).toBe(true);
+      expect(manager.isAdapterInUse('redis')).toBe(false);
+      await manager.disconnect('secondary');
+      expect(manager.isAdapterInUse('postgresql')).toBe(false);
+    });
+
     it('returns primary driver when requesting the main database', async () => {
       const manager = createManager();
       await manager.add(makeConfig({ id: 'mdb-1', database: 'maindb' }));

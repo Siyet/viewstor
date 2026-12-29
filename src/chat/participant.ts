@@ -1,3 +1,5 @@
+import { isAdapterInstalled } from '../adapters/adapterManager';
+import { installAdapterWithProgress } from '../commands/adapterCommands';
 import * as vscode from 'vscode';
 import { classifyAgentQuery } from '../mcp/queryRisk';
 import { ConnectionManager } from '../connections/connectionManager';
@@ -36,6 +38,8 @@ export function registerChatParticipant(
     let driver = connectionManager.getDriver(connectionId);
     if (!driver) {
       try {
+        if (!isAdapterInstalled(state.config.type) && !await installAdapterWithProgress(state.config.type)) return;
+        if (!permitted()) return;
         await connectionManager.connect(connectionId);
         driver = connectionManager.getDriver(connectionId);
       } catch (err) {

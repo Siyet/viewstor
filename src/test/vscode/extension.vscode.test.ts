@@ -87,6 +87,7 @@ suite('Extension Activation', () => {
       'viewstor.visualizeResults',
       'viewstor.exportGrafana',
       'viewstor.showOnMap',
+      'viewstor.manageAdapters',
       'viewstor.openQueryFromHistory',
       // Internal commands used by webview panels
       'viewstor._noop',

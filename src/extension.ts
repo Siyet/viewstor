@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerAdapterCommands } from './commands/adapterCommands';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -41,6 +42,7 @@ export async function activate(context: vscode.ExtensionContext) {
   try {
     dbg('activate', 'starting activation');
     connectionManager = new ConnectionManager(context);
+    registerAdapterCommands(context, connectionManager);
 
     // Only an explicitly user-scoped VS Code value is synchronized. Defaults and
     // workspace settings must not overwrite the user-owned standalone MCP policy.

@@ -1,3 +1,4 @@
+import { installAdapter, isAdapterInstalled } from '../adapters/adapterManager';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -159,6 +160,12 @@ export class ConnectionStore {
     if (!config) throw new Error(`Connection "${id}" not found`);
 
     const generation = this.generation;
+    if (!isAdapterInstalled(config.type)) {
+      await installAdapter(config.type);
+      if (generation !== this.generation || this.connections.get(id) !== config) {
+        throw new Error('Connection changed while installing adapter.');
+      }
+    }
     const driver = createDriver(config.type);
     await driver.connect(config);
     if (generation !== this.generation || this.connections.get(id) !== config) {
@@ -203,6 +210,12 @@ export class ConnectionStore {
     if (inflight) return inflight;
 
     const promise = (async () => {
+      if (!isAdapterInstalled(config.type)) {
+        await installAdapter(config.type);
+        if (generation !== this.generation || this.connections.get(id) !== config) {
+          throw new Error('Connection changed while installing adapter.');
+        }
+      }
       const driver = createDriver(config.type);
       await driver.connect({ ...config, database });
       if (generation !== this.generation || this.connections.get(id) !== config) {

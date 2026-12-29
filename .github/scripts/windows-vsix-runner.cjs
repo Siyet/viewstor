@@ -1,5 +1,5 @@
 const { createHash } = require('node:crypto');
-const { readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
 
@@ -35,14 +35,17 @@ async function run() {
       throw new Error(`Unexpected production SQLite result: ${JSON.stringify(result)}`);
     }
 
+    if (existsSync(path.join(extension.extensionPath, 'node_modules', 'better-sqlite3'))) {
+      throw new Error('SQLite was unexpectedly included in the VSIX');
+    }
     const nativeBinary = path.join(
-      extension.extensionPath,
+      process.env.VIEWSTOR_SQLITE_ADAPTER,
       'node_modules',
       'better-sqlite3',
       'prebuilds',
       `${process.platform}-${process.arch}.node`,
     );
-    const { version } = require(path.join(extension.extensionPath, 'node_modules', 'better-sqlite3', 'package.json'));
+    const { version } = require(path.join(process.env.VIEWSTOR_SQLITE_ADAPTER, 'node_modules', 'better-sqlite3', 'package.json'));
     writeFileSync(process.env.VIEWSTOR_PRODUCTION_NATIVE_EVIDENCE, `${JSON.stringify({
       type: 'production-vsix-native-smoke',
       extensionId: extension.id,

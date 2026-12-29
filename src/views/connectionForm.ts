@@ -1,3 +1,6 @@
+import { isAdapterInstalled } from '../adapters/adapterManager';
+import { isAdapterType, adapters } from '../adapters/adapterRegistry';
+import { installAdapterWithProgress } from '../commands/adapterCommands';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConnectionConfig, DatabaseType, DEFAULT_PORTS, isKafkaSaslMechanism } from '../types/connection';
@@ -64,11 +67,23 @@ export class ConnectionFormPanel {
     this.panel.webview.onDidReceiveMessage(
       async (message) => {
         switch (message.type) {
+          case 'adapterStatus':
+          case 'installAdapter': {
+            const type = message.databaseType;
+            if (isAdapterType(type) && message.type === 'installAdapter' && !isAdapterInstalled(type)) {
+              await installAdapterWithProgress(type);
+            }
+            this.panel?.webview.postMessage({
+              type: 'adapterStatus', databaseType: type,
+              missing: isAdapterType(type) && !isAdapterInstalled(type) ? adapters[type].packageName : undefined,
+            });
+            break;
+          }
           case 'save':
             await this.handleSave(message.config);
             break;
           case 'testConnection':
-            await this.handleTest(message.config);
+            await this.handleTest(message.config, message.testId);
             break;
           case 'fetchDatabases':
             await this.handleFetchDatabases(message.config);
@@ -103,24 +118,20 @@ export class ConnectionFormPanel {
     this.panel?.dispose();
   }
 
-  private async handleTest(data: Record<string, string>) {
+  private async handleTest(data: Record<string, string>, testId: number) {
     const config = this.parseFormData(data);
-    this.panel?.webview.postMessage({ type: 'testResult', status: 'testing' });
+    const panel = this.panel;
 
+    let success = false;
+    let message: string;
     try {
-      const success = await this.connectionManager.testConnection(config);
-      this.panel?.webview.postMessage({
-        type: 'testResult',
-        status: success ? 'success' : 'failure',
-        message: success ? vscode.l10n.t('Connection successful!') : vscode.l10n.t('Connection failed.'),
-      });
+      success = await this.connectionManager.testConnection(config);
+      message = success ? vscode.l10n.t('Connection successful!') : vscode.l10n.t('Connection failed.');
     } catch (err) {
-      this.panel?.webview.postMessage({
-        type: 'testResult',
-        status: 'failure',
-        message: wrapError(err),
-      });
+      message = wrapError(err);
     }
+    if (panel !== this.panel) return;
+    panel?.webview.postMessage({ type: 'testResult', testId, status: success ? 'success' : 'failure', message });
   }
 
   private async handleFetchDatabases(data: Record<string, string>) {
@@ -261,6 +272,10 @@ export class ConnectionFormPanel {
       </vscode-single-select>
     </div>
 
+    <div id="adapterStep" hidden>
+      <vscode-button id="downloadAdapter">Download adapter</vscode-button>
+    </div>
+    <div id="connectionSettings">
     <div class="form-row" id="hostPortRow">
       <div class="form-group flex-grow">
         <label for="host">Host</label>
@@ -518,6 +533,7 @@ export class ConnectionFormPanel {
       </div>
     </vscode-collapsible>
 
+    </div>
     <div id="testResult" class="test-result hidden"></div>
 
     <div class="button-row">

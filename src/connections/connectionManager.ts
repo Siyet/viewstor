@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { DEFAULT_AGENT_WRITE_APPROVAL, resolveAgentWriteApproval } from '../mcp/queryRisk';
 import * as fs from 'fs';
+import { ensureAdapterInstalled } from '../commands/adapterCommands';
+import { isAdapterInstalled } from '../adapters/adapterManager';
 import * as path from 'path';
 import * as os from 'os';
 import { ConnectionConfig, ConnectionState, ConnectionFolder, ProxyConfig, SshHop, DEFAULT_PORTS, StandaloneMcpSettings, AgentAccessMode } from '../types/connection';
@@ -461,6 +463,17 @@ export class ConnectionManager {
     return this.connections.get(id);
   }
 
+  isAdapterInUse(type: ConnectionConfig['type']): boolean {
+    for (const { config, connected } of this.connections.values()) {
+      if (config.type !== type) continue;
+      if (connected || this.primaryDriverLocks.has(config.id)) return true;
+      const prefix = config.id + ':';
+      for (const key of this.dbDrivers.keys()) if (key.startsWith(prefix)) return true;
+      for (const key of this.dbDriverLocks.keys()) if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
   getDriver(id: string): DatabaseDriver | undefined {
     return this.drivers.get(id);
   }
@@ -536,6 +549,7 @@ export class ConnectionManager {
       await driver.disconnect().catch(() => {});
     }
 
+    if (!isAdapterInstalled(state.config.type)) await ensureAdapterInstalled(this, state.config);
     const tempConfig = { ...state.config, database };
     driver = createDriver(tempConfig.type);
     await driver.connect(tempConfig);
@@ -575,6 +589,7 @@ export class ConnectionManager {
       throw new Error(`Connection ${id} not found`);
     }
 
+    if (!isAdapterInstalled(state.config.type)) await ensureAdapterInstalled(this, state.config);
     const driver = createDriver(state.config.type);
     await driver.connect(state.config);
     if (this.connections.get(id) !== state) {
@@ -616,6 +631,7 @@ export class ConnectionManager {
     if (!state) throw new Error('Connection not found');
 
     // Create a temporary driver connected to the target database
+    if (!isAdapterInstalled(state.config.type)) await ensureAdapterInstalled(this, state.config);
     const tempConfig = { ...state.config, database };
     const driver = createDriver(tempConfig.type);
     try {

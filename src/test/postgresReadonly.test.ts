@@ -9,10 +9,10 @@ const { clientConstructor } = vi.hoisted(() => {
   return { clientConstructor: vi.fn(function () { return client; }), client };
 });
 
-vi.mock('pg', () => ({
+vi.mock('../adapters/adapterManager', () => ({ requireAdapter: () => ({
   Client: clientConstructor,
   types: { setTypeParser: vi.fn() },
-}));
+}) }));
 
 import { PostgresDriver } from '../drivers/postgres';
 

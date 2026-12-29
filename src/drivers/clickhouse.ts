@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createClient, type ClickHouseClient } from '@clickhouse/client';
+import { requireAdapter } from '../adapters/adapterManager';
+import type { ClickHouseClient } from '@clickhouse/client';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -17,7 +18,7 @@ export class ClickHouseDriver implements DatabaseDriver {
     this.isReadonly = config.readonly === true;
     const protocol = config.ssl ? 'https' : 'http';
     this.database = config.database;
-    this.client = createClient({
+    this.client = requireAdapter('clickhouse').createClient({
       host: `${protocol}://${config.host}:${config.port}`,
       username: config.username || 'default',
       password: config.password || '',

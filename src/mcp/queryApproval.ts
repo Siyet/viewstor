@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { isAdapterInstalled } from '../adapters/adapterManager';
+import { ensureAdapterInstalled } from '../commands/adapterCommands';
 import type { ConnectionManager } from '../connections/connectionManager';
 import { createDriver } from '../drivers';
 import { parseBrokerList } from '../drivers/kafka';
@@ -104,6 +106,7 @@ export async function connectAgentDriver(
 
   // A Redis connection used by another editor can change its selected database.
   // Use a connection scoped to the database shown for this approval.
+  if (!isAdapterInstalled(config.type)) await ensureAdapterInstalled(cm, config);
   const driver = createDriver(config.type);
   const close = () => driver.disconnect().catch(() => {});
   try {
