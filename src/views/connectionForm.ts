@@ -8,11 +8,32 @@ import { parseAgentAccess } from '../mcp/agentAccess';
 import { ConnectionManager } from '../connections/connectionManager';
 import { parseAgentWriteApproval } from '../mcp/queryRisk';
 import { createDriver } from '../drivers';
-import { wrapError } from '../utils/errors';
 
 export interface ConnectionFormDefaults {
   folderId?: string;
   readonly?: boolean;
+}
+
+// Driver messages can contain credentials or a connection URI. Send only known diagnostics to the form.
+function connectionFailure(error: unknown): string {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const errors = [error, cause, ...(error instanceof AggregateError ? error.errors : [])]
+    .filter((err): err is Error => err instanceof Error);
+  // Prefer structured codes over words in the error text, which can include database names.
+  const codes = errors.map(err => 'code' in err && typeof err.code === 'string' ? err.code : '');
+  for (const text of [...codes, ...errors.map(err => err.message)]) {
+    if (/\bECONNREFUSED\b/.test(text)) return vscode.l10n.t('Connection refused. Check the host and port.');
+    if (/\b(?:ENOTFOUND|EAI_AGAIN)\b/.test(text)) return vscode.l10n.t('Host not found. Check the host name.');
+    if (/\b(?:ETIMEDOUT|ETIMEOUT|timed out|timeout)\b/i.test(text)) return vscode.l10n.t('Connection timed out. Check the network and port.');
+    if (/\b(?:28P01|28000|ELOGIN|ER_ACCESS_DENIED_ERROR|WRONGPASS|NOAUTH|authentication (?:methods )?failed|SASL: .*client password must be)\b/i.test(text)) {
+      return vscode.l10n.t('Authentication failed. Check your credentials.');
+    }
+    if (/\b(?:3D000|ER_BAD_DB_ERROR)\b/.test(text)) return vscode.l10n.t('Database not found. Check the database name.');
+    if (/\b(?:TLS|SSL|certificate)\b/i.test(text)) return vscode.l10n.t('Check the TLS settings and certificate.');
+    if (/SQLITE_CANTOPEN|cannot open database/i.test(text)) return vscode.l10n.t('Check the database file path and permissions.');
+    if (text.startsWith('Missing database adapter:')) return vscode.l10n.t('Install the database adapter first.');
+  }
+  return vscode.l10n.t('The connection test failed. Check the driver settings.');
 }
 
 export class ConnectionFormPanel {
@@ -126,9 +147,9 @@ export class ConnectionFormPanel {
     let message: string;
     try {
       success = await this.connectionManager.testConnection(config);
-      message = success ? vscode.l10n.t('Connection successful!') : vscode.l10n.t('Connection failed.');
+      message = success ? vscode.l10n.t('Connection successful!') : vscode.l10n.t('The server did not pass the connection check.');
     } catch (err) {
-      message = wrapError(err);
+      message = connectionFailure(err);
     }
     if (panel !== this.panel) return;
     panel?.webview.postMessage({ type: 'testResult', testId, status: success ? 'success' : 'failure', message });
@@ -177,7 +198,7 @@ export class ConnectionFormPanel {
       name: data.name,
       type: data.type as DatabaseType,
       host: data.host || 'localhost',
-      port: parseInt(data.port, 10) || DEFAULT_PORTS[data.type as DatabaseType],
+      port: Number(data.port || DEFAULT_PORTS[data.type as DatabaseType]),
       username: data.username || undefined,
       password: data.password || undefined,
       database: kafka ? undefined : data.database || undefined,
@@ -295,7 +316,7 @@ export class ConnectionFormPanel {
       </div>
       <div class="form-group port-field">
         <label for="port">Port</label>
-        <vscode-textfield id="port" type="number" value="${c?.port || DEFAULT_PORTS[c?.type || 'postgresql']}"></vscode-textfield>
+        <vscode-textfield id="port" type="number" data-error="${esc(vscode.l10n.t('Port must be an integer from 1 to 65535.'))}" value="${c?.port || DEFAULT_PORTS[c?.type || 'postgresql']}"></vscode-textfield>
       </div>
     </div>
 

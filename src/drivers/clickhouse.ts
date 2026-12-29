@@ -34,7 +34,8 @@ export class ClickHouseDriver implements DatabaseDriver {
 
   async ping(): Promise<boolean> {
     const res = await this.client!.ping();
-    return res.success;
+    if (!res.success) throw res.error;
+    return true;
   }
 
   async cancelQuery(): Promise<void> {

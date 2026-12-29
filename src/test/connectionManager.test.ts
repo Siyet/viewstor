@@ -684,15 +684,24 @@ describe('ConnectionManager', () => {
       expect(createDriver).toHaveBeenCalledWith('postgresql');
     });
 
-    it('returns false when connect throws', async () => {
-      const failDriver = createFreshMockDriver();
-      (failDriver.connect as Mock).mockRejectedValueOnce(new Error('ECONNREFUSED'));
-      (createDriver as Mock).mockReturnValueOnce(failDriver);
+    it.each(['connect', 'ping'] as const)('preserves the %s error if cleanup also fails', async stage => {
+      const driver = createFreshMockDriver();
+      const failure = new Error('ECONNREFUSED');
+      (driver[stage] as Mock).mockRejectedValueOnce(failure);
+      (driver.disconnect as Mock).mockRejectedValueOnce(new Error('cleanup failed'));
+      (createDriver as Mock).mockReturnValueOnce(driver);
 
-      const manager = createManager();
-      const result = await manager.testConnection(makeConfig());
+      await expect(createManager().testConnection(makeConfig())).rejects.toBe(failure);
+      expect(driver.disconnect).toHaveBeenCalledOnce();
+    });
 
-      expect(result).toBe(false);
+    it('disconnects after an unsuccessful ping', async () => {
+      const driver = createFreshMockDriver();
+      (driver.ping as Mock).mockResolvedValueOnce(false);
+      (createDriver as Mock).mockReturnValueOnce(driver);
+
+      await expect(createManager().testConnection(makeConfig())).resolves.toBe(false);
+      expect(driver.disconnect).toHaveBeenCalledOnce();
     });
 
     it('disconnects driver after successful test', async () => {

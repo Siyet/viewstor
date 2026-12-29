@@ -647,14 +647,17 @@ export class ConnectionManager {
 
   async testConnection(config: ConnectionConfig): Promise<boolean> {
     const driver = createDriver(config.type);
+    let result: boolean;
     try {
       await driver.connect(config);
-      const result = await driver.ping();
-      await driver.disconnect();
-      return result;
-    } catch {
-      return false;
+      result = await driver.ping();
+    } catch (error) {
+      // A partially opened connection may need cleanup. Preserve the original failure.
+      await driver.disconnect().catch(() => {});
+      throw error;
     }
+    await driver.disconnect();
+    return result;
   }
 
   async setConnectionColor(id: string, color: string | undefined): Promise<void> {

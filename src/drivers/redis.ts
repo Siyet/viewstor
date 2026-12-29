@@ -11,7 +11,7 @@ export class RedisDriver implements DatabaseDriver {
 
   async connect(config: ConnectionConfig): Promise<void> {
     const RedisClient = requireAdapter('redis');
-    this.client = new RedisClient({
+    const client = new RedisClient({
       host: config.host,
       port: config.port,
       password: config.password,
@@ -20,7 +20,19 @@ export class RedisDriver implements DatabaseDriver {
       connectTimeout: 10000,
       lazyConnect: true,
     });
-    await this.client.connect();
+    // ioredis emits the cause before rejecting connect() with a generic close error.
+    let cause: Error | undefined;
+    const remember = (error: Error) => { cause = error; };
+    client.once('error', remember);
+    try {
+      await client.connect();
+    } catch (error) {
+      client.disconnect();
+      throw cause ?? error;
+    } finally {
+      client.off('error', remember);
+    }
+    this.client = client;
   }
 
   async disconnect(): Promise<void> {

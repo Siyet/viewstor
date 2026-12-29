@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { GenericContainer, StartedTestContainer } from 'testcontainers';
 import { RedisDriver } from '../../drivers/redis';
 import { ConnectionConfig } from '../../types/connection';
@@ -41,6 +42,22 @@ describeIf(isDockerAvailable)('Redis Driver E2E', () => {
   });
 
   // --- Connection & basic commands ---
+
+  it('preserves the cause of a refused connection', async () => {
+    const server = createServer();
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP port');
+
+    const probe = new RedisDriver();
+    try {
+      await expect(probe.connect({ ...config, host: address.address, port: address.port }))
+        .rejects.toMatchObject({ code: 'ECONNREFUSED' });
+    } finally {
+      await probe.disconnect();
+    }
+  });
 
   it('ping returns true', async () => {
     expect(await driver.ping()).toBe(true);

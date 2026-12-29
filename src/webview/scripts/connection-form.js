@@ -349,7 +349,10 @@
     } else {
       if (!valueOf(host).trim()) { showError(host, 'Host is required'); valid = false; }
       const portNum = Number(valueOf(port));
-      if (!valueOf(port) || isNaN(portNum) || portNum <= 0) { showError(port, 'Port must be a positive number'); valid = false; }
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        showError(port, port.dataset.error);
+        valid = false;
+      }
     }
     return valid;
   }
