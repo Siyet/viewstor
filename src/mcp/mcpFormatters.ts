@@ -42,6 +42,7 @@ export function formatTableData(result: QueryResult): TableDataPayload {
 }
 
 export interface TableInfoPayload {
+  kafka?: TableInfo['kafka'];
   name: string;
   schema?: string;
   columns: {
@@ -57,6 +58,7 @@ export function formatTableInfo(info: TableInfo): TableInfoPayload {
   return {
     name: info.name,
     schema: info.schema,
+    ...(info.kafka && { kafka: info.kafka }),
     columns: info.columns.map(c => ({
       name: c.name,
       type: c.dataType,

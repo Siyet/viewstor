@@ -321,7 +321,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
           let querySchema: string | undefined;
           let queryPkColumns: string[] | undefined;
           let queryColumnInfo: Array<{ name: string; nullable: boolean; defaultValue?: string }> | undefined;
-          const tables = parseTablesFromQuery(finalQuery);
+          const tables = type === 'kafka' ? [] : parseTablesFromQuery(finalQuery);
           dbg('queryResult', 'tables:', tables, 'readonly:', readonly);
           if (tables.length === 1 && !readonly) {
             queryTableName = tables[0].table;

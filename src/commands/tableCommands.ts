@@ -41,7 +41,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
             { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Connecting...') },
             () => connectionManager.ensureDriver(item.connectionId!, item.databaseName),
           );
-        const tableInfo = await driver.getTableInfo(item.schemaObject.name, item.schemaObject.schema);
+        const tableInfo = await driver.getTableInfo(item.schemaObject.name, item.schemaObject.schema, { columnsOnly: true });
         const pkColumns = tableInfo.columns.filter(c => c.isPrimaryKey).map(c => c.name);
 
         let totalRowCount: number | undefined;
@@ -436,7 +436,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const pageSize = 100;
 
       try {
-        const tableInfo = await driver.getTableInfo(tableName, schema);
+        const tableInfo = await driver.getTableInfo(tableName, schema, { columnsOnly: true });
         if (!allowed()) return;
         const pkColumns = tableInfo.columns.filter(c => c.isPrimaryKey).map(c => c.name);
 

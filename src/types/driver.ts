@@ -11,7 +11,7 @@ export interface DatabaseDriver {
   ping(): Promise<boolean>;
   execute(query: string): Promise<QueryResult>;
   getSchema(): Promise<SchemaObject[]>;
-  getTableInfo(name: string, schema?: string): Promise<TableInfo>;
+  getTableInfo(name: string, schema?: string, options?: { columnsOnly?: boolean }): Promise<TableInfo>;
   getTableData(name: string, schema?: string, limit?: number, offset?: number, orderBy?: SortColumn[]): Promise<QueryResult>;
   getTableRowCount?(name: string, schema?: string): Promise<number>;
   /** Fast approximate count from statistics (pg_class.reltuples, etc.) */
