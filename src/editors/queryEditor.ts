@@ -18,14 +18,17 @@ export class QueryEditorProvider {
     private readonly queryFileManager: QueryFileManager,
   ) {}
 
-  async openNewQuery(connectionId: string, databaseName?: string) {
+  async openNewQuery(connectionId: string, databaseName?: string, initialContent?: string) {
     const state = this.connectionManager.get(connectionId);
     if (!state) {
       throw new Error('Connection not found');
     }
 
-    const uri = await this.queryFileManager.createTempQuery(connectionId, databaseName);
+    const uri = initialContent === undefined
+      ? await this.queryFileManager.createTempQuery(connectionId, databaseName)
+      : await this.queryFileManager.createTempQuery(connectionId, databaseName, initialContent);
     connectionMap.set(uri.toString(), { connectionId, databaseName });
+    return uri;
   }
 
   getConnectionIdFromUri(uri: vscode.Uri): string | undefined {

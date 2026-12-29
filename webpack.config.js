@@ -32,19 +32,14 @@ module.exports = (_env, argv) => {
       ssh2: 'commonjs ssh2',
       'cpu-features': 'commonjs cpu-features',
       'better-sqlite3': 'commonjs better-sqlite3',
+      mssql: 'commonjs mssql',
+      'mongodb': 'commonjs mongodb',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
       // `pg` lazily references `pg-native` only when the caller opts in via `pg.native`.
       // We never do — ignore the module so webpack stops warning about the missing peer.
       new webpack.IgnorePlugin({ resourceRegExp: /^pg-native$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^mongodb-client-encryption$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^@mongodb-js\/zstd$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^@aws-sdk/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^gcp-metadata$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^snappy$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^kerberos$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^aws4$/ }),
       new CopyPlugin({
         patterns: [
           { from: 'src/webview/styles', to: 'styles' },
@@ -73,19 +68,36 @@ module.exports = (_env, argv) => {
       ssh2: 'commonjs ssh2',
       'cpu-features': 'commonjs cpu-features',
       'better-sqlite3': 'commonjs better-sqlite3',
+      mssql: 'commonjs mssql',
+      'mongodb': 'commonjs mongodb',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
       new webpack.IgnorePlugin({ resourceRegExp: /^pg-native$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^mongodb-client-encryption$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^@mongodb-js\/zstd$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^@aws-sdk/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^gcp-metadata$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^snappy$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^kerberos$/ }),
-      new webpack.IgnorePlugin({ resourceRegExp: /^aws4$/ }),
       new webpack.BannerPlugin({ banner: '#!/usr/bin/env node', raw: true }),
     ],
+  },
+  // CodeMirror SQL editor — bundled for webview (runs in browser, not Node)
+  {
+    target: 'web',
+    resolve: { extensions: ['.ts', '.js'] },
+    module: {
+      rules: [{
+        test: /\.ts$/,
+        exclude: /node_modules/,
+        use: {
+          loader: 'ts-loader',
+          options: { configFile: path.resolve(__dirname, 'src/webview/sql-editor/tsconfig.json') },
+        },
+      }],
+    },
+    entry: './src/webview/sql-editor/index.ts',
+    output: {
+      path: path.resolve(__dirname, 'dist/scripts'),
+      filename: 'sql-editor.js',
+      library: { name: 'ViewstorSqlEditor', type: 'window' },
+    },
+    devtool: isDev ? 'source-map' : false,
   },
 ];
 };

@@ -1,4 +1,4 @@
-import { MongoClient, Db, type Document } from 'mongodb';
+import type { MongoClient, Db, Document, MongoClientOptions } from 'mongodb';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
@@ -10,10 +10,12 @@ const SAMPLE_SIZE = 100;
 export class MongoDriver implements DatabaseDriver {
   private client: MongoClient | undefined;
   private db: Db | undefined;
+  private readonlyMode = false;
+  private active?: AbortController;
 
   async connect(config: ConnectionConfig): Promise<void> {
     const authSource = config.options?.authSource || 'admin';
-    const opts: Record<string, unknown> = {
+    const opts: MongoClientOptions = {
       connectTimeoutMS: 10000,
       serverSelectionTimeoutMS: 10000,
     };
@@ -27,17 +29,32 @@ export class MongoDriver implements DatabaseDriver {
 
     const host = config.host || 'localhost';
     const port = config.port || 27017;
-    const uri = config.options?.connectionString || `mongodb://${host}:${port}`;
+    if (config.options?.replicaSet) opts.replicaSet = config.options.replicaSet;
+    if (config.options?.connectionString) throw new Error('Use the MongoDB host, port and authentication settings.');
+    if (config.proxy) throw new Error('MongoDB connections do not support a proxy.');
+    const { MongoClient } = await import('mongodb');
+    const client = new MongoClient(`mongodb://${host}:${port}`, opts);
+    try {
+      await client.connect();
+      this.db = client.db(config.database || undefined);
+      this.client = client;
+      this.readonlyMode = !!config.readonly;
+    } catch (error) {
+      await client.close();
+      throw error;
+    }
+  }
 
-    this.client = new MongoClient(uri, opts);
-    await this.client.connect();
-    this.db = this.client.db(config.database || undefined);
+  async cancelQuery(): Promise<void> {
+    this.active?.abort();
   }
 
   async disconnect(): Promise<void> {
-    await this.client?.close().catch(() => {});
+    this.active?.abort();
+    const client = this.client;
     this.client = undefined;
     this.db = undefined;
+    await client?.close();
   }
 
   async ping(): Promise<boolean> {
@@ -47,8 +64,22 @@ export class MongoDriver implements DatabaseDriver {
 
   async execute(query: string): Promise<QueryResult> {
     const start = Date.now();
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.active = controller;
     try {
       const parsed = parseMongoCommand(query);
+      if (this.readonlyMode && !isMongoRead(parsed)) throw new Error('MongoDB connection is read-only.');
+      const { BSON } = await import('mongodb');
+      parsed.args = BSON.EJSON.deserialize(parsed.args, { relaxed: false }) as unknown[];
+      const { args, operation } = parsed;
+      signal.throwIfAborted();
+      if (['deleteOne', 'deleteMany', 'insertOne', 'updateOne', 'updateMany', 'createIndex'].includes(operation)) {
+        if (!isDocument(args[0])) throw new Error(operation + ' requires an explicit document argument.');
+        if (operation.startsWith('update') && !isDocument(args[1])) throw new Error('Expected an update document.');
+        const count = operation.startsWith('update') ? 2 : 1;
+        if (operation === 'createIndex' ? (args.length > 2 || (args.length === 2 && !isDocument(args[1]))) : args.length !== count) throw new Error('Unexpected arguments for ' + operation);
+      }
 
       // Admin commands
       if (parsed.collection === '_admin' && parsed.operation === 'listDatabases') {
@@ -74,28 +105,31 @@ export class MongoDriver implements DatabaseDriver {
         case 'find': {
           const filter = parsed.args[0] || {};
           const projection = parsed.args[1] || undefined;
-          let cursor = collection.find(filter as Document);
+          let cursor = collection.find(filter as Document, { signal });
           if (projection) cursor = cursor.project(projection as Document);
-          rows = (await cursor.limit(MAX_RESULT_ROWS).toArray()).map(flattenDocument);
+          rows = (await cursor.limit(MAX_RESULT_ROWS + 1).toArray()).map(flattenDocument);
           break;
         }
         case 'findOne': {
           const doc = await collection.findOne(
             (parsed.args[0] || {}) as Document,
-            parsed.args[1] ? { projection: parsed.args[1] as Document } : undefined,
+            { projection: parsed.args[1] as Document | undefined, signal },
           );
           rows = doc ? [flattenDocument(doc)] : [];
           break;
         }
         case 'aggregate': {
           const pipeline = parsed.args[0];
-          if (!Array.isArray(pipeline)) throw new Error('aggregate requires an array pipeline argument');
-          rows = (await collection.aggregate(pipeline).toArray()).map(flattenDocument);
-          if (rows.length > MAX_RESULT_ROWS) rows = rows.slice(0, MAX_RESULT_ROWS);
+          if (args.length !== 1 || !Array.isArray(pipeline)) throw new Error('aggregate requires an array pipeline argument');
+          const cursor = collection.aggregate(pipeline, { signal });
+          for await (const doc of cursor) {
+            rows.push(flattenDocument(doc));
+            if (rows.length > MAX_RESULT_ROWS) break;
+          }
           break;
         }
         case 'countDocuments': {
-          const cnt = await collection.countDocuments((parsed.args[0] || {}) as Document);
+          const cnt = await collection.countDocuments((parsed.args[0] || {}) as Document, { signal });
           rows = [{ count: cnt }];
           break;
         }
@@ -103,18 +137,20 @@ export class MongoDriver implements DatabaseDriver {
           const field = parsed.args[0];
           if (typeof field !== 'string') throw new Error('distinct requires a field name as first argument');
           const values = await collection.distinct(field, (parsed.args[1] || {}) as Document);
-          rows = values.map(v => ({ value: v }));
+          rows = values.slice(0, MAX_RESULT_ROWS + 1).map(value => flattenDocument({ value }));
           break;
         }
         case 'insertOne': {
-          const res = await collection.insertOne((parsed.args[0] || {}) as Document);
+          const res = await collection.insertOne(args[0] as Document);
           rows = [{ insertedId: String(res.insertedId), acknowledged: res.acknowledged }];
           affectedRows = res.acknowledged ? 1 : 0;
           break;
         }
         case 'insertMany': {
           const docs = parsed.args[0];
-          if (!Array.isArray(docs)) throw new Error('insertMany requires an array argument');
+          if (args.length !== 1 || !Array.isArray(docs) || !docs.length || !docs.every(isDocument)) {
+            throw new Error('insertMany requires one nonempty array of documents');
+          }
           const res = await collection.insertMany(docs as Document[]);
           rows = [{ insertedCount: res.insertedCount, acknowledged: res.acknowledged }];
           affectedRows = res.insertedCount;
@@ -122,8 +158,8 @@ export class MongoDriver implements DatabaseDriver {
         }
         case 'updateOne': {
           const res = await collection.updateOne(
-            (parsed.args[0] || {}) as Document,
-            (parsed.args[1] || {}) as Document,
+            args[0] as Document,
+            args[1] as Document,
           );
           rows = [{ matchedCount: res.matchedCount, modifiedCount: res.modifiedCount, acknowledged: res.acknowledged }];
           affectedRows = res.modifiedCount;
@@ -131,36 +167,36 @@ export class MongoDriver implements DatabaseDriver {
         }
         case 'updateMany': {
           const res = await collection.updateMany(
-            (parsed.args[0] || {}) as Document,
-            (parsed.args[1] || {}) as Document,
+            args[0] as Document,
+            args[1] as Document,
           );
           rows = [{ matchedCount: res.matchedCount, modifiedCount: res.modifiedCount, acknowledged: res.acknowledged }];
           affectedRows = res.modifiedCount;
           break;
         }
         case 'deleteOne': {
-          const res = await collection.deleteOne((parsed.args[0] || {}) as Document);
+          const res = await collection.deleteOne(args[0] as Document);
           rows = [{ deletedCount: res.deletedCount, acknowledged: res.acknowledged }];
           affectedRows = res.deletedCount;
           break;
         }
         case 'deleteMany': {
-          const res = await collection.deleteMany((parsed.args[0] || {}) as Document);
+          const res = await collection.deleteMany(args[0] as Document);
           rows = [{ deletedCount: res.deletedCount, acknowledged: res.acknowledged }];
           affectedRows = res.deletedCount;
           break;
         }
         case 'createIndex': {
           const name = await collection.createIndex(
-            (parsed.args[0] || {}) as Document,
-            (parsed.args[1] || {}) as Document,
+            args[0] as Document,
+            args[1] as Document,
           );
           rows = [{ indexName: name }];
           break;
         }
         case 'dropIndex': {
           const idxName = parsed.args[0];
-          if (typeof idxName !== 'string') throw new Error('dropIndex requires an index name');
+          if (args.length !== 1 || typeof idxName !== 'string') throw new Error('dropIndex requires an index name');
           await collection.dropIndex(idxName);
           rows = [{ status: 'OK' }];
           break;
@@ -169,13 +205,15 @@ export class MongoDriver implements DatabaseDriver {
           throw new Error(`Unsupported operation: ${parsed.operation}. Supported: find, findOne, aggregate, countDocuments, distinct, insertOne, insertMany, updateOne, updateMany, deleteOne, deleteMany, createIndex, dropIndex`);
       }
 
+      const truncated = rows.length > MAX_RESULT_ROWS;
+      if (truncated) rows.length = MAX_RESULT_ROWS;
       const columns = inferColumns(rows);
 
       return {
         columns,
         rows,
         rowCount: rows.length,
-        affectedRows,
+        affectedRows, truncated,
         executionTimeMs: Date.now() - start,
       };
     } catch (err) {
@@ -186,6 +224,8 @@ export class MongoDriver implements DatabaseDriver {
         executionTimeMs: Date.now() - start,
         error: wrapError(err),
       };
+    } finally {
+      if (this.active === controller) this.active = undefined;
     }
   }
 
@@ -228,6 +268,9 @@ export class MongoDriver implements DatabaseDriver {
     const start = Date.now();
     const collection = this.db!.collection(name);
 
+    if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error('Invalid MongoDB page');
+    }
     let cursor = collection.find();
     if (orderBy && orderBy.length > 0) {
       const sort: Record<string, 1 | -1> = {};
@@ -237,8 +280,8 @@ export class MongoDriver implements DatabaseDriver {
       cursor = cursor.sort(sort);
     }
 
-    const docs = await cursor.skip(offset).limit(limit).toArray();
-    const rows = docs.map(flattenDocument);
+    const docs = await cursor.skip(offset).limit(limit + 1).toArray();
+    const rows = docs.slice(0, limit).map(flattenDocument);
     const columns = inferColumns(rows);
     const sql = `db.${name}.find()`;
 
@@ -247,7 +290,7 @@ export class MongoDriver implements DatabaseDriver {
       rows,
       rowCount: rows.length,
       executionTimeMs: Date.now() - start,
-      query: sql,
+      query: sql, truncated: docs.length > limit,
     };
   }
 
@@ -345,7 +388,8 @@ export class MongoDriver implements DatabaseDriver {
 
     return [
       { key: 'row_count', label: 'Document count', value: toNumber(stats.count), unit: 'count' },
-      { key: 'total_size', label: 'Total size', value: toNumber(stats.size), unit: 'bytes' },
+      { key: 'total_size', label: 'Total size', value: toNumber(stats.totalSize), unit: 'bytes' },
+      { key: 'last_modified', label: 'Last modified', value: null, unit: 'date' },
       { key: 'storage_size', label: 'Storage size', value: toNumber(stats.storageSize), unit: 'bytes' },
       { key: 'avg_obj_size', label: 'Avg document size', value: toNumber(stats.avgObjSize), unit: 'bytes' },
       { key: 'index_count', label: 'Index count', value: toNumber(stats.nindexes), unit: 'count' },
@@ -355,7 +399,7 @@ export class MongoDriver implements DatabaseDriver {
 
   private async sampleFields(collectionName: string): Promise<{ name: string; dataType: string; nullable: boolean }[]> {
     const docs = await this.db!.collection(collectionName)
-      .find()
+      .find({}, { promoteValues: false })
       .limit(SAMPLE_SIZE)
       .toArray();
 
@@ -365,8 +409,7 @@ export class MongoDriver implements DatabaseDriver {
     const fieldPresence = new Map<string, number>();
 
     for (const doc of docs) {
-      const flat = flattenDocument(doc);
-      for (const [key, value] of Object.entries(flat)) {
+      for (const [key, value] of Object.entries(doc)) {
         const bsonType = inferBsonType(value);
         if (!fieldTypes.has(key)) fieldTypes.set(key, new Set());
         fieldTypes.get(key)!.add(bsonType);
@@ -398,15 +441,16 @@ export class MongoDriver implements DatabaseDriver {
 }
 
 function flattenDocument(doc: Document): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(doc)) {
+  const result: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(doc)) {
+    const value = doc[key];
     if (value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date)) {
       if (value.constructor?.name === 'ObjectId' || value._bsontype === 'ObjectId') {
         result[key] = String(value);
       } else if (value._bsontype === 'Decimal128' || value._bsontype === 'Long' || value._bsontype === 'Int32') {
-        result[key] = Number(value.toString());
+        result[key] = value.toString();
       } else if (value instanceof Buffer || value._bsontype === 'Binary') {
-        result[key] = `<Binary ${(value as Buffer).length || 0} bytes>`;
+        result[key] = `<Binary ${Buffer.isBuffer(value) ? value.length : value.length()} bytes>`;
       } else {
         result[key] = JSON.stringify(value);
       }
@@ -423,12 +467,11 @@ function flattenDocument(doc: Document): Record<string, unknown> {
 
 function inferBsonType(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string') {
-    if (/^[0-9a-f]{24}$/i.test(value)) return 'ObjectId';
-    if (/^\d{4}-\d{2}-\d{2}T/.test(value)) return 'Date';
-    return 'String';
-  }
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Int32' : 'Double';
+  if (typeof value === 'string') return 'String';
+  if (Array.isArray(value)) return 'Array';
+  if (typeof value === 'object' && '_bsontype' in value) return String(value._bsontype);
+  // The client promotes Int32, some Long values and Double to the same JS type.
+  if (typeof value === 'number') return 'Number';
   if (typeof value === 'boolean') return 'Boolean';
   if (typeof value === 'object') {
     if (value instanceof Date) return 'Date';
@@ -441,21 +484,15 @@ function inferColumns(rows: Record<string, unknown>[]): QueryColumn[] {
   if (rows.length === 0) return [];
 
   const colTypes = new Map<string, string>();
-  const colOrder: string[] = [];
 
   for (const row of rows) {
-    for (const [key, value] of Object.entries(row)) {
-      if (!colTypes.has(key)) {
-        colOrder.push(key);
-        colTypes.set(key, inferBsonType(value));
-      }
+    for (const key of Object.keys(row)) {
+      const type = colTypes.get(key);
+      if (!type || type === 'null') colTypes.set(key, inferBsonType(row[key]));
     }
   }
 
-  return colOrder.map(name => ({
-    name,
-    dataType: colTypes.get(name) || 'String',
-  }));
+  return Array.from(colTypes, ([name, dataType]) => ({ name, dataType }));
 }
 
 function detectIndexType(idx: Document): string {
@@ -467,6 +504,18 @@ function detectIndexType(idx: Document): string {
   return 'btree';
 }
 
+function isDocument(value: unknown): value is Document {
+  return !!value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+export function isMongoRead({ operation, args }: ParsedMongoCommand): boolean {
+  if (operation === 'aggregate') {
+    return Array.isArray(args[0]) && args[0].every(stage =>
+      isDocument(stage) && !Object.hasOwn(stage, '$out') && !Object.hasOwn(stage, '$merge'));
+  }
+  return ['find', 'findOne', 'distinct', 'countDocuments', 'listDatabases'].includes(operation);
+}
+
 interface ParsedMongoCommand {
   collection: string;
   operation: string;
@@ -474,14 +523,14 @@ interface ParsedMongoCommand {
 }
 
 export function parseMongoCommand(input: string): ParsedMongoCommand {
-  const trimmed = input.trim();
+  const trimmed = input.trim().replace(/;$/, '').trim();
   if (!trimmed) throw new Error('Empty command');
 
   // db.collection.operation(args) or db.collection.operation()
-  const match = trimmed.match(/^db\.([a-zA-Z0-9_$-]+)\.([a-zA-Z]+)\s*\(([\s\S]*)\)$/);
+  const match = trimmed.match(/^db\.([a-zA-Z0-9_$.-]+)\.([a-zA-Z]+)\s*\(([\s\S]*)\)$/);
   if (!match) {
     // Shorthand: just a collection name -> find all
-    if (/^[a-zA-Z0-9_$-]+$/.test(trimmed)) {
+    if (/^[a-zA-Z0-9_$.-]+$/.test(trimmed)) {
       return { collection: trimmed, operation: 'find', args: [{}] };
     }
     throw new Error(
@@ -503,27 +552,24 @@ export function parseMongoCommand(input: string): ParsedMongoCommand {
 }
 
 function parseArgs(argsStr: string): unknown[] {
-  const wrapped = '[' + argsStr + ']';
+  // Quote shell-style keys while leaving complete JSON string literals alone.
+  const normalized = argsStr.replace(/"(?:[^"\\]|\\.)*"|([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g,
+    (text, key) => key ? '"' + key + '":' : text);
   try {
-    return JSON.parse(wrapped);
-  } catch {
-    // Protect double-quoted string literals before quoting bare keys
-    const strings: string[] = [];
-    const tag = '___VS';
-    let safe = wrapped.replace(/"(?:[^"\\]|\\.)*"/g, (m) => {
-      strings.push(m);
-      return '"' + tag + (strings.length - 1) + tag + '"';
+    return JSON.parse('[' + normalized + ']', (key, value) => {
+      if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+        throw new Error('Use Extended JSON with a quoted $numberLong for large integers.');
+      }
+      if (key === '$numberLong' || key === '$numberInt') {
+        const bits = key === '$numberLong' ? 64 : 32;
+        if (typeof value !== 'string' || !/^-?\d+$/.test(value) || BigInt.asIntN(bits, BigInt(value)) !== BigInt(value)) {
+          throw new Error('Invalid ' + key);
+        }
+      }
+      return value;
     });
-    safe = safe.replace(/([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g, '"$1":');
-    const restore = new RegExp('"' + tag + '(\\d+)' + tag + '"', 'g');
-    safe = safe.replace(restore, (_, i) => strings[parseInt(i)]);
-    try {
-      return JSON.parse(safe);
-    } catch {
-      throw new Error(
-        'Could not parse arguments. Use valid JSON syntax. ' +
-        'Example: db.users.find({"name": "Alice"})',
-      );
-    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error('Could not parse arguments. Use JSON, e.g. db.users.find({"name": "Alice"})');
   }
 }

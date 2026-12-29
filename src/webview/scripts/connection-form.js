@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, mongodb: 27017 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333, mongodb: 27017 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -38,12 +38,11 @@
   const proxyType = $('proxyType');
   const sshFields = $('sshFields');
   const proxyFields = $('proxyFields');
+  const sshHop2Enabled = $('sshHop2Enabled');
+  const sshHop2Fields = $('sshHop2Fields');
 
   const sqliteFileField = $('sqliteFileField');
   const sqliteFile = $('sqliteFile');
-
-  const mongoAuthDbField = $('mongoAuthDbField');
-  const mongoAuthDb = $('mongoAuthDb');
 
   function $(id) { return document.getElementById(id); }
 
@@ -56,43 +55,66 @@
     paletteEl: $('colorPalette'),
   });
 
+  const installButton = $('downloadAdapter');
+  installButton.addEventListener('click', () => {
+    installButton.disabled = true;
+    vscode.postMessage({ type: 'installAdapter', databaseType: dbType.value });
+  });
   function updateFieldVisibility() {
+    vscode.postMessage({ type: 'adapterStatus', databaseType: dbType.value });
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
-    const isMongo = dbType.value === 'mongodb';
-    const isNetworkDb = !isRedis && !isSqlite;
-    authFields.style.display = isNetworkDb ? 'block' : 'none';
-    dbFields.style.display = (isNetworkDb && !isMongo) ? 'block' : 'none';
+    const isQdrant = dbType.value === 'qdrant';
+    const isKafka = dbType.value === 'kafka';
+    // Kafka uses host/port + optional SASL creds (username/password) but has no
+    // SQL-style "databases" — topics live under a single cluster.
+    const showDbChips = !isRedis && !isSqlite && !isKafka && !isQdrant;
+    const showAuth = !isRedis && !isSqlite && !isQdrant;
+    $('qdrantApiKeyField').classList.toggle('hidden', !isQdrant);
+    $('mongoAuthDbField').classList.toggle('hidden', dbType.value !== 'mongodb');
+    authFields.style.display = showAuth ? 'block' : 'none';
+    dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
     redisDbField.classList.toggle('hidden', !isRedis);
     sqliteFileField.classList.toggle('hidden', !isSqlite);
-    if (mongoAuthDbField) mongoAuthDbField.classList.toggle('hidden', !isMongo);
+    const kafkaHint = $('kafkaHint');
+    if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
+    $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = isSqlite ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb') ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
-    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isMongo) ? 'none' : '';
+    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb') ? 'none' : '';
     updateProxyVisibility();
   }
 
   function updateProxyVisibility() {
-    const pt = proxyType.value;
+    const pt = dbType.value === 'kafka' || dbType.value === 'sqlite' ? 'none' : proxyType.value;
     sshFields.classList.toggle('hidden', pt !== 'ssh');
     proxyFields.classList.toggle('hidden', pt !== 'socks5' && pt !== 'http');
+    sshHop2Fields.classList.toggle('hidden', pt !== 'ssh' || !sshHop2Enabled.checked);
   }
   proxyType.addEventListener('change', updateProxyVisibility);
+  sshHop2Enabled.addEventListener('change', updateProxyVisibility);
 
+  let testId = 0;
   let portManuallyChanged = false;
-  dbType.addEventListener('change', function () {
+  function refreshConnectionFields() {
+    testId++;
+    testResult.className = 'test-result hidden';
+    btnSave.disabled = btnTest.disabled = true;
     updateFieldVisibility();
+  }
+
+  dbType.addEventListener('change', function () {
+    refreshConnectionFields();
     if (!portManuallyChanged) {
       port.value = String(defaultPorts[dbType.value] ?? '');
     }
-    testResult.className = 'test-result hidden';
   });
 
   port.addEventListener('input', function () { portManuallyChanged = true; });
 
-  updateFieldVisibility();
+  customElements.whenDefined('vscode-single-select').then(() => dbType.updateComplete).then(updateFieldVisibility);
 
   // Databases chips
   const databases = $('databases');
@@ -242,7 +264,11 @@
   // Scope hint
   const scopeEl = $('scope');
   const scopeHint = $('scopeHint');
-  function updateScopeHint() { scopeHint.classList.toggle('hidden', scopeEl.value !== 'project'); }
+  function updateScopeHint() {
+    const isProject = scopeEl.value === 'project';
+    scopeHint.classList.toggle('hidden', !isProject);
+    $('agentWriteApproval').disabled = isProject;
+  }
   scopeEl.addEventListener('change', updateScopeHint);
   updateScopeHint();
 
@@ -251,35 +277,50 @@
   function getFormData() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
-    const isMongo = dbType.value === 'mongodb';
+    const isQdrant = dbType.value === 'qdrant';
+    const isKafka = dbType.value === 'kafka';
     return {
       id: connId.value || '',
       name: valueOf(connName).trim(),
       type: dbType.value,
       host: valueOf(host).trim(),
       port: valueOf(port),
-      username: valueOf(username).trim(),
-      password: valueOf(password),
-      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : database.value.trim(),
-      databases: (isRedis || isSqlite || isMongo) ? '' : databases.value.trim(),
-      mongoAuthDb: isMongo && mongoAuthDb ? valueOf(mongoAuthDb).trim() : '',
+      username: isQdrant ? '' : valueOf(username).trim(),
+      password: isQdrant ? valueOf($('qdrantApiKey')) : valueOf(password),
+      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka || isQdrant ? '' : database.value.trim(),
+      databases: (isRedis || isSqlite || isKafka || isQdrant) ? '' : databases.value.trim(),
+      mongoReplicaSet: valueOf($('mongoReplicaSet')).trim(),
+      mongoAuthDb: valueOf($('mongoAuthDb')).trim(),
+      saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
       color: colorPicker.getValue(),
       readonly: readonlyMode.checked ? 'true' : 'false',
       folderId: folderId.value || '',
       scope: scopeEl.value,
       safeMode: $('safeMode').value,
-      proxyType: proxyType.value,
+      agentAccess: $('agentAccess').value,
+      agentWriteApproval: $('agentWriteApproval').value,
+      proxyType: isKafka || isQdrant || dbType.value === 'mongodb' ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
       sshPassword: valueOf($('sshPassword')),
       sshPrivateKey: valueOf($('sshPrivateKey')).trim(),
+      sshPassphrase: valueOf($('sshPassphrase')),
+      sshHop2Enabled: sshHop2Enabled.checked ? 'true' : 'false',
+      sshHop2Host: valueOf($('sshHop2Host')).trim(),
+      sshHop2Port: valueOf($('sshHop2Port')),
+      sshHop2Username: valueOf($('sshHop2Username')).trim(),
+      sshHop2Password: valueOf($('sshHop2Password')),
+      sshHop2PrivateKey: valueOf($('sshHop2PrivateKey')).trim(),
+      sshHop2Passphrase: valueOf($('sshHop2Passphrase')),
       proxyHost: valueOf($('proxyHost')).trim(),
       proxyPort: valueOf($('proxyPort')),
       proxyUsername: valueOf($('proxyUsername')).trim(),
       proxyPassword: valueOf($('proxyPassword')),
       hiddenSchemas: valueOf($('hiddenSchemas')).trim(),
+      agentAnonymization: $('agentAnonymization').value,
+      agentAnonymizationStrategy: $('agentAnonymizationStrategy').value,
     };
   }
 
@@ -317,7 +358,7 @@
     btnTest.disabled = true;
     testResult.textContent = 'Testing connection...';
     testResult.className = 'test-result testing';
-    vscode.postMessage({ type: 'testConnection', config: getFormData() });
+    vscode.postMessage({ type: 'testConnection', testId: ++testId, config: getFormData() });
   });
 
   btnCancel.addEventListener('click', function () {
@@ -327,7 +368,16 @@
   window.addEventListener('message', function (event) {
     const message = event.data;
     switch (message.type) {
+      case 'adapterStatus':
+        if (message.databaseType !== dbType.value) break;
+        $('adapterStep').hidden = !message.missing;
+        $('connectionSettings').hidden = !!message.missing;
+        btnSave.disabled = btnTest.disabled = !!message.missing;
+        installButton.disabled = false;
+        if (message.missing) installButton.textContent = 'Download ' + message.missing + ' adapter';
+        break;
       case 'testResult':
+        if (message.testId !== testId) break;
         btnTest.disabled = false;
         testResult.textContent = message.message || '';
         if (message.status === 'success') testResult.className = 'test-result success';
@@ -340,16 +390,18 @@
           const c = message.config;
           connId.value = c.id || '';
           dbType.value = c.type || 'postgresql';
+          $('mongoReplicaSet').value = c.options?.replicaSet || '';
+          $('mongoAuthDb').value = c.options?.authSource || 'admin';
           connName.value = c.name || '';
           host.value = c.host || 'localhost';
           port.value = String(c.port || defaultPorts[c.type || 'postgresql']);
           username.value = c.username || '';
-          password.value = c.password || '';
+          if (c.type === 'qdrant') $('qdrantApiKey').value = c.password || '';
+          else password.value = c.password || '';
           database.value = c.database || '';
           databases.value = (c.databases || []).join(',');
           if (c.type === 'redis') redisDb.value = c.database || '0';
           if (c.type === 'sqlite') sqliteFile.value = c.database || '';
-          if (c.type === 'mongodb' && mongoAuthDb) mongoAuthDb.value = (c.options && c.options.authSource) || 'admin';
           initChips();
           ssl.checked = !!c.ssl;
           colorPicker.setValue(c.color || '');
@@ -357,7 +409,13 @@
           folderId.value = c.folderId || '';
           scopeEl.value = c.scope || 'user';
           $('safeMode').value = c.safeMode || '';
+          $('agentAccess').value = c.agentAccess || '';
+          $('agentWriteApproval').value = c.agentWriteApproval || '';
+          updateScopeHint();
+          $('agentAnonymization').value = c.agentAnonymization || '';
+          $('agentAnonymizationStrategy').value = c.agentAnonymizationStrategy || '';
           $('hiddenSchemas').value = c.hiddenSchemas ? Object.values(c.hiddenSchemas).flat().join(', ') : '';
+          $('saslMechanism').value = c.options?.saslMechanism || 'plain';
           proxyType.value = c.proxy?.type || 'none';
           if (c.proxy) {
             $('sshHost').value = c.proxy.sshHost || '';
@@ -365,17 +423,26 @@
             $('sshUsername').value = c.proxy.sshUsername || '';
             $('sshPassword').value = c.proxy.sshPassword || '';
             $('sshPrivateKey').value = c.proxy.sshPrivateKey || '';
+            $('sshPassphrase').value = c.proxy.sshPassphrase || '';
+            const hop2 = c.proxy.sshHops && c.proxy.sshHops[0];
+            sshHop2Enabled.checked = !!hop2;
+            $('sshHop2Host').value = (hop2 && hop2.host) || '';
+            $('sshHop2Port').value = String((hop2 && hop2.port) || 22);
+            $('sshHop2Username').value = (hop2 && hop2.username) || '';
+            $('sshHop2Password').value = (hop2 && hop2.password) || '';
+            $('sshHop2PrivateKey').value = (hop2 && hop2.privateKey) || '';
+            $('sshHop2Passphrase').value = (hop2 && hop2.passphrase) || '';
             $('proxyHost').value = c.proxy.proxyHost || '';
             $('proxyPort').value = String(c.proxy.proxyPort || 1080);
             $('proxyUsername').value = c.proxy.proxyUsername || '';
             $('proxyPassword').value = c.proxy.proxyPassword || '';
           }
-          updateFieldVisibility();
         } else {
           const defaults = message.defaults || {};
           if (defaults.folderId) folderId.value = defaults.folderId;
           if (defaults.readonly) readonlyMode.checked = true;
         }
+        refreshConnectionFields();
         break;
 
       case 'databaseList':
