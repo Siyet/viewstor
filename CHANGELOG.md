@@ -4,6 +4,10 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+### Security
+
+- Updated Apache ECharts and semver to address two security advisories.
+
 ## [0.7.0] — 2026-12-29
 
 ### Before you upgrade

@@ -84,7 +84,8 @@
         connectionId = msg.connectionId || "";
         if (syncToggle) syncToggle.checked = syncEnabled;
         updateSyncUI();
-        initChart();
+        if (chart) chart.dispose();
+        chart = null;
         buildSidebar();
         updateGrafanaButton();
         updateChart();
@@ -102,7 +103,9 @@
         showStatus("Synced: " + currentRows.length + " rows");
         break;
       case "setOption":
-        if (chart) { chart.clear(); chart.setOption(msg.option); }
+        if (!chartContainer) break;
+        if (!chart) chart = echarts.init(chartContainer, activeTheme, { renderer: "canvas" });
+        chart.setOption({ backgroundColor: "transparent", ...msg.option }, { notMerge: true });
         break;
       case "chartQueryResult":
         if (!serverModeActive) {
@@ -185,12 +188,18 @@
   }
 
   // ---- Init ECharts ----
-  function initChart() {
-    if (chart) chart.dispose();
-    if (!chartContainer) return;
-    // @ts-ignore
-    chart = echarts.init(chartContainer, null, { renderer: "canvas" });
+  function chartTheme() {
+    var classes = document.body.classList;
+    return classes.contains("vscode-dark") || classes.contains("vscode-high-contrast") ? "dark" : "default";
   }
+
+  var activeTheme = chartTheme();
+  new MutationObserver(function () {
+    var nextTheme = chartTheme();
+    if (nextTheme === activeTheme) return;
+    activeTheme = nextTheme;
+    if (chart) chart.setTheme(activeTheme);
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
 
   var suppressChangeEvents = false;
 
@@ -612,7 +621,7 @@
 
   // ---- Update chart ----
   function updateChart() {
-    if (!chart || currentRows.length === 0) return;
+    if (!chartContainer || currentRows.length === 0) return;
     var config = buildConfig();
     vscode.postMessage({ type: "buildOption", config: config, columns: currentColumns, rows: currentRows });
   }

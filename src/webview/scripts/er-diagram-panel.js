@@ -421,18 +421,19 @@
     removeCardLayer();
     if (!chart || !echarts.graphic) return;
     const series = chart.getModel().getSeriesByIndex(0);
-    const graphView = series && chart.getViewOfSeriesModel(series);
-    const seriesData = series && series.getData();
-    if (!graphView || !graphView.group || !seriesData) return;
+    // ECharts 6 applies the camera transform to the group containing the symbols and edges.
+    const graphGroup = series && chart.getViewOfSeriesModel(series)?._mainGroup;
+    if (!graphGroup) return;
+    const seriesData = series.getData();
 
     cardLayer = new echarts.graphic.Group({ name: 'viewstor-er-cards' });
     buildAdjacency();
     // ECharts' view group also contains its initial fit transform. Cancel that
     // once at the reference zoom, then let every later camera transform flow
     // through the whole card group unchanged.
-    const cardScaleX = 1 / Math.max(0.0001, Math.abs(graphView.group.scaleX || 1));
-    const cardScaleY = 1 / Math.max(0.0001, Math.abs(graphView.group.scaleY || 1));
-    installRegionLayer(graphView);
+    const cardScaleX = 1 / Math.max(0.0001, Math.abs(graphGroup.scaleX || 1));
+    const cardScaleY = 1 / Math.max(0.0001, Math.abs(graphGroup.scaleY || 1));
+    installRegionLayer(graphGroup);
 
     for (let index = 0; index < seriesData.count(); index += 1) {
       const node = positionedNodes[index];
@@ -486,11 +487,11 @@
       });
       cardLayer.add(group);
     }
-    graphView.group.add(cardLayer);
+    graphGroup.add(cardLayer);
   }
 
-  function installRegionLayer(graphView) {
-    if (!graphView || !graphView.group || regions.length === 0) return;
+  function installRegionLayer(graphGroup) {
+    if (regions.length === 0) return;
     regionLayer = new echarts.graphic.Group({ name: 'viewstor-er-regions', silent: true });
     const palette = [
       theme('--vscode-charts-blue', '#3794ff'),
@@ -532,19 +533,18 @@
       regionPresentationRecords.push({ rect: group.childAt(0), title });
       regionLayer.add(group);
     });
-    const firstChild = graphView.group.childAt(0);
-    if (firstChild) graphView.group.addBefore(regionLayer, firstChild);
-    else graphView.group.add(regionLayer);
+    const firstChild = graphGroup.childAt(0);
+    if (firstChild) graphGroup.addBefore(regionLayer, firstChild);
+    else graphGroup.add(regionLayer);
     updateRegionPresentation();
   }
 
   function updateRegionPresentation() {
-    if (!chart || regionPresentationRecords.length === 0) return;
-    const series = chart.getModel().getSeriesByIndex(0);
-    const graphView = series && chart.getViewOfSeriesModel(series);
-    if (!graphView || !graphView.group) return;
-    const scaleX = Math.max(0.0001, Math.abs(graphView.group.scaleX || 1));
-    const scaleY = Math.max(0.0001, Math.abs(graphView.group.scaleY || 1));
+    if (regionPresentationRecords.length === 0) return;
+    const graphGroup = regionLayer?.parent;
+    if (!graphGroup) return;
+    const scaleX = Math.max(0.0001, Math.abs(graphGroup.scaleX || 1));
+    const scaleY = Math.max(0.0001, Math.abs(graphGroup.scaleY || 1));
     for (const record of regionPresentationRecords) {
       record.rect.setStyle({ lineWidth: 1 / Math.max(scaleX, scaleY), lineDash: [8 / scaleX, 5 / scaleX] });
       record.title.attr({ x: 18 / scaleX, y: 16 / scaleY });
@@ -553,13 +553,12 @@
   }
 
   function rebaseCardLayer() {
-    if (!chart || !cardLayer || cardRecords.size === 0) return;
-    const series = chart.getModel().getSeriesByIndex(0);
-    const graphView = series && chart.getViewOfSeriesModel(series);
-    if (!graphView || !graphView.group) return;
+    if (cardRecords.size === 0) return;
+    const graphGroup = cardLayer?.parent;
+    if (!graphGroup) return;
     const zoomRatio = currentZoom / initialZoom;
-    const cardScaleX = zoomRatio / Math.max(0.0001, Math.abs(graphView.group.scaleX || 1));
-    const cardScaleY = zoomRatio / Math.max(0.0001, Math.abs(graphView.group.scaleY || 1));
+    const cardScaleX = zoomRatio / Math.max(0.0001, Math.abs(graphGroup.scaleX || 1));
+    const cardScaleY = zoomRatio / Math.max(0.0001, Math.abs(graphGroup.scaleY || 1));
     for (const record of cardRecords.values()) {
       record.group.attr({ scaleX: cardScaleX, scaleY: cardScaleY });
     }
@@ -848,16 +847,7 @@
     panPointer.x = event.clientX;
     panPointer.y = event.clientY;
     if (dx || dy) {
-      const series = chart.getModel().getSeriesByIndex(0);
-      const graphView = series && chart.getViewOfSeriesModel(series);
-      if (graphView && graphView._controller && typeof graphView._controller.trigger === 'function') {
-        graphView._controller.trigger('pan', { dx, dy });
-      } else if (graphView && graphView.group) {
-        graphView.group.x += dx;
-        graphView.group.y += dy;
-        graphView.group.dirty();
-        chart.dispatchAction({ type: 'graphRoam', seriesId: 'erGraph', dx, dy });
-      }
+      chart.dispatchAction({ type: 'graphRoam', seriesId: 'erGraph', dx, dy });
     }
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -877,24 +867,6 @@
       return;
     }
 
-    const series = chart.getModel().getSeriesByIndex(0);
-    const graphView = series && chart.getViewOfSeriesModel(series);
-    if (graphView && graphView._controller && typeof graphView._controller.trigger === 'function') {
-      graphView._controller.trigger('zoom', {
-        scale: appliedScale,
-        originX,
-        originY,
-      });
-      return;
-    }
-    const group = graphView && graphView.group;
-    if (group) {
-      group.x -= (originX - group.x) * (appliedScale - 1);
-      group.y -= (originY - group.y) * (appliedScale - 1);
-      group.scaleX *= appliedScale;
-      group.scaleY *= appliedScale;
-      group.dirty();
-    }
     chart.dispatchAction({
       type: 'graphRoam',
       seriesId: 'erGraph',
