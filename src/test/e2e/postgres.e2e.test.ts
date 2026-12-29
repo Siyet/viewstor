@@ -1,33 +1,45 @@
-import { GenericContainer, StartedTestContainer } from 'testcontainers';
 import { PostgresDriver } from '../../drivers/postgres';
 import { ConnectionConfig } from '../../types/connection';
 import { isDockerAvailable, describeIf } from './helpers/dockerCheck';
 import { runDriverInterfaceTests } from './helpers/driverTestSuite';
+import { startTestStack, stopTestStack, TestStack } from '../shared/containers';
 
 describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
-  let container: StartedTestContainer;
+  let stack: TestStack;
   let driver: PostgresDriver;
   let config: ConnectionConfig;
 
   beforeAll(async () => {
-    container = await new GenericContainer('postgres:16-alpine')
-      .withExposedPorts(5432)
-      .withEnvironment({
-        POSTGRES_USER: 'test',
-        POSTGRES_PASSWORD: 'test',
-        POSTGRES_DB: 'testdb',
-      })
-      .start();
+    stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const pg = stack.pg!;
+
+    // The shared stack seeds the base DB (viewstor_test) with customers/orders/events/etc.
+    // This suite needs a clean DB to own its users/orders/settings/feedback tables without
+    // colliding with the shared seed, so we create pilot_pg once per run.
+    const admin = new PostgresDriver();
+    await admin.connect({
+      id: 'test-pg-admin',
+      name: 'admin',
+      type: 'postgresql',
+      host: pg.host,
+      port: pg.port,
+      username: pg.username,
+      password: pg.password,
+      database: pg.database,
+    });
+    await admin.execute('DROP DATABASE IF EXISTS pilot_pg');
+    await admin.execute('CREATE DATABASE pilot_pg');
+    await admin.disconnect();
 
     config = {
       id: 'test-pg',
       name: 'Test PG',
       type: 'postgresql',
-      host: container.getHost(),
-      port: container.getMappedPort(5432),
-      username: 'test',
-      password: 'test',
-      database: 'testdb',
+      host: pg.host,
+      port: pg.port,
+      username: pg.username,
+      password: pg.password,
+      database: 'pilot_pg',
     };
 
     driver = new PostgresDriver();
@@ -111,11 +123,49 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
 
   afterAll(async () => {
     await driver?.disconnect();
-    await container?.stop();
+    await stopTestStack(stack);
   });
 
   // Shared interface tests
   runDriverInterfaceTests(() => driver, 'users', 'public');
+
+
+  it('aggregates visible partitions and reports unknown PostgreSQL row counts', async () => {
+    try {
+      const setup = await driver.execute(`
+        CREATE SCHEMA stats_hidden;
+        CREATE TABLE stats_hidden.hidden_stats (id integer);
+        CREATE TABLE stats_partition_root (id integer) PARTITION BY RANGE (id);
+        CREATE TABLE stats_partition_leaf PARTITION OF stats_partition_root FOR VALUES FROM (0) TO (100);
+        CREATE TABLE stats_never_analyzed (id integer);
+        INSERT INTO stats_partition_root VALUES (1), (2), (3), (4);
+        ANALYZE stats_partition_leaf;
+      `);
+      expect(setup.error).toBeUndefined();
+      const size = await driver.execute('SELECT pg_table_size(\'stats_partition_leaf\') AS bytes');
+      const stats = await driver.getDatabaseStatistics({ topTablesLimit: 40, hiddenSchemasByDatabase: { pilot_pg: ['stats_hidden'] } });
+      expect(stats.databaseName).toBe('pilot_pg');
+      expect(stats.topTables.find(table => table.name === 'stats_partition_root')).toMatchObject({
+        schema: 'public', rowCount: 4, sizeBytes: Number(size.rows[0].bytes),
+      });
+      expect(stats.topTables.find(table => table.name === 'stats_never_analyzed')?.rowCount).toBeNull();
+      expect(stats.topTables.every(table => table.schema !== 'stats_hidden' && table.name !== 'stats_partition_leaf')).toBe(true);
+      const implicit = await driver.getDatabaseStatistics({ defaultHiddenSchemas: ['stats_hidden'] });
+      expect(implicit.topTables.every(table => table.schema !== 'stats_hidden')).toBe(true);
+    } finally {
+      await driver.execute('DROP TABLE IF EXISTS stats_partition_root, stats_never_analyzed; DROP SCHEMA IF EXISTS stats_hidden CASCADE');
+    }
+  });
+
+  it('getTableStatistics exposes every normalized key without a negative row count', async () => {
+    const stats = await driver.getTableStatistics!('users', 'public');
+    const byKey = new Map(stats.map(stat => [stat.key, stat]));
+
+    expect(byKey.get('row_count')?.unit).toBe('count');
+    expect(Number(byKey.get('row_count')?.value)).toBeGreaterThanOrEqual(0);
+    expect(byKey.get('total_size')?.unit).toBe('bytes');
+    expect(byKey.get('last_modified')).toMatchObject({ value: null, unit: 'date' });
+  });
 
   it('execute SELECT returns correct rows and columns', async () => {
     const result = await driver.execute('SELECT * FROM users ORDER BY id');
@@ -144,6 +194,85 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     expect(result.error).toBeDefined();
     expect(result.error).toContain('nonexistent_table');
     expect(result.rows).toEqual([]);
+  });
+
+  it('native readonly mode blocks sequence, local-session, and remote-session write bypasses', async () => {
+    await driver.execute('CREATE EXTENSION IF NOT EXISTS dblink');
+    await driver.execute('CREATE TABLE readonly_escape_bypass (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)');
+    await driver.execute('INSERT INTO readonly_escape_bypass VALUES (1, 10), (2, 20)');
+    await driver.execute('ALTER DATABASE pilot_pg SET standard_conforming_strings = off');
+    const readonlyDriver = new PostgresDriver();
+    await readonlyDriver.connect({ ...config, readonly: true });
+    try {
+      const before = await driver.execute('SELECT last_value, is_called FROM custom_seq');
+      const ensureDriver = vi.fn(async () => readonlyDriver);
+      const readonlyConfig = { ...config, readonly: true };
+      const store = {
+        get: () => readonlyConfig,
+        getDriver: () => undefined,
+        getAnonymizationPolicy: () => ({ mode: 'off', strategy: 'hash' }),
+        ensureDriver,
+      } as unknown as import('../../mcp-server/connectionStore').ConnectionStore;
+      const { handleExecuteQuery } = await import('../../mcp-server/queryExecutor');
+      const remoteDelete = `SELECT * FROM dblink('dbname=${config.database} user=${config.username} password=${config.password}', 'DELETE FROM readonly_escape_bypass WHERE id = 2 RETURNING id') AS deleted(id int)`;
+      const ordinaryStringSetConfig = 'SELECT \'\\\'\'; SELECT set_config(\'default_transaction_read_only\', \'off\', false); -- \'';
+      const ordinaryStringUpdate = 'SELECT \'\\\'\'; UPDATE readonly_escape_bypass SET value = 77 WHERE id = 1; -- \'';
+
+      for (const query of [
+        'SELECT "set_config"(\'default_transaction_read_only\', \'off\', false)',
+        'SELECT pg_catalog."nextval" /* comment */ (\'custom_seq\')',
+        'SELECT U&"\\0073et_config"(\'default_transaction_read_only\', \'off\', false)',
+        'SELECT pg_catalog.U&"\\006Eextval" /* comment */ (\'custom_seq\')',
+        'SELECT E\'\\\'\'; SELECT set_config(\'default_transaction_read_only\', \'off\', false); -- \'',
+        'SELECT E\'\\\'\'; UPDATE readonly_escape_bypass SET value = 99 WHERE id = 1; -- \'',
+        ordinaryStringSetConfig,
+        ordinaryStringUpdate,
+        'SELECT 1 AS x$$; SET default_transaction_read_only = off; -- $$',
+        'SELECT 1 AS x$$; DELETE FROM readonly_escape_bypass WHERE id = 1; -- $$',
+        'SELECT 1 AS é$$; UPDATE readonly_escape_bypass SET value = 88 WHERE id = 2; -- $$',
+        'SELECT 1 AS я$$; DELETE FROM readonly_escape_bypass WHERE id = 1; -- $$',
+        'SELECT 1 AS é$tag1$; DELETE FROM readonly_escape_bypass WHERE id = 2; -- $tag1$',
+        remoteDelete,
+        'SELECT dblink_send_query(\'remote\', \'DELETE FROM readonly_escape_bypass\')',
+        'SELECT pg_notify(\'readonly_test\', \'must not execute\')',
+      ]) {
+        const response = await handleExecuteQuery(store, { connectionId: config.id, query });
+        expect(response.isError).toBe(true);
+        expect(JSON.parse(response.content[0].text).error).toContain('Connection is read-only');
+      }
+      expect(ensureDriver).not.toHaveBeenCalled();
+
+      for (const query of [
+        'SELECT $tag1$DROP TABLE readonly_escape_bypass$tag1$ AS value',
+      ]) {
+        const response = await handleExecuteQuery(store, { connectionId: config.id, query });
+        expect(response.isError).not.toBe(true);
+      }
+
+      // Native readonly and standard string parsing remain defense in depth even
+      // when the database default is deliberately changed to legacy behavior.
+      await readonlyDriver.execute(ordinaryStringSetConfig);
+      await readonlyDriver.execute(ordinaryStringUpdate);
+      const nativeMode = await readonlyDriver.execute('SHOW default_transaction_read_only');
+      const nativeStringMode = await readonlyDriver.execute('SHOW standard_conforming_strings');
+      const sequenceWrite = await readonlyDriver.execute('SELECT nextval(\'custom_seq\')');
+      const selectInto = await readonlyDriver.execute('SELECT * INTO readonly_into FROM users');
+      expect(nativeMode.rows).toEqual([{ default_transaction_read_only: 'on' }]);
+      expect(nativeStringMode.rows).toEqual([{ standard_conforming_strings: 'on' }]);
+      expect(sequenceWrite.error).toMatch(/read-only/i);
+      expect(selectInto.error).toMatch(/read-only/i);
+
+      const after = await driver.execute('SELECT last_value, is_called FROM custom_seq');
+      expect(after.rows).toEqual(before.rows);
+      const persisted = await driver.execute('SELECT id, value FROM readonly_escape_bypass ORDER BY id');
+      expect(persisted.rows).toEqual([{ id: 1, value: 10 }, { id: 2, value: 20 }]);
+      const tableCheck = await driver.execute('SELECT to_regclass(\'public.readonly_into\') AS table_oid');
+      expect(tableCheck.rows[0].table_oid).toBeNull();
+    } finally {
+      await readonlyDriver.disconnect();
+      await driver.execute('ALTER DATABASE pilot_pg SET standard_conforming_strings = on');
+      await driver.execute('DROP TABLE IF EXISTS readonly_escape_bypass');
+    }
   });
 
   it('getSchema returns complete structure: tables, views, columns, indexes, triggers, sequences', async () => {
@@ -203,6 +332,20 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     expect(moodCol.detail).not.toContain('USER-DEFINED');
   });
 
+  it('getForeignKeys returns schema-qualified relationships', async () => {
+    const foreignKeys = await driver.getForeignKeys!('public');
+    expect(foreignKeys).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sourceSchema: 'public',
+        sourceTable: 'orders',
+        sourceColumns: ['user_id'],
+        targetSchema: 'public',
+        targetTable: 'users',
+        targetColumns: ['id'],
+      }),
+    ]));
+  });
+
   it.each([
     ['table', 'users', ['CREATE TABLE', '"users"', '"id"', '"name"', 'PRIMARY KEY']],
     ['view', 'user_order_summary', ['CREATE OR REPLACE VIEW', 'user_order_summary']],
@@ -244,6 +387,60 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     const labels = completions.map(c => c.label);
     expect(labels).toContain('users');
     expect(labels).toContain('orders');
+  });
+
+  it('uses vector dimensions and visible completions from the current database session', async () => {
+    const vectorLabels = async () => (await driver.getCompletions())
+      .filter(item => item.kind === 'function' || item.kind === 'keyword')
+      .map(item => item.label);
+    expect(await vectorLabels()).not.toContain('l2_distance');
+
+    const setup = await driver.execute(`
+      CREATE SCHEMA vector_types;
+      CREATE EXTENSION vector WITH SCHEMA vector_types;
+      CREATE TABLE "docs.archive" (embedding vector_types.vector(3), arbitrary vector_types.vector);
+      CREATE TABLE docs ("archive.embedding" vector_types.vector(7));
+      CREATE ROLE viewstor_vector_reader NOLOGIN;
+      GRANT SELECT ON public."docs.archive" TO viewstor_vector_reader;
+    `);
+    expect(setup.error).toBeUndefined();
+    try {
+      expect(await vectorLabels()).not.toContain('l2_distance');
+      const schemas = await driver.getSchema();
+      const tables = schemas.find(item => item.name === 'public')?.children;
+      expect(tables?.find(item => item.name === 'docs.archive')?.children?.find(item => item.name === 'embedding')?.detail)
+        .toBe('vector(3)');
+      expect(tables?.find(item => item.name === 'docs')?.children?.find(item => item.name === 'archive.embedding')?.detail)
+        .toBe('vector(7)');
+      const details = await driver.getTableInfo('docs.archive');
+      expect(details.columns.map(column => column.dataType)).toEqual(['vector(3)', 'vector']);
+
+      expect((await driver.execute('SET search_path = public, vector_types')).error).toBeUndefined();
+      expect(await vectorLabels()).toEqual(expect.arrayContaining(['<->', 'l2_distance']));
+      const search = await driver.execute(`
+        SELECT l2_distance('[1,2,3]'::vector, '[1,2,3]'::vector) AS distance
+      `);
+      expect(search.error).toBeUndefined();
+      expect(search.rows).toEqual([{ distance: 0 }]);
+
+      expect((await driver.execute('SET ROLE viewstor_vector_reader')).error).toBeUndefined();
+      const restricted = await driver.getCompletions();
+      expect(restricted.some(item => item.label === 'docs.archive' && item.kind === 'table')).toBe(true);
+      expect(restricted.some(item => item.label === 'l2_distance')).toBe(false);
+      expect((await driver.execute('RESET ROLE')).error).toBeUndefined();
+
+      const removed = await driver.execute('DROP TABLE "docs.archive", docs; DROP EXTENSION vector');
+      expect(removed.error).toBeUndefined();
+      expect(await vectorLabels()).not.toContain('l2_distance');
+    } finally {
+      await driver.execute(`
+        RESET ROLE;
+        RESET search_path;
+        DROP TABLE IF EXISTS "docs.archive", docs;
+        DROP SCHEMA vector_types CASCADE;
+        DROP ROLE viewstor_vector_reader;
+      `);
+    }
   });
 
   it('getTableData for enum columns includes enumValues', async () => {

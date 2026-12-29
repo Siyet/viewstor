@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConnectionFolder } from '../types/connection';
+import { parseAgentAccess } from '../mcp/agentAccess';
 import { ConnectionManager } from '../connections/connectionManager';
+import { parseAgentWriteApproval } from '../mcp/queryRisk';
 
 export class FolderFormPanel {
   private panel: vscode.WebviewPanel | undefined;
-  private parentFolderIdForNew: string | undefined;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -13,17 +14,10 @@ export class FolderFormPanel {
   ) {}
 
   open(folder?: ConnectionFolder, parentFolderId?: string) {
-    if (this.panel) {
-      this.panel.reveal(vscode.ViewColumn.One);
-      this.panel.webview.postMessage({ type: 'setFolder', folder: folder || null });
-      return;
-    }
-
-    this.parentFolderIdForNew = parentFolderId;
-
+    this.panel?.dispose();
     const title = folder ? `Folder: ${folder.name}` : 'New Folder';
 
-    this.panel = vscode.window.createWebviewPanel(
+    const panel = vscode.window.createWebviewPanel(
       'viewstor.folderForm',
       title,
       vscode.ViewColumn.One,
@@ -36,7 +30,8 @@ export class FolderFormPanel {
       },
     );
 
-    this.panel.iconPath = new vscode.ThemeIcon('folder');
+    this.panel = panel;
+    panel.iconPath = new vscode.ThemeIcon('folder');
 
     const distRoot = vscode.Uri.file(path.join(this.context.extensionPath, 'dist'));
     const tokensUri = this.panel.webview.asWebviewUri(vscode.Uri.joinPath(distRoot, 'styles', 'tokens.css'));
@@ -56,10 +51,11 @@ export class FolderFormPanel {
       async (message) => {
         switch (message.type) {
           case 'save':
-            await this.handleSave(message.data, folder);
+            await this.handleSave(message.data, folder, parentFolderId);
+            panel.dispose();
             break;
           case 'cancel':
-            this.panel?.dispose();
+            panel.dispose();
             break;
         }
       },
@@ -67,29 +63,41 @@ export class FolderFormPanel {
       this.context.subscriptions,
     );
 
-    this.panel.onDidDispose(() => {
-      this.panel = undefined;
+    panel.onDidDispose(() => {
+      if (this.panel === panel) this.panel = undefined;
     });
   }
 
-  private async handleSave(data: { name: string; color: string; readonly: string; scope: string }, existing?: ConnectionFolder) {
+  private async handleSave(
+    data: {
+      name: string; color: string; readonly: string; scope: string;
+      agentAnonymization?: string; agentAnonymizationStrategy?: string;
+      agentWriteApproval?: string; agentAccess?: string;
+    },
+    existing?: ConnectionFolder,
+    parentFolderId?: string,
+  ) {
     const name = data.name.trim();
     const color = data.color.trim() || undefined;
     const readonly = data.readonly === 'true';
-    const scope = (data.scope as 'user' | 'project') || 'user';
+    const scope = existing?.scope ?? (data.scope === 'project' ? 'project' : 'user');
+    const agentWriteApproval = scope === 'project' ? undefined : parseAgentWriteApproval(data.agentWriteApproval);
+    const agentAnonymization = data.agentAnonymization
+      ? (data.agentAnonymization as 'off' | 'heuristic' | 'strict')
+      : undefined;
+    const agentAnonymizationStrategy = data.agentAnonymizationStrategy
+      ? (data.agentAnonymizationStrategy as 'hash' | 'shape' | 'null' | 'redacted')
+      : undefined;
 
+    const agentAccess = data.agentAccess ? parseAgentAccess(data.agentAccess) : undefined;
+    const policies = { agentAccess, agentWriteApproval, agentAnonymization, agentAnonymizationStrategy };
     if (existing) {
-      await this.connectionManager.updateFolder(existing.id, { name, color, readonly });
+      await this.connectionManager.updateFolder(existing.id, { name, color, readonly, ...policies });
       vscode.window.showInformationMessage(vscode.l10n.t('Folder "{0}" updated.', name));
     } else {
-      const folder = await this.connectionManager.addFolder(name, color, readonly, this.parentFolderIdForNew);
-      folder.scope = scope;
-      await this.connectionManager.updateFolder(folder.id, { name, color, readonly });
+      await this.connectionManager.addFolder(name, color, readonly, parentFolderId, { scope, ...policies });
       vscode.window.showInformationMessage(vscode.l10n.t('Folder "{0}" created.', name));
     }
-    this.parentFolderIdForNew = undefined;
-
-    this.panel?.dispose();
   }
 
   private buildHtml(
@@ -144,7 +152,7 @@ export class FolderFormPanel {
 
     <div class="form-group">
       <label for="scope">Store in</label>
-      <vscode-single-select id="scope">
+      <vscode-single-select id="scope"${f ? ' disabled' : ''}>
         <vscode-option value="user"${(f?.scope || 'user') === 'user' ? ' selected' : ''}>User (global)</vscode-option>
         <vscode-option value="project"${f?.scope === 'project' ? ' selected' : ''}>Project (.vscode/viewstor.json)</vscode-option>
       </vscode-single-select>
@@ -152,6 +160,54 @@ export class FolderFormPanel {
 
     <div class="form-group checkbox-group">
       <vscode-checkbox id="readonlyMode"${f?.readonly ? ' checked' : ''}>Read-only (default for new connections in this folder)</vscode-checkbox>
+    </div>
+
+    <div class="form-group">
+      <label for="agentAccess">AI agent access</label>
+      <vscode-single-select id="agentAccess">
+        <vscode-option value=""${!f?.agentAccess ? ' selected' : ''}>Default (inherit from parent / settings)</vscode-option>
+        <vscode-option value="full"${f?.agentAccess === 'full' ? ' selected' : ''}>Full — schema + execute queries</vscode-option>
+        <vscode-option value="schema-only"${f?.agentAccess === 'schema-only' ? ' selected' : ''}>Schema only — no query execution</vscode-option>
+        <vscode-option value="none"${f?.agentAccess === 'none' ? ' selected' : ''}>None — hide from AI agents</vscode-option>
+      </vscode-single-select>
+      <div class="field-hint">
+        Default for connections in this folder and its subfolders. Project settings can only narrow access.
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="agentWriteApproval">Agent write approval</label>
+      <vscode-single-select id="agentWriteApproval"${f?.scope === 'project' ? ' disabled' : ''}>
+        <vscode-option value=""${!f?.agentWriteApproval ? ' selected' : ''}>Inherit (ask by default)</vscode-option>
+        <vscode-option value="always"${f?.agentWriteApproval === 'always' ? ' selected' : ''}>Ask for all non-read queries</vscode-option>
+        <vscode-option value="ddl-and-admin"${f?.agentWriteApproval === 'ddl-and-admin' ? ' selected' : ''}>Ask for schema changes, administrative and unclassified queries</vscode-option>
+        <vscode-option value="never"${f?.agentWriteApproval === 'never' ? ' selected' : ''}>Allow non-read queries without prompting</vscode-option>
+      </vscode-single-select>
+      <div class="field-hint">Only user settings can allow writes without confirmation. Standalone MCP requires explicit permission to run non-read queries.</div>
+    </div>
+
+    <div class="form-group">
+      <label for="agentAnonymization">Agent anonymization</label>
+      <vscode-single-select id="agentAnonymization">
+        <vscode-option value=""${!f?.agentAnonymization ? ' selected' : ''}>None (default)</vscode-option>
+        <vscode-option value="off"${f?.agentAnonymization === 'off' ? ' selected' : ''}>Off</vscode-option>
+        <vscode-option value="heuristic"${f?.agentAnonymization === 'heuristic' ? ' selected' : ''}>Heuristic — mask by column name</vscode-option>
+        <vscode-option value="strict"${f?.agentAnonymization === 'strict' ? ' selected' : ''}>Strict — mask all text columns</vscode-option>
+      </vscode-single-select>
+      <div class="field-hint">
+        Default policy for connections in this folder (inherited unless a connection overrides it).
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="agentAnonymizationStrategy">Anonymization strategy</label>
+      <vscode-single-select id="agentAnonymizationStrategy">
+        <vscode-option value=""${!f?.agentAnonymizationStrategy ? ' selected' : ''}>None (default)</vscode-option>
+        <vscode-option value="hash"${f?.agentAnonymizationStrategy === 'hash' ? ' selected' : ''}>Hash — deterministic (JOIN-safe)</vscode-option>
+        <vscode-option value="shape"${f?.agentAnonymizationStrategy === 'shape' ? ' selected' : ''}>Shape — preserves format</vscode-option>
+        <vscode-option value="null"${f?.agentAnonymizationStrategy === 'null' ? ' selected' : ''}>Null</vscode-option>
+        <vscode-option value="redacted"${f?.agentAnonymizationStrategy === 'redacted' ? ' selected' : ''}>Redacted — empty string</vscode-option>
+      </vscode-single-select>
     </div>
 
     <div class="button-row">
