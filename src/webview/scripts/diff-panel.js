@@ -90,17 +90,90 @@
     });
   });
 
+  // ---- Row search (shared UX with Result Grid) ----
+  const searchInput = document.getElementById('diffSearchInput');
+  const searchCount = document.getElementById('diffSearchCount');
+  let searchTerm = '';
+  let searchHits = [];
+  let searchIndex = -1;
+
+  function refreshRowSearch() {
+    document.querySelectorAll('.diff-table td.search-hit, .diff-table td.search-focus').forEach(function (cell) {
+      cell.classList.remove('search-hit', 'search-focus');
+    });
+    searchHits = [];
+    searchIndex = -1;
+    if (!searchTerm) {
+      if (searchCount) searchCount.textContent = '';
+      return;
+    }
+    document.querySelectorAll('#leftTableBody td, #rightTableBody td').forEach(function (cell) {
+      if (String(cell.textContent || '').toLocaleLowerCase().includes(searchTerm)) {
+        cell.classList.add('search-hit');
+        searchHits.push(cell);
+      }
+    });
+    if (searchCount) searchCount.textContent = searchHits.length > 0 ? searchHits.length + ' found' : 'no match';
+  }
+
+  function focusSearchHit(direction) {
+    if (searchHits.length === 0) return;
+    document.querySelectorAll('.diff-table td.search-focus').forEach(function (cell) {
+      cell.classList.remove('search-focus');
+    });
+    searchIndex = (searchIndex + direction + searchHits.length) % searchHits.length;
+    const cell = searchHits[searchIndex];
+    cell.classList.add('search-focus');
+    cell.scrollIntoView({ block: 'center', inline: 'center' });
+    if (searchCount) searchCount.textContent = (searchIndex + 1) + ' / ' + searchHits.length;
+  }
+
+  function clearRowSearch() {
+    if (!searchInput) return;
+    searchInput.value = '';
+    searchTerm = '';
+    refreshRowSearch();
+  }
+
+  if (searchInput) {
+    searchInput.addEventListener('input', function () {
+      searchTerm = String(searchInput.value || '').trim().toLocaleLowerCase();
+      refreshRowSearch();
+    });
+    searchInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && searchHits.length > 0) {
+        event.preventDefault();
+        focusSearchHit(event.shiftKey ? -1 : 1);
+      } else if (event.key === 'Escape' && searchTerm) {
+        event.preventDefault();
+        clearRowSearch();
+      }
+    });
+  }
+
+  document.addEventListener('keydown', function (event) {
+    if (activeTab !== 'rows' || !(event.ctrlKey || event.metaKey) || event.code !== 'KeyF' || !searchInput) return;
+    event.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+  });
+
   // ---- Export + swap buttons ----
   const exportCsvBtn = document.getElementById('exportCsv');
   const exportJsonBtn = document.getElementById('exportJson');
   const swapBtn = document.getElementById('swapSides');
   if (exportCsvBtn) exportCsvBtn.addEventListener('click', () => vscode.postMessage({ type: 'exportDiff', format: 'csv' }));
   if (exportJsonBtn) exportJsonBtn.addEventListener('click', () => vscode.postMessage({ type: 'exportDiff', format: 'json' }));
-  if (swapBtn) swapBtn.addEventListener('click', () => vscode.postMessage({ type: 'swapSides' }));
+  if (swapBtn) swapBtn.addEventListener('click', () => {
+    if (sendQueryStateTimer !== null) flushQueries();
+    vscode.postMessage({ type: 'swapSides' });
+  });
 
-  // ---- Custom query editor (CodeMirror or textarea fallback) ----
-  const queryLeftWrap = document.getElementById('diffQueryLeftWrap');
-  const queryRightWrap = document.getElementById('diffQueryRightWrap');
+  // ---- Custom query editor ----
+  const queryLeftEl = document.getElementById('diffQueryLeft');
+  const queryRightEl = document.getElementById('diffQueryRight');
+  const queryLeftHlEl = document.getElementById('diffQueryLeftHighlight');
+  const queryRightHlEl = document.getElementById('diffQueryRightHighlight');
   const querySyncEl = document.getElementById('diffQuerySync');
   const querySyncIndicator = document.getElementById('diffSyncIndicator');
   const queryPanesEl = document.getElementById('diffQueryPanes');
@@ -110,38 +183,34 @@
   const queryRightErrEl = document.getElementById('diffQueryRightError');
   const queryEditorEl = document.getElementById('diffQueryEditor');
 
-  let leftEditor = null;
-  let rightEditor = null;
+  // Shared with Result Panel; loaded before this consumer by diffPanel.ts.
+  const highlightSql = window.ViewstorSql.highlightSql;
 
-  function initDiffEditor(wrap, onChange, onRun, dialect) {
-    if (!wrap) return null;
-    const defaultQ = wrap.getAttribute('data-default-query') || '';
-    if (window.ViewstorSqlEditor) {
-      const cm = window.ViewstorSqlEditor.create({
-        parent: wrap,
-        value: defaultQ,
-        dialect: dialect,
-        onChange: onChange,
-        onRun: onRun,
-      });
-      return { getValue: function () { return cm.getValue(); }, setValue: function (v) { cm.setValue(v); } };
+  function autoSize(textarea) {
+    if (!textarea) return;
+    if (textarea.offsetParent === null) return;
+    textarea.style.height = 'auto';
+    const h = textarea.scrollHeight;
+    if (h > 0) textarea.style.height = h + 'px';
+  }
+
+  const editors = new Map();
+  function updateHighlight(textarea, highlight) {
+    const editor = editors.get(textarea);
+    if (editor) {
+      editor.sync();
+      return;
     }
-    const ta = document.createElement('textarea');
-    ta.className = 'diff-query-editor-textarea';
-    ta.rows = 1;
-    ta.spellcheck = false;
-    ta.value = defaultQ;
-    if (onChange) ta.addEventListener('input', onChange);
-    if (onRun) {
-      ta.addEventListener('keydown', function (e) {
-        if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.code === 'Enter')) {
-          e.preventDefault();
-          onRun();
-        }
-      });
-    }
-    wrap.appendChild(ta);
-    return { getValue: function () { return ta.value; }, setValue: function (v) { ta.value = v; } };
+    if (!textarea || !highlight) return;
+    highlight.innerHTML = highlightSql(textarea.value) + '\n';
+    autoSize(textarea);
+    highlight.scrollLeft = textarea.scrollLeft;
+    highlight.scrollTop = textarea.scrollTop;
+  }
+
+  function refreshAllHighlights() {
+    updateHighlight(queryLeftEl, queryLeftHlEl);
+    updateHighlight(queryRightEl, queryRightHlEl);
   }
 
   function isSyncOn() {
@@ -149,11 +218,16 @@
   }
 
   function applySyncVisibility() {
-    if (queryPanesEl) queryPanesEl.classList.toggle('synced', isSyncOn());
+    if (queryPanesEl) queryPanesEl.classList.toggle('synced', isSyncOn() && queryLeftEl.value === queryRightEl.value);
     if (querySyncIndicator) {
       if (isSyncOn()) querySyncIndicator.removeAttribute('hidden');
       else querySyncIndicator.setAttribute('hidden', '');
     }
+  }
+
+  // Recompute textarea heights when the collapsible expands (scrollHeight=0 while collapsed).
+  if (queryEditorEl) {
+    queryEditorEl.addEventListener('vsc-collapsible-toggle', refreshAllHighlights);
   }
 
   function setQueryStatus(text) {
@@ -171,19 +245,23 @@
     el.removeAttribute('hidden');
   }
 
+  // Debounce host notifications to avoid postMessage per keystroke.
   let sendQueryStateTimer = null;
   function sendQueryState() {
-    if (!leftEditor || !rightEditor) return;
+    if (!queryLeftEl || !queryRightEl) return;
     if (sendQueryStateTimer !== null) clearTimeout(sendQueryStateTimer);
-    sendQueryStateTimer = setTimeout(function () {
-      sendQueryStateTimer = null;
-      vscode.postMessage({
-        type: 'updateQueries',
-        leftQuery: leftEditor.getValue(),
-        rightQuery: rightEditor.getValue(),
-        syncMode: isSyncOn(),
-      });
-    }, 200);
+    sendQueryStateTimer = setTimeout(flushQueries, 200);
+  }
+
+  function flushQueries() {
+    clearTimeout(sendQueryStateTimer);
+    sendQueryStateTimer = null;
+    vscode.postMessage({
+      type: 'updateQueries',
+      leftQuery: queryLeftEl.value,
+      rightQuery: queryRightEl.value,
+      syncMode: isSyncOn(),
+    });
   }
 
   function clearQueryErrorsOnEdit() {
@@ -196,43 +274,54 @@
     }
   }
 
-  function runDiff() {
-    if (queryRunEl) queryRunEl.click();
-  }
-
-  let mirroring = false;
-
-  leftEditor = initDiffEditor(queryLeftWrap, function () {
-    if (isSyncOn() && !mirroring && rightEditor) {
-      mirroring = true;
-      rightEditor.setValue(leftEditor.getValue());
-      mirroring = false;
-    }
-    clearQueryErrorsOnEdit();
-    sendQueryState();
-  }, runDiff, data.leftDialect);
-
-  rightEditor = initDiffEditor(queryRightWrap, function () {
-    if (isSyncOn() && !mirroring && leftEditor) {
-      mirroring = true;
-      leftEditor.setValue(rightEditor.getValue());
-      mirroring = false;
-    }
-    clearQueryErrorsOnEdit();
-    sendQueryState();
-  }, runDiff, data.rightDialect);
-
-  if (leftEditor && rightEditor && queryRunEl) {
+  if (queryLeftEl && queryRightEl && queryRunEl) {
+    let mirroring = false;
+    queryLeftEl.addEventListener('input', function () {
+      if (isSyncOn() && !mirroring) {
+        mirroring = true;
+        queryRightEl.value = queryLeftEl.value;
+        updateHighlight(queryRightEl, queryRightHlEl);
+        mirroring = false;
+      }
+      updateHighlight(queryLeftEl, queryLeftHlEl);
+      clearQueryErrorsOnEdit();
+      sendQueryState();
+    });
+    queryRightEl.addEventListener('input', function () {
+      if (isSyncOn() && !mirroring) {
+        mirroring = true;
+        queryLeftEl.value = queryRightEl.value;
+        updateHighlight(queryLeftEl, queryLeftHlEl);
+        mirroring = false;
+      }
+      updateHighlight(queryRightEl, queryRightHlEl);
+      clearQueryErrorsOnEdit();
+      sendQueryState();
+    });
+    queryLeftEl.addEventListener('scroll', function () {
+      if (queryLeftHlEl) {
+        queryLeftHlEl.scrollLeft = queryLeftEl.scrollLeft;
+        queryLeftHlEl.scrollTop = queryLeftEl.scrollTop;
+      }
+    });
+    queryRightEl.addEventListener('scroll', function () {
+      if (queryRightHlEl) {
+        queryRightHlEl.scrollLeft = queryRightEl.scrollLeft;
+        queryRightHlEl.scrollTop = queryRightEl.scrollTop;
+      }
+    });
     if (querySyncEl) {
       querySyncEl.addEventListener('change', function () {
         if (isSyncOn()) {
-          rightEditor.setValue(leftEditor.getValue());
+          queryRightEl.value = queryLeftEl.value;
         }
         applySyncVisibility();
+        refreshAllHighlights();
         sendQueryState();
       });
     }
     applySyncVisibility();
+    refreshAllHighlights();
 
     queryRunEl.addEventListener('click', function () {
       clearQueryErrors();
@@ -240,10 +329,25 @@
       queryRunEl.setAttribute('disabled', '');
       vscode.postMessage({
         type: 'runDiffQuery',
-        leftQuery: leftEditor.getValue(),
-        rightQuery: rightEditor.getValue(),
+        leftQuery: queryLeftEl.value,
+        rightQuery: queryRightEl.value,
         syncMode: isSyncOn(),
       });
+    });
+
+    function runOnCtrlEnter(e) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.code === 'Enter')) {
+        e.preventDefault();
+        queryRunEl.click();
+      }
+    }
+    queryLeftEl.addEventListener('keydown', runOnCtrlEnter);
+    queryRightEl.addEventListener('keydown', runOnCtrlEnter);
+    document.addEventListener('DOMContentLoaded', applySyncVisibility);
+    window.ViewstorSql.loadOnFocus([queryLeftEl, queryRightEl], data.editorUri, (editor, [left, right]) => {
+      const run = () => { if (!queryRunEl.hasAttribute('disabled')) queryRunEl.click(); };
+      editors.set(queryLeftEl, editor.attach(queryLeftEl, data.leftType, vscode, run, left));
+      editors.set(queryRightEl, editor.attach(queryRightEl, data.rightType, vscode, run, right));
     });
   }
 
@@ -282,7 +386,7 @@
     const rightBody = document.getElementById('rightTableBody');
     if (!leftBody || !rightBody || !rowDiff) return;
     // Clear any cell selection — positional indices won't survive a filter change.
-    clearAllSelections();
+    selection.clearAll();
 
     let leftHtml = '';
     let rightHtml = '';
@@ -341,6 +445,7 @@
 
     leftBody.innerHTML = leftHtml;
     rightBody.innerHTML = rightHtml;
+    refreshRowSearch();
 
     if (!window.__diffScrollSyncWired) {
       window.__diffScrollSyncWired = true;
@@ -389,7 +494,7 @@
     const schemaBody = document.getElementById('schemaTableBody');
     if (!schemaBody) return;
     if (!schemaDiff) return;
-    clearAllSelections();
+    selection.clearAll();
 
     let html = '';
     const schemaFilters = activeFilters.schema;
@@ -467,7 +572,7 @@
   function renderObjectsDiff() {
     const container = document.getElementById('objectsDiffContainer');
     if (!container || !objectsDiff) return;
-    clearAllSelections();
+    selection.clearAll();
 
     const schemaFilters = activeFilters.schema;
 
@@ -890,289 +995,9 @@
       '</div></div>';
   }
 
-  // ---- Cell selection + copy (parity with Result Grid) ----
-  // Works for any table matching CELL_SELECT_SELECTOR — drag to select, Ctrl/Cmd+C
-  // copies TSV, right-click opens a context menu with copy-format options. Scoped
-  // per table so selections don't bleed across the left/right row-diff panes or
-  // between schema / Other tables.
-  const CELL_SELECT_SELECTOR = '.diff-table tbody td, .diff-schema-table tbody td';
-  const cellSelection = new WeakMap(); // HTMLTableElement -> Set<"row:col">
-  let activeSelectionTable = null;
-  let dragTable = null;
-  let anchorCell = null;
-  let isDragging = false;
-
-  function cellSelKey(r, c) { return r + ':' + c; }
-  function getSel(table) {
-    let s = cellSelection.get(table);
-    if (!s) { s = new Set(); cellSelection.set(table, s); }
-    return s;
-  }
-  function cellIndex(td) {
-    const tr = td.parentElement;
-    const tbody = tr.parentElement;
-    return {
-      row: Array.prototype.indexOf.call(tbody.children, tr),
-      col: Array.prototype.indexOf.call(tr.children, td),
-    };
-  }
-  function clearOtherSelections(exceptTable) {
-    document.querySelectorAll('.diff-table, .diff-schema-table').forEach(function (t) {
-      if (t === exceptTable) return;
-      const s = cellSelection.get(t);
-      if (s && s.size > 0) { s.clear(); updateCellSelectionUI(t); }
-    });
-  }
-  function updateCellSelectionUI(table) {
-    const sel = getSel(table);
-    // O(previous selection) — only clear currently-marked cells, not every td.
-    // On a 1000-row diff, the alternative (querySelectorAll('tbody td')) was
-    // the drag-select bottleneck.
-    table.querySelectorAll('tbody td.cell-selected').forEach(function (td) {
-      td.classList.remove('cell-selected', 'sel-top', 'sel-bottom', 'sel-left', 'sel-right');
-    });
-    const tbody = table.tBodies[0];
-    if (!tbody) return;
-    sel.forEach(function (key) {
-      const parts = key.split(':');
-      const r = Number(parts[0]);
-      const c = Number(parts[1]);
-      const tr = tbody.rows[r];
-      if (!tr) return;
-      const td = tr.cells[c];
-      if (!td) return;
-      td.classList.add('cell-selected');
-      if (!sel.has(cellSelKey(r - 1, c))) td.classList.add('sel-top');
-      if (!sel.has(cellSelKey(r + 1, c))) td.classList.add('sel-bottom');
-      if (!sel.has(cellSelKey(r, c - 1))) td.classList.add('sel-left');
-      if (!sel.has(cellSelKey(r, c + 1))) td.classList.add('sel-right');
-    });
-  }
-  function selectCellRange(table, r1, c1, r2, c2) {
-    const sel = getSel(table);
-    sel.clear();
-    const minR = Math.min(r1, r2), maxR = Math.max(r1, r2);
-    const minC = Math.min(c1, c2), maxC = Math.max(c1, c2);
-    for (let r = minR; r <= maxR; r++)
-      for (let c = minC; c <= maxC; c++)
-        sel.add(cellSelKey(r, c));
-    activeSelectionTable = table;
-    updateCellSelectionUI(table);
-  }
-  function clearAllSelections() {
-    document.querySelectorAll('.diff-table, .diff-schema-table').forEach(function (t) {
-      const s = cellSelection.get(t);
-      if (s) s.clear();
-      updateCellSelectionUI(t);
-    });
-    activeSelectionTable = null;
-  }
-
-  let lastDragCell = null;
-  let dragRafId = null;
-  let pendingDragPoint = null;
-
-  document.addEventListener('mousedown', function (e) {
-    if (e.button !== 0) return;
-    // ViewstorContextMenu attaches its own capture-phase mousedown that closes
-    // the menu when the click lands outside of it — no unconditional close()
-    // here, otherwise mousedown on a menu item tears down the DOM before the
-    // button's click handler can fire in some browsers.
-    const td = e.target.closest ? e.target.closest(CELL_SELECT_SELECTOR) : null;
-    if (!td) {
-      if (!e.target.closest || !e.target.closest('.viewstor-ctx-menu')) clearAllSelections();
-      return;
-    }
-    // Block native text selection so the drag stays cleanly inside the grid.
-    e.preventDefault();
-    const table = td.closest('table');
-    const idx = cellIndex(td);
-    clearOtherSelections(table);
-    isDragging = true;
-    dragTable = table;
-    anchorCell = idx;
-    lastDragCell = { row: idx.row, col: idx.col };
-    activeSelectionTable = table;
-    const sel = getSel(table);
-    if (e.shiftKey && sel.size > 0) {
-      const cells = [];
-      sel.forEach(function (k) { cells.push(k.split(':').map(Number)); });
-      const anchorR = Math.min.apply(null, cells.map(function (p) { return p[0]; }));
-      const anchorC = Math.min.apply(null, cells.map(function (p) { return p[1]; }));
-      selectCellRange(table, anchorR, anchorC, idx.row, idx.col);
-    } else {
-      sel.clear();
-      sel.add(cellSelKey(idx.row, idx.col));
-      updateCellSelectionUI(table);
-    }
-  });
-
-  function flushDrag() {
-    dragRafId = null;
-    if (!isDragging || !dragTable || !anchorCell || !pendingDragPoint) return;
-    const pt = pendingDragPoint;
-    pendingDragPoint = null;
-    const el = document.elementFromPoint(pt.x, pt.y);
-    if (!el) return;
-    const td = el.closest ? el.closest('td') : null;
-    if (!td || td.closest('table') !== dragTable) return;
-    const idx = cellIndex(td);
-    // Bail out when the mouse is still over the same cell — nothing to redraw.
-    if (lastDragCell && lastDragCell.row === idx.row && lastDragCell.col === idx.col) return;
-    lastDragCell = idx;
-    selectCellRange(dragTable, anchorCell.row, anchorCell.col, idx.row, idx.col);
-  }
-
-  document.addEventListener('mousemove', function (e) {
-    if (!isDragging) return;
-    pendingDragPoint = { x: e.clientX, y: e.clientY };
-    // Coalesce multiple mousemoves per frame — plain resultPanel parity would
-    // drop frames on a 5000-cell diff without this.
-    if (dragRafId === null) dragRafId = requestAnimationFrame(flushDrag);
-  });
-
-  document.addEventListener('mouseup', function () {
-    isDragging = false;
-    dragTable = null;
-    lastDragCell = null;
-    if (dragRafId !== null) { cancelAnimationFrame(dragRafId); dragRafId = null; }
-    pendingDragPoint = null;
-  });
-
-  function getCellText(tbody, r, c) {
-    const tr = tbody.rows[r];
-    if (!tr) return '';
-    const td = tr.cells[c];
-    if (!td) return '';
-    // textContent picks up dim-dash / NULL placeholders too. Trim outer whitespace only.
-    return td.textContent.replace(/^\s+|\s+$/g, '');
-  }
-
-  function copyFromTable(table, format) {
-    const sel = getSel(table);
-    if (sel.size === 0) return;
-    const cells = [];
-    sel.forEach(function (k) { cells.push(k.split(':').map(Number)); });
-    const rowIdxs = Array.from(new Set(cells.map(function (p) { return p[0]; }))).sort(function (a, b) { return a - b; });
-    const colIdxs = Array.from(new Set(cells.map(function (p) { return p[1]; }))).sort(function (a, b) { return a - b; });
-    const tbody = table.tBodies[0];
-    const rows = rowIdxs.map(function (r) {
-      return colIdxs.map(function (c) {
-        return sel.has(cellSelKey(r, c)) ? getCellText(tbody, r, c) : '';
-      });
-    });
-    const thead = table.tHead;
-    const headerRow = thead && thead.rows[0];
-    const headers = colIdxs.map(function (c) {
-      const th = headerRow && headerRow.cells[c];
-      return th ? th.textContent.replace(/^\s+|\s+$/g, '') : '';
-    });
-
-    let text = '';
-    // Heuristic used by one-row formats: result cells are already stringified,
-    // so we tag a token as numeric only if it parses cleanly as a number.
-    const numericLike = function (v) { return /^-?\d+(\.\d+)?$/.test(v); };
-    const quoteFlat = function (v, quote) {
-      if (v === '' || v === 'NULL' || v === 'null') return 'NULL';
-      if (numericLike(v)) return v;
-      const doubled = new RegExp(quote, 'g');
-      return quote + v.replace(doubled, quote + quote) + quote;
-    };
-    switch (format) {
-      case 'tsv':
-        text = rows.map(function (r) { return r.join('\t'); }).join('\n');
-        break;
-      case 'tsv-header':
-        text = headers.join('\t') + '\n' + rows.map(function (r) { return r.join('\t'); }).join('\n');
-        break;
-      case 'csv': {
-        const esc = function (v) { return /[,"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-        text = headers.map(esc).join(',') + '\n' + rows.map(function (r) { return r.map(esc).join(','); }).join('\n');
-        break;
-      }
-      case 'onerow-sq':
-      case 'onerow-dq': {
-        const quote = format === 'onerow-sq' ? "'" : '"';
-        const parts = [];
-        rows.forEach(function (r) { r.forEach(function (v) { parts.push(quoteFlat(v, quote)); }); });
-        text = parts.join(', ');
-        break;
-      }
-      case 'md': {
-        const widths = headers.map(function (h, i) {
-          let max = h.length;
-          rows.forEach(function (r) { if (r[i].length > max) max = r[i].length; });
-          return Math.max(max, 3);
-        });
-        const pad = function (s, w) { return s + ' '.repeat(Math.max(0, w - s.length)); };
-        text = '| ' + headers.map(function (h, i) { return pad(h, widths[i]); }).join(' | ') + ' |\n';
-        text += '|' + widths.map(function (w) { return '-'.repeat(w + 2); }).join('|') + '|\n';
-        text += rows.map(function (r) { return '| ' + r.map(function (v, i) { return pad(v, widths[i]); }).join(' | ') + ' |'; }).join('\n');
-        break;
-      }
-      case 'json': {
-        const arr = rows.map(function (r) {
-          const obj = {};
-          headers.forEach(function (h, i) { obj[h || ('col' + i)] = r[i]; });
-          return obj;
-        });
-        text = JSON.stringify(arr, null, 2);
-        break;
-      }
-    }
-    navigator.clipboard.writeText(text);
-  }
-
-  // ---- Context menu ----
-  // Click-outside / Escape are handled by the shared ViewstorContextMenu primitive.
-  function openDiffContextMenu(x, y, table) {
-    if (!window.ViewstorContextMenu) return;
-    const formats = [
-      { label: 'Copy', fmt: 'tsv' },
-      { label: 'Copy as One-row (SQL)', fmt: 'onerow-sq' },
-      { label: 'Copy as One-row (JSON)', fmt: 'onerow-dq' },
-      { label: 'Copy as CSV', fmt: 'csv' },
-      { label: 'Copy as TSV (Slack)', fmt: 'tsv-header' },
-      { label: 'Copy as Markdown', fmt: 'md' },
-      { label: 'Copy as JSON', fmt: 'json' },
-    ];
-    window.ViewstorContextMenu.open({
-      x: x,
-      y: y,
-      items: formats.map(function (f) {
-        return { label: f.label, onClick: function () { copyFromTable(table, f.fmt); } };
-      }),
-    });
-  }
-
-  document.addEventListener('contextmenu', function (e) {
-    const td = e.target.closest ? e.target.closest(CELL_SELECT_SELECTOR) : null;
-    if (!td) return;
-    const table = td.closest('table');
-    const sel = getSel(table);
-    if (sel.size === 0) {
-      const idx = cellIndex(td);
-      clearOtherSelections(table);
-      sel.add(cellSelKey(idx.row, idx.col));
-      activeSelectionTable = table;
-      updateCellSelectionUI(table);
-    }
-    e.preventDefault();
-    openDiffContextMenu(e.clientX, e.clientY, table);
-  });
-
-  document.addEventListener('keydown', function (e) {
-    if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyC' || e.key === 'c' || e.key === 'C')) {
-      if (!activeSelectionTable) return;
-      const sel = getSel(activeSelectionTable);
-      if (sel.size === 0) return;
-      // Skip when the user is typing in a form field — let native copy handle it.
-      const active = document.activeElement;
-      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
-      e.preventDefault();
-      copyFromTable(activeSelectionTable, 'tsv');
-    }
-  });
+  const selection = window.ViewstorDataGrid.createSelectionManager(
+    '.diff-table tbody td, .diff-schema-table tbody td',
+  );
 
   // ---- Host messages ----
   window.addEventListener('message', function (event) {

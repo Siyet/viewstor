@@ -1,10 +1,11 @@
-import { EditorView, keymap, ViewUpdate, placeholder } from '@codemirror/view';
-import { EditorState, Compartment, Extension } from '@codemirror/state';
+import { EditorView, keymap } from '@codemirror/view';
+import { Compartment, Transaction, type EditorState } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { sql, PostgreSQL, SQLite, MySQL, MSSQL, StandardSQL } from '@codemirror/lang-sql';
-import { autocompletion } from '@codemirror/autocomplete';
+import { acceptCompletion, autocompletion, completionKeymap } from '@codemirror/autocomplete';
 import { linter, type Diagnostic } from '@codemirror/lint';
-import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
+import { syntaxHighlighting, HighlightStyle, syntaxTree } from '@codemirror/language';
+import type { SyntaxNode } from '@lezer/common';
 import { tags } from '@lezer/highlight';
 
 const dialectMap: Record<string, typeof PostgreSQL> = {
@@ -52,12 +53,6 @@ const vsCodeTheme = EditorView.theme({
   '.cm-line': {
     padding: '0',
   },
-  '.cm-gutters': {
-    display: 'none',
-  },
-  '.cm-activeLine': {
-    backgroundColor: 'transparent',
-  },
   '.cm-selectionBackground': {
     backgroundColor: 'var(--vscode-editor-selectionBackground, rgba(38, 79, 120, 0.5)) !important',
   },
@@ -102,146 +97,155 @@ const vsCodeTheme = EditorView.theme({
   },
   '.cm-scroller': {
     overflow: 'auto',
+    maxHeight: 'min(30vh, 240px)',
   },
 });
 
-export interface SchemaInfo {
-  tables: Record<string, string[]>;
-  tableNames: string[];
-}
+// Restrict diagnostics to names the driver can resolve. Each SELECT has its own aliases.
+export function schemaWarnings(state: EditorState, schema: Map<string, Set<string>>): Diagnostic[] {
+  const warnings: Diagnostic[] = [];
+  const text = (node: SyntaxNode) => state.sliceDoc(node.from, node.to);
+  const identifier = (node: SyntaxNode | null) => {
+    if (node?.name === 'Identifier') return text(node);
+    if (node?.name === 'QuotedIdentifier') return text(node).slice(1, -1).replace(/""/g, '"');
+    return undefined;
+  };
+  const warn = (node: SyntaxNode, message: string) =>
+    warnings.push({ from: node.from, to: node.to, severity: 'warning', message });
 
-export interface SqlEditorInstance {
-  view: EditorView;
-  getValue: () => string;
-  setValue: (value: string) => void;
-  setSchema: (schema: SchemaInfo) => void;
-  focus: () => void;
-  destroy: () => void;
-}
-
-export interface SqlEditorOptions {
-  parent: HTMLElement;
-  value?: string;
-  dialect?: string;
-  schema?: SchemaInfo;
-  onRun?: (query: string) => void;
-  onChange?: (query: string) => void;
-  readonly?: boolean;
-  placeholder?: string;
-}
-
-function buildTableLinter(schemaRef: { current: SchemaInfo | null }): Extension {
-  return linter((view) => {
-    const schema = schemaRef.current;
-    if (!schema || !schema.tableNames.length) return [];
-
-    const diagnostics: Diagnostic[] = [];
-    const text = view.state.doc.toString();
-    const tableNamesLower = new Set(schema.tableNames.map(t => t.toLowerCase()));
-    const fromJoinPattern = /\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_.]*))(?:\s|$|,|;|\))/gi;
-
-    let match;
-    while ((match = fromJoinPattern.exec(text)) !== null) {
-      const tableName = match[1] || match[2];
-      if (!tableName) continue;
-      const parts = tableName.split('.');
-      const shortName = parts[parts.length - 1];
-      if (!tableNamesLower.has(shortName.toLowerCase())) {
-        const nameStart = match.index + match[0].indexOf(tableName);
-        diagnostics.push({
-          from: nameStart,
-          to: nameStart + tableName.length,
-          severity: 'warning',
-          message: `Unknown table: ${tableName}`,
-        });
+  function check(query: SyntaxNode, inherited: Set<string>) {
+    const aliases = new Map<string, Set<string>>();
+    const local = new Set(inherited);
+    const columns: SyntaxNode[] = [];
+    function checkColumns() {
+      for (const column of columns) {
+        const owner = identifier(column.firstChild);
+        const last = column.lastChild;
+        const name = identifier(last);
+        if (!owner || !name || !last || column.firstChild?.nextSibling?.nextSibling?.from !== last.from) continue;
+        const known = aliases.get(owner.toLowerCase());
+        if (known?.size && !known.has(name.toLowerCase())) warn(last, 'Unknown column: ' + name);
       }
+      columns.length = 0;
+      aliases.clear();
     }
+    for (let token: SyntaxNode | null = query.firstChild; token; token = token.nextSibling) {
+      if (token.name === 'Parens') {
+        if (/^\(\s*(select|with)\b/i.test(state.sliceDoc(token.from, token.from + 32))) check(token, local);
+        continue;
+      }
+      if (token.name === 'CompositeIdentifier') columns.push(token);
+      if (token.name !== 'Keyword') continue;
+      if (/^(union|intersect|except)$/i.test(text(token))) checkColumns();
+      if (/^as$/i.test(text(token)) && token.nextSibling?.name === 'Parens') {
+        const before = token.prevSibling;
+        const name = identifier(before?.name === 'Parens' ? before.prevSibling : before);
+        if (name) local.add(name.toLowerCase());
+      }
+      if (!/^(from|join)$/i.test(text(token))) continue;
+      const table: SyntaxNode | null = token.nextSibling;
+      if (!table || table.nextSibling?.name === 'Parens') continue;
+      const last = table.name === 'CompositeIdentifier' ? table.lastChild : table;
+      const name = identifier(last);
+      if (!name || !last) continue;
+      token = table;
+      const key = name.toLowerCase();
+      if (local.has(key)) continue;
+      const known = schema.get(key);
+      if (!known) {
+        warn(last, 'Unknown table: ' + name);
+        continue;
+      }
+      const next = table.nextSibling;
+      const alias = identifier(next && /^as$/i.test(text(next)) ? next.nextSibling : next);
+      aliases.set(alias?.toLowerCase() ?? key, known);
+    }
+    checkColumns();
+  }
 
-    return diagnostics;
-  }, { delay: 500 });
+  for (const statement of syntaxTree(state).topNode.getChildren('Statement')) check(statement, new Set());
+  return warnings;
 }
 
-export function create(opts: SqlEditorOptions): SqlEditorInstance {
-  const sqlDialect = dialectMap[opts.dialect || ''] || StandardSQL;
-  const sqlCompartment = new Compartment();
-  const schemaRef: { current: SchemaInfo | null } = { current: opts.schema || null };
-
-  const cmSchema = schemaRef.current
-    ? schemaRef.current.tables
-    : undefined;
-
-  const extensions: Extension[] = [
-    vsCodeTheme,
-    syntaxHighlighting(vsCodeHighlight),
-    history(),
-    keymap.of([
-      ...defaultKeymap,
-      ...historyKeymap,
-    ]),
-    sqlCompartment.of(sql({
-      dialect: sqlDialect,
-      schema: cmSchema,
-      upperCaseKeywords: true,
-    })),
-    autocompletion({
-      activateOnTyping: true,
-      icons: true,
-    }),
-    buildTableLinter(schemaRef),
-    EditorView.lineWrapping,
-    EditorView.updateListener.of((update: ViewUpdate) => {
-      if (update.docChanged) {
-        opts.onChange?.(update.state.doc.toString());
-      }
-    }),
-  ];
-
-  if (opts.onRun) {
-    const runFn = opts.onRun;
-    extensions.push(keymap.of([{
-      key: 'Mod-Enter',
-      run: (view) => {
-        runFn(view.state.doc.toString());
-        return true;
-      },
-    }]));
-  }
-
-  if (opts.placeholder) {
-    extensions.push(placeholder(opts.placeholder));
-  }
-
-  if (opts.readonly) {
-    extensions.push(EditorState.readOnly.of(true));
-  }
-
+export function attach(
+  input: HTMLTextAreaElement, dialect: string,
+  host: { postMessage(message: unknown): void }, runQuery: () => void, initial: string,
+) {
+  const focused = input.ownerDocument.activeElement === input;
+  const backward = input.selectionDirection === 'backward';
+  const language = new Compartment();
+  const mode = dialectMap[dialect] || StandardSQL;
+  const run = () => { runQuery(); return true; };
   const view = new EditorView({
-    state: EditorState.create({
-      doc: opts.value || '',
-      extensions,
-    }),
-    parent: opts.parent,
+    // In the Diff panel the textarea is slotted into a collapsible. The editor
+    // belongs to the document, not the slot's shadow root.
+    root: input.ownerDocument,
+    parent: input.parentElement!,
+    doc: initial,
+    extensions: [
+      vsCodeTheme,
+      syntaxHighlighting(vsCodeHighlight),
+      history(),
+      language.of(sql({ dialect: mode, upperCaseKeywords: true })),
+      autocompletion({ defaultKeymap: false }),
+      keymap.of([
+        { key: 'Mod-Enter', run },
+        { key: 'Tab', run: acceptCompletion },
+        ...completionKeymap,
+        ...(input.id === 'queryInput' ? [{ key: 'Enter', run }] : []),
+        ...defaultKeymap,
+        ...historyKeymap,
+      ]),
+      EditorView.lineWrapping,
+      EditorView.updateListener.of(update => {
+        if (!update.docChanged) return;
+        const value = update.state.doc.toString();
+        if (value === input.value) return;
+        input.value = value;
+        input.dispatchEvent(new Event('input'));
+      }),
+    ],
   });
+  // Treat typing during the bundle download as one undoable edit.
+  view.dispatch({
+    changes: initial === input.value ? undefined : { from: 0, to: view.state.doc.length, insert: input.value },
+    selection: focused ? {
+      anchor: backward ? input.selectionEnd : input.selectionStart,
+      head: backward ? input.selectionStart : input.selectionEnd,
+    } : undefined,
+  });
+  const highlight = input.previousElementSibling as HTMLElement;
+  highlight.style.display = input.style.display = 'none';
+
+  function receive({ data }: MessageEvent) {
+    if (data.type !== 'editorSchema' || data.id !== input.id) return;
+    window.removeEventListener('message', receive);
+    const names = new Map<string, Set<string>>();
+    for (const [table, columns] of Object.entries(data.tables as Record<string, string[]>)) {
+      names.set(table.toLowerCase(), new Set(columns.map(column => column.toLowerCase())));
+    }
+    if (!names.size) return;
+    view.dispatch({
+      effects: language.reconfigure([
+        sql({ dialect: mode, schema: data.tables, upperCaseKeywords: true }),
+        linter(editor => schemaWarnings(editor.state, names), { delay: 500 }),
+      ]),
+    });
+  }
+  view.contentDOM.addEventListener('focus', () => {
+    window.addEventListener('message', receive);
+    host.postMessage({ type: 'editorSchema', id: input.id });
+  }, { once: true });
+
+  if (focused) view.focus();
 
   return {
-    view,
-    getValue: () => view.state.doc.toString(),
-    setValue: (value: string) => {
+    sync() {
+      if (input.value === view.state.doc.toString()) return;
       view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: value },
+        changes: { from: 0, to: view.state.doc.length, insert: input.value },
+        annotations: Transaction.addToHistory.of(false),
       });
     },
-    setSchema: (schema: SchemaInfo) => {
-      schemaRef.current = schema;
-      view.dispatch({
-        effects: sqlCompartment.reconfigure(sql({
-          dialect: sqlDialect,
-          schema: schema.tables,
-          upperCaseKeywords: true,
-        })),
-      });
-    },
-    focus: () => view.focus(),
-    destroy: () => view.destroy(),
   };
 }

@@ -4,13 +4,26 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import vm from 'vm';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 vi.mock('vscode', () => ({
   l10n: { t: (str: string) => str },
+  Uri: { file: (p: string) => p, joinPath: (...parts: string[]) => parts.join('/') },
+  ViewColumn: { One: 1 },
+  commands: { executeCommand: vi.fn(async () => {}) },
+  window: {
+    createWebviewPanel: () => ({
+      webview: { asWebviewUri: (uri: string) => uri, onDidReceiveMessage: vi.fn(() => ({ dispose() {} })) },
+      onDidDispose() {},
+    }),
+  },
 }));
 
-import { buildResultHtml } from '../views/resultPanel';
+import { ResultPanelManager, buildResultHtml } from '../views/resultPanel';
 import { QueryResult } from '../types/query';
+
+const styles = readFileSync(join(__dirname, '../webview/styles/result-panel.css'), 'utf8');
 
 function makeResult(
   columns: Array<{ name: string; dataType: string }>,
@@ -21,6 +34,14 @@ function makeResult(
 }
 
 describe('buildResultHtml', () => {
+  it('preserves the authored ordering in a SQL Server query when the last sort is cleared', () => {
+    const html = buildResultHtml({ columns: [], rows: [], rowCount: 0, executionTimeMs: 0 }, { databaseType: 'mssql' });
+    const script = html.slice(html.indexOf('  function quoteId'), html.indexOf('  // --- Editing ---'));
+    const apply = new Function('IS_MSSQL', 'SQL_RESERVED_SET', script + '\nreturn applySortToQuery;')(true, new Set());
+    const sql = 'SELECT id FROM dbo.items ORDER BY id OFFSET 2 ROWS';
+    expect(apply(sql, [])).toBe(sql);
+  });
+
   it('produces valid HTML with required elements', () => {
     const result = makeResult(
       [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }],
@@ -33,6 +54,31 @@ describe('buildResultHtml', () => {
     expect(html).toContain('id="mapBtn"');
     expect(html).toContain('id="searchInput"');
     expect(html).toContain('id="statsInfo"');
+  });
+
+  it('installs the shared SQL highlighter before the Result Panel consumer', () => {
+    const result = makeResult([{ name: 'id', dataType: 'integer' }], [{ id: 1 }]);
+    const html = buildResultHtml(result, { connectionId: 'c', tableName: 'items' });
+    const bootstrap = html.indexOf('root.ViewstorSql = Object.assign');
+    const consumer = html.indexOf('var highlightSql = window.ViewstorSql.highlightSql');
+    expect(bootstrap).toBeGreaterThan(-1);
+    expect(consumer).toBeGreaterThan(bootstrap);
+    expect(html.match(/root\.ViewstorSql = Object\.assign/g)).toHaveLength(1);
+  });
+
+  it('keeps Shift+Enter for multiline SQL and runs on plain Enter', () => {
+    const result = makeResult([{ name: 'id', dataType: 'integer' }], [{ id: 1 }]);
+    const html = buildResultHtml(result, { connectionId: 'c', tableName: 'items' });
+    expect(html).toContain('if (e.key === \'Enter\' && !e.shiftKey)');
+    expect(html).not.toContain('if (e.key === \'Enter\') { e.preventDefault(); runCustomQuery(); }');
+    expect(html).toContain('title="Run query (Enter); new line (Shift+Enter)"');
+    expect(html).toContain('highlight.scrollTop = queryInput.scrollTop');
+    expect(html).toContain('autoSizeQueryInput(textarea)');
+    expect(styles).toContain('color:var(--vscode-input-foreground)');
+    expect(html).toContain('id="queryInput" rows="1" wrap="off"');
+    expect(styles).toContain('white-space:pre');
+    for (const token of ['kw', 'id', 'str', 'num', 'cmt']) expect(styles).toContain(`.tk-${token} {`);
+    expect(styles).toContain('overflow-x:auto');
   });
 
   it('includes column headers', () => {
@@ -232,6 +278,42 @@ describe('buildResultHtml', () => {
     // count(*) should be escaped
     expect(html).toContain('count(');
   });
+
+  it('orders zebra, new-row, hover, and validation backgrounds by priority', () => {
+    const html = styles;
+    const zebra = 'tbody tr:nth-child(even) td { background:var(--viewstor-row-zebra';
+    const newRow = 'tbody tr.new-row td { background:var(--vscode-diffEditor-insertedLineBackground';
+    const hover = 'tbody tr:hover td, tbody tr.new-row:hover td { background:var(--vscode-list-hoverBackground); }';
+    const invalid = 'td.invalid-cell { border-left:3px solid var(--vscode-inputValidation-errorBorder, #f44); background:var(--vscode-inputValidation-errorBackground, rgba(255,0,0,0.1)) !important; }';
+    expect(html).toContain(zebra);
+    expect(html).toContain(newRow);
+    expect(html).toContain(hover);
+    expect(html).toContain(invalid);
+    expect(html.indexOf(zebra)).toBeLessThan(html.indexOf(newRow));
+    expect(html.indexOf(newRow)).toBeLessThan(html.indexOf(hover));
+  });
+
+  it('renders responsive, accessible toolbar groups in logical order', () => {
+    const result = makeResult(
+      [{ name: 'id', dataType: 'integer' }],
+      [{ id: 1 }],
+    );
+    const html = buildResultHtml(result);
+    expect(html.match(/class="toolbar-group toolbar-group-/g)).toHaveLength(5);
+    expect(html.match(/class="toolbar-sep" aria-hidden="true"/g)).toHaveLength(3);
+    expect(html).toContain('role="toolbar" aria-label="Result controls"');
+    expect(styles).toContain('@media (max-width:640px)');
+
+    const groupOrder = [
+      'toolbar-group-status',
+      'toolbar-group-search',
+      'toolbar-group-export',
+      'toolbar-group-edit',
+      'toolbar-group-pagination',
+    ].map(className => html.indexOf(`class="toolbar-group ${className}"`));
+    expect(groupOrder.every(index => index >= 0)).toBe(true);
+    expect(groupOrder).toEqual([...groupOrder].sort((a, b) => a - b));
+  });
 });
 
 // ============================================================
@@ -275,7 +357,7 @@ describe('buildResultHtml — cell editing', () => {
       readonly: false,
     });
     expect(html).toContain('editable');
-    expect(html).toContain('cursor:text');
+    expect(styles).toContain('td.editable  { cursor: text; }');
   });
 
   it('does not mark cells as editable when readonly', () => {
@@ -477,5 +559,51 @@ describe('buildResultHtml — inline JS syntax', () => {
     );
     const html = buildResultHtml(result);
     expect(() => extractAndValidateScripts(html)).not.toThrow();
+  });
+});
+
+describe('Result controls', () => {
+  it('restores widths only in the original database and ignores malformed sizes', async () => {
+    const store = new Map<string, unknown>();
+    const context = {
+      extensionPath: '/extension',
+      workspaceState: { get: (key: string) => store.get(key), update: async (key: string, v: unknown) => store.set(key, v) },
+    } as unknown as import('vscode').ExtensionContext;
+    const show = (databaseName: string) => {
+      const manager = new ResultPanelManager(context);
+      manager.show(makeResult([{ name: 'id', dataType: 'integer' }], []), 'Items', {
+        connectionId: 'pg', databaseName, tableName: 'items',
+      });
+      return manager.getPanelsForTesting()[0].webview;
+    };
+    const webview = show('first');
+    const receive = vi.mocked(webview.onDidReceiveMessage).mock.calls[0][0];
+    await receive({ type: 'columnWidths', widths: [['id', 173]] });
+    await receive({ type: 'columnWidths', widths: [['id', -5]] });
+    expect(show('first').html).toContain('[["id",173]]');
+    expect(show('second').html).not.toContain('[["id",173]]');
+  });
+
+  it('loads the shared elements and preserves the selected page size and export choices', () => {
+    const html = buildResultHtml(makeResult([{ name: 'id', dataType: 'integer' }], []), {
+      connectionId: 'pg', tableName: 't', pageSize: 500,
+    }, {
+      tokensUri: '/tokens.css', codiconUri: '/codicon.css', resultPanelUri: '/result-panel.css',
+      shellUri: '/shell.js', elementsUri: '/elements.js', cspSource: 'https://example.test',
+    });
+    expect(html).toContain('id="vscode-codicon-stylesheet"');
+    // Validation and search backgrounds must take precedence over grid selection.
+    const selection = html.indexOf('td.cell-selected');
+    expect(selection).toBeGreaterThan(-1);
+    expect(html.indexOf('href="/result-panel.css"')).toBeGreaterThan(selection);
+    expect(html).toContain('type="module" src="/elements.js"');
+    expect(html).toContain('<vscode-textfield id="searchInput"');
+    expect(html).toContain('<vscode-button id="queryRun"');
+    expect(html).toContain('<dialog id="unsaved"');
+    expect(html).not.toMatch(/\b(?:confirm|alert)\(/);
+    expect(html).toContain('<vscode-option value="500" selected>');
+    const formats = html.split('id="exportFormat"')[1].split('</vscode-single-select>')[0];
+    expect([...formats.matchAll(/<vscode-option value="([^"]+)"/g)].map(m => m[1]))
+      .toEqual(['csv', 'tsv', 'csv-semicolon', 'json', 'markdown']);
   });
 });
