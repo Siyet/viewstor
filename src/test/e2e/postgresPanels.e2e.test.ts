@@ -1,0 +1,134 @@
+import { vi } from 'vitest';
+import * as vscode from 'vscode';
+import { registerSchemaCommands } from '../../commands/schemaCommands';
+import { CommandContext, setOutputChannel } from '../../commands/shared';
+import { registerTableCommands } from '../../commands/tableCommands';
+import { PostgresDriver } from '../../drivers/postgres';
+import { ConnectionTreeItem, ConnectionTreeProvider } from '../../views/connectionTree';
+import { ResultPanelManager } from '../../views/resultPanel';
+import { startTestStack, stopTestStack } from '../shared/containers';
+import { describeIf, isDockerAvailable } from './helpers/dockerCheck';
+
+const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+vi.mock('vscode', () => ({
+  EventEmitter: class {},
+  TreeItem: class { constructor(public label: string) {} },
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1 },
+  ThemeIcon: class {},
+  ThemeColor: class {},
+  ViewColumn: { One: 1 },
+  ProgressLocation: { Notification: 15 },
+  Uri: { parse: String, file: String, joinPath: (...parts: string[]) => parts.join('/') },
+  l10n: { t: (text: string) => text },
+  commands: {
+    registerCommand: (name: string, fn: (...args: unknown[]) => Promise<void>) => handlers.set(name, fn),
+    executeCommand: vi.fn(async (name: string, ...args: unknown[]) => handlers.get(name)?.(...args)),
+  },
+  workspace: {
+    openTextDocument: ({ content }: { content: string }) => content,
+    getConfiguration: () => ({ get: () => false }),
+  },
+  window: {
+    createTextEditorDecorationType: vi.fn(),
+    showTextDocument: vi.fn(),
+    showInformationMessage: vi.fn(),
+    withProgress: (_options: unknown, run: () => unknown) => run(),
+    createWebviewPanel: () => ({
+      reveal: vi.fn(), onDidDispose: vi.fn(),
+      webview: {
+        asWebviewUri: String, postMessage: vi.fn(),
+        onDidReceiveMessage: vi.fn(() => ({ dispose() {} })),
+      },
+    }),
+  },
+}));
+
+describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => {
+  it('keeps DDL, delayed page results and edits with the selected database', async () => {
+    vi.stubGlobal('__DEV__', false);
+    const stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const primary = new PostgresDriver();
+    const secondary = new PostgresDriver();
+    try {
+      const config = { ...stack.pg!, id: 'pg', type: 'postgresql' as const, name: 'PG', databases: ['second'] };
+      await primary.connect(config);
+      expect((await primary.execute('CREATE DATABASE second')).error).toBeUndefined();
+      await secondary.connect({ ...config, database: 'second' });
+      for (const [driver, marker] of [[primary, 'original'], [secondary, 'alternate']] as const) {
+        for (const sql of [
+          'CREATE SCHEMA app',
+          'CREATE TABLE app.books (id integer PRIMARY KEY, title text, ' + marker + ' text)',
+          'CREATE INDEX by_title ON app.books (title, ' + marker + ')',
+          `INSERT INTO app.books VALUES (1, '${marker} row')`,
+        ]) expect((await driver.execute(sql)).error).toBeUndefined();
+      }
+      expect((await secondary.execute('CREATE TABLE public.books (id integer)')).error).toBeUndefined();
+
+      const driverFor = (_id: string, db: string) => db === 'second' ? secondary : primary;
+      const connectionManager = {
+        onDidChange: vi.fn(), get: () => ({ config, connected: true }),
+        getConnectionColor: vi.fn(), isConnectionReadonly: () => false,
+        getDriver: () => primary, getDriverForDatabase: driverFor, ensureDriver: driverFor,
+        getSchemaForDatabase: (id: string, db: string) => driverFor(id, db).getSchema(),
+      };
+      const context = { subscriptions: [], extensionPath: '', workspaceState: { get: vi.fn() } } as unknown as vscode.ExtensionContext;
+      const results = new ResultPanelManager(context);
+      const ctx = { connectionManager, resultPanelManager: results } as unknown as CommandContext;
+      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      registerSchemaCommands(context, ctx);
+      registerTableCommands(context, ctx);
+      const tree = new ConnectionTreeProvider(ctx.connectionManager);
+      const root = Object.assign(new ConnectionTreeItem('PG'), { connectionId: config.id, itemType: 'connection' });
+      const child = async (parent: ConnectionTreeItem, name: string) => {
+        const item = (await tree.getChildren(parent)).find(node => node.label === name);
+        if (!item) throw new Error(`Missing ${name} under ${parent.label}`);
+        return item;
+      };
+      const books = async (db: string, schema = 'app') => child(await child(await child(root, db), schema), 'books');
+      const table = await books('second');
+      const index = await child(await child(table, 'Indexes'), 'by_title');
+      const column = await child(table, 'title');
+      for (const item of [table, index, column]) {
+        const show = vi.mocked(vscode.window.showTextDocument);
+        show.mockClear();
+        await vscode.commands.executeCommand(item === column ? 'viewstor.showColumnIndexDDL' : 'viewstor.showDDL', item);
+        expect(show).toHaveBeenCalledTimes(1);
+        expect(show.mock.calls[0][0]).toMatch(item === table ? /^CREATE TABLE[^;]*alternate/ : /^CREATE INDEX by_title .*alternate/);
+      }
+
+      await vscode.commands.executeCommand('viewstor.showTableData', table);
+      const [first] = results.getPanelsForTesting();
+      expect(first.webview.html).toContain('alternate row');
+      const receive = vi.mocked(first.webview.onDidReceiveMessage).mock.calls[0][0];
+      const page = await secondary.getTableData('books', 'app');
+      let finish!: () => void;
+      const delayed = new Promise<void>(resolve => { finish = resolve; });
+      vi.spyOn(secondary, 'getTableData').mockImplementationOnce(async () => { await delayed; return page; });
+      receive({ type: 'changePage', page: 0, pageSize: 100 });
+      const pending = vi.mocked(vscode.commands.executeCommand).mock.results.at(-1)!.value;
+      await vscode.commands.executeCommand('viewstor.showTableData', await books(config.database));
+      await vscode.commands.executeCommand('viewstor.showTableData', await books('second', 'public'));
+      finish();
+      await pending;
+      expect(results.getPanelsForTesting()).toHaveLength(3);
+      const [, other, sibling] = results.getPanelsForTesting();
+      expect(other.webview.html).toContain('original row');
+      expect(first.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ rows: page.rows }));
+
+      const saved = { rows: [], columns: [], rowCount: 1, executionTimeMs: 0 };
+      const savePrimary = vi.spyOn(primary, 'execute').mockResolvedValue(saved);
+      const saveSecondary = vi.spyOn(secondary, 'execute').mockResolvedValue(saved);
+      receive({ type: 'saveAll', inserts: [], edits: [{ pkValues: { id: 1 }, changes: { title: 'updated' } }] });
+      await vi.mocked(vscode.commands.executeCommand).mock.results.at(-1)!.value;
+      expect(saveSecondary).toHaveBeenCalledWith(expect.stringContaining('UPDATE'));
+      expect(savePrimary).not.toHaveBeenCalled();
+      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'rerunQuery' });
+      expect(other.webview.postMessage).not.toHaveBeenCalled();
+      expect(sibling.webview.postMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      await Promise.all([primary.disconnect(), secondary.disconnect()]);
+      await stopTestStack(stack);
+    }
+  });
+});

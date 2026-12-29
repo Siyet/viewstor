@@ -1,3 +1,4 @@
+import { tablePanelKey } from '../views/resultPanel';
 import { Neo4jDriver } from '../drivers/neo4j';
 import * as vscode from 'vscode';
 import { CommandContext, clearQueryDecorations, showQueryResult, logQueryToOutput, logAndShowError, generateId, incrementQueryResultCounter, getOutputChannel, getRequiredDriver, wrapError } from './shared';
@@ -397,7 +398,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     vscode.commands.registerCommand('viewstor.runQuery', () => runQuery()),
     vscode.commands.registerCommand('viewstor._runAgentQuery', (agentRun: AgentQueryRun) => runQuery(agentRun)),
 
-    vscode.commands.registerCommand('viewstor._executeSqlStatements', async (connectionId: string, sql: string, executionContext: string, tableName?: string, databaseName?: string) => {
+    vscode.commands.registerCommand('viewstor._executeSqlStatements', async (connectionId: string, sql: string, executionContext: string, tableName?: string, databaseName?: string, schema?: string) => {
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver) return;
 
@@ -424,8 +425,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
           vscode.window.showInformationMessage(vscode.l10n.t('{0} row(s) saved.', count));
         }
         if (tableName) {
-          const connState = connectionManager.get(connectionId);
-          resultPanelManager.postMessage(`${tableName} — ${connState?.config.name}`, { type: 'rerunQuery' });
+          resultPanelManager.postMessage(tablePanelKey(connectionId, databaseName, schema, tableName), { type: 'rerunQuery' });
         }
       }
     }),
