@@ -184,8 +184,13 @@ describe('DiffPanelManager cross-type statistics', () => {
     expect(html).toContain('2 PostgreSQL metrics and 1 ClickHouse metric not comparable and hidden.');
     expect(html).toContain('PostgreSQL row counts may be estimated.');
     expect(html).toContain('<vscode-icon name="info" aria-hidden="true"></vscode-icon>');
+    const grid = html.indexOf('/scripts/data-grid.js');
+    const selection = html.indexOf('/scripts/grid-selection.js');
     const sharedHighlighter = html.indexOf('/scripts/sql-highlight.js');
     const diffConsumer = html.indexOf('/scripts/diff-panel.js');
+    expect(grid).toBeGreaterThan(-1);
+    expect(grid).toBeLessThan(selection);
+    expect(selection).toBeLessThan(diffConsumer);
     expect(sharedHighlighter).toBeGreaterThan(-1);
     expect(diffConsumer).toBeGreaterThan(-1);
     expect(sharedHighlighter).toBeLessThan(diffConsumer);

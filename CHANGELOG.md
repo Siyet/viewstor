@@ -4,6 +4,9 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+- Result and Diff now share the copy menu, formatters and selection borders. Press Escape in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).
+
 ## [0.6.0] — 2026-12-03
 
 ### Added

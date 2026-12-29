@@ -5,15 +5,15 @@ import { quoteIdentifier } from '../utils/queryHelpers';
 import path from 'path';
 import type { TempFileManager } from '../services/tempFileManager';
 
-// Shared context-menu primitive (#94). Loaded lazily on first buildResultHtml
+// Shared webview primitives (#94). Loaded lazily on first buildResultHtml
 // call so module evaluation (and extension activation) stays side-effect-free
 // even if the asset is missing from an unusual layout — e.g. a tsc-compiled
 // test tree where `dist/test/views/` has no sibling `scripts/` or `webview/`.
-let cachedCtxMenuScript: string | null = null;
-let cachedCtxMenuCss: string | null = null;
-let cachedSqlHighlightScript: string | null = null;
+const webviewAssets = new Map<string, string>();
 
 function loadWebviewAsset(relative: string): string {
+  const cached = webviewAssets.get(relative);
+  if (cached !== undefined) return cached;
   const candidates = [
     // Bundled runtime: extension.js sits next to dist/scripts and dist/styles.
     path.join(__dirname, relative),
@@ -26,25 +26,14 @@ function loadWebviewAsset(relative: string): string {
     if (fs.existsSync(candidate)) {
       // Defuse any `</script>` / `</style>` / `<!--` sequences so the asset is
       // safe to inline inside the panel's existing <style> and <script> tags.
-      return fs.readFileSync(candidate, 'utf-8')
+      const asset = fs.readFileSync(candidate, 'utf-8')
         .replace(/<\/(script|style)/gi, '<\\/$1')
         .replace(/<!--/g, '<\\!--');
+      webviewAssets.set(relative, asset);
+      return asset;
     }
   }
   throw new Error(`[viewstor] shared webview asset not found: ${relative}`);
-}
-
-function getCtxMenuScript(): string {
-  if (cachedCtxMenuScript === null) cachedCtxMenuScript = loadWebviewAsset('scripts/context-menu.js');
-  return cachedCtxMenuScript;
-}
-function getCtxMenuCss(): string {
-  if (cachedCtxMenuCss === null) cachedCtxMenuCss = loadWebviewAsset('styles/context-menu.css');
-  return cachedCtxMenuCss;
-}
-function getSqlHighlightScript(): string {
-  if (cachedSqlHighlightScript === null) cachedSqlHighlightScript = loadWebviewAsset('scripts/sql-highlight.js');
-  return cachedSqlHighlightScript;
 }
 
 export interface ShowOptions {
@@ -439,27 +428,8 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   tbody tr.new-row td { background:var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)); }
   tr.new-row:nth-child(even) td { background:color-mix(in srgb, var(--vscode-diffEditor-insertedLineBackground, rgba(0,180,0,0.08)), var(--vscode-foreground) 6%); }
   tbody tr:hover td, tbody tr.new-row:hover td { background:var(--vscode-list-hoverBackground); }
-  /* Selection borders via inset box-shadow so the cell's layout size
-     doesn't change when classes toggle (borders would add ~2px each side
-     and shift the row). Same pattern as diff-panel.css. */
-  td.selected {
-    background:color-mix(in srgb, var(--vscode-list-activeSelectionBackground) 30%, transparent) !important;
-    --sh-top: 0 0 0 0 transparent;
-    --sh-bottom: 0 0 0 0 transparent;
-    --sh-left: 0 0 0 0 transparent;
-    --sh-right: 0 0 0 0 transparent;
-    box-shadow:
-      inset var(--sh-top),
-      inset var(--sh-bottom),
-      inset var(--sh-left),
-      inset var(--sh-right);
-  }
-  td.sel-top { --sh-top: 0 2px 0 0 var(--vscode-focusBorder); }
-  td.sel-bottom { --sh-bottom: 0 -2px 0 0 var(--vscode-focusBorder); }
-  td.sel-left { --sh-left: 2px 0 0 0 var(--vscode-focusBorder); }
-  td.sel-right { --sh-right: -2px 0 0 0 var(--vscode-focusBorder); }
-  /* Context-menu styles come from the shared module (#94). */
-  ${getCtxMenuCss()}
+  ${loadWebviewAsset('styles/context-menu.css')}
+  ${loadWebviewAsset('styles/data-grid.css')}
   td.has-handle { overflow:visible !important; }
   .resize-handle { position:absolute; bottom:-5px; right:-5px; width:8px; height:8px; background:var(--vscode-focusBorder); cursor:crosshair; z-index:5; border:2px solid var(--vscode-editor-background); border-radius:1px; }
   .null-val { color:var(--vscode-descriptionForeground); font-style:italic; }
@@ -520,10 +490,11 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions): string
   }
 </style>
 <script>
-${getCtxMenuScript()}
+${loadWebviewAsset('scripts/context-menu.js')}
+${loadWebviewAsset('scripts/data-grid.js')}
 </script>
 <script>
-${getSqlHighlightScript()}
+${loadWebviewAsset('scripts/sql-highlight.js')}
 </script>
 </head>
 <body class="${isKafka ? (opts?.tableName ? 'kafka-result' : 'kafka-result kafka-query') : ''}">
@@ -966,10 +937,10 @@ ${getSqlHighlightScript()}
     document.querySelectorAll('td.has-handle').forEach(td => { td.classList.remove('has-handle'); td.style.position = ''; });
     let maxR = -1, maxC = -1;
     document.querySelectorAll('#dataBody td[data-row]').forEach(td => {
-      td.classList.remove('selected', 'sel-top', 'sel-bottom', 'sel-left', 'sel-right');
+      td.classList.remove('cell-selected', 'sel-top', 'sel-bottom', 'sel-left', 'sel-right');
       const r = Number(td.dataset.row), c = Number(td.dataset.col);
       if (selectedCells.has(cellKey(r, c))) {
-        td.classList.add('selected');
+        td.classList.add('cell-selected');
         if (!selectedCells.has(cellKey(r - 1, c))) td.classList.add('sel-top');
         if (!selectedCells.has(cellKey(r + 1, c))) td.classList.add('sel-bottom');
         if (!selectedCells.has(cellKey(r, c - 1))) td.classList.add('sel-left');
@@ -1002,18 +973,10 @@ ${getSqlHighlightScript()}
   function showContextMenu(e) {
     e.preventDefault();
     if (selectedCells.size === 0) return;
-    const items = [
-      { label: 'Copy', onClick: () => copySelection('tsv') },
-      { label: 'Copy as One-row (SQL)', onClick: () => copySelection('onerow-sq') },
-      { label: 'Copy as One-row (JSON)', onClick: () => copySelection('onerow-dq') },
-      { label: 'Copy as CSV', onClick: () => copySelection('csv') },
-      { label: 'Copy as TSV (Slack)', onClick: () => copySelection('tsv-explicit') },
-      { label: 'Copy as Markdown', onClick: () => copySelection('md') },
-      { label: 'Copy as JSON', onClick: () => copySelection('json') },
-    ];
+    const items = window.ViewstorDataGrid.buildCopyMenuItems(copySelection);
     if (!IS_READONLY && IS_TABLE_MODE && pkColumns.length > 0) {
       items.push({ separator: true });
-      items.push({ label: 'Delete Row(s)', destructive: true, onClick: () => sendDeleteRows() });
+      items.push({ label: 'Delete Row(s)', destructive: true, onClick: sendDeleteRows });
     }
     window.ViewstorContextMenu.open({ x: e.clientX, y: e.clientY, items });
   }
@@ -1026,13 +989,16 @@ ${getSqlHighlightScript()}
     return { rowIdxs, colIdxs };
   }
 
-  function getSelectedValues() {
+  function copySelection(fmt) {
     const { rowIdxs, colIdxs } = getSelectionData();
-    return rowIdxs.map(r => colIdxs.map(c => {
+    const headers = colIdxs.map(c => columns[c].name);
+    const rows = rowIdxs.map(r => colIdxs.map(c => {
       if (!selectedCells.has(cellKey(r, c))) return '';
       const val = pageRows[r][columns[c].name];
       return val === null || val === undefined ? '' : (typeof val === 'object' ? JSON.stringify(val) : String(val));
     }));
+    const text = window.ViewstorDataGrid.copyAsText(headers, rows, fmt, (_, i) => isNumericCol(colIdxs[i]));
+    navigator.clipboard.writeText(text);
   }
 
   var numericTypeRe = /^(int|integer|bigint|smallint|serial|bigserial|numeric|decimal|real|float|double|money|oid|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float32|Float64)/i;
@@ -1040,50 +1006,6 @@ ${getSqlHighlightScript()}
   function isNumericCol(colIdx) {
     var dt = columns[colIdx].dataType;
     return numericTypeRe.test(dt) || boolTypes.has(dt);
-  }
-
-  function formatOneRow(rows, colIdxs, quote) {
-    var vals = [];
-    rows.forEach(function(r) {
-      r.forEach(function(v, i) {
-        if (v === '' || v === 'null' || v === 'NULL') { vals.push('NULL'); }
-        else if (isNumericCol(colIdxs[i])) { vals.push(v); }
-        else { vals.push(quote + v.replace(new RegExp(quote === "'" ? "'" : '"', 'g'), quote + quote) + quote); }
-      });
-    });
-    return vals.join(', ');
-  }
-
-  function copySelection(fmt) {
-    const { colIdxs } = getSelectionData();
-    const headers = colIdxs.map(c => columns[c].name);
-    const rows = getSelectedValues();
-    let text = '';
-    switch (fmt) {
-      case 'tsv': text = rows.map(r => r.join('\\t')).join('\\n'); break;
-      case 'tsv-explicit': text = headers.join('\\t') + '\\n' + rows.map(r => r.join('\\t')).join('\\n'); break;
-      case 'csv': text = headers.join(',') + '\\n' + rows.map(r => r.map(v => v.includes(',') || v.includes('"') ? '"' + v.replace(/"/g, '""') + '"' : v).join(',')).join('\\n'); break;
-      case 'onerow-sq': text = formatOneRow(rows, colIdxs, "'"); break;
-      case 'onerow-dq': text = formatOneRow(rows, colIdxs, '"'); break;
-      case 'md': {
-        var widths = headers.map(function(h, i) {
-          var max = h.length;
-          rows.forEach(function(r) { if (r[i].length > max) max = r[i].length; });
-          return Math.max(max, 3);
-        });
-        function mdPad(s, w) { return s + ' '.repeat(Math.max(0, w - s.length)); }
-        text = '| ' + headers.map(function(h, i) { return mdPad(h, widths[i]); }).join(' | ') + ' |\\n';
-        text += '|' + widths.map(function(w) { return '-'.repeat(w + 2); }).join('|') + '|\\n';
-        text += rows.map(function(r) { return '| ' + r.map(function(v, i) { return mdPad(v, widths[i]); }).join(' | ') + ' |'; }).join('\\n');
-        break;
-      }
-      case 'json': {
-        const arr = rows.map(r => { const obj = {}; colIdxs.forEach((c, i) => { obj[columns[c].name] = r[i]; }); return obj; });
-        text = JSON.stringify(arr, null, 2);
-        break;
-      }
-    }
-    navigator.clipboard.writeText(text);
   }
 
   document.addEventListener('keydown', (e) => {
@@ -1095,6 +1017,7 @@ ${getSqlHighlightScript()}
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && selectedCells.size > 0) {
+      if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
       e.preventDefault();
       copySelection('tsv');
     }
