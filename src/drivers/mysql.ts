@@ -1,16 +1,16 @@
-import mysql from 'mysql2/promise';
+import type mysql from 'mysql2/promise';
+import type { PoolConnection } from 'mysql2';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
 import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo } from '../types/schema';
 import { wrapError } from '../utils/errors';
 
-function quoteId(name: string): string {
-  return '`' + name.replace(/`/g, '``') + '`';
-}
+import { quoteIdentifier, quoteTable, isReadOnlyQuery, firstSqlTokenOffset } from '../utils/queryHelpers';
 
-function quoteTable(table: string, schema?: string): string {
-  return schema ? `${quoteId(schema)}.${quoteId(table)}` : quoteId(table);
+function enumValues(column: string): string[] | undefined {
+  if (!/^(enum|set)\(/i.test(column)) return undefined;
+  return Array.from(column.matchAll(/'((?:''|\\.|[^'\\])*)'/g), m => m[1].replace(/''/g, '\'').replace(/\\(['\\])/g, '$1'));
 }
 
 function formatTableDetail(rows: number, bytes: number): string | undefined {
@@ -33,31 +33,47 @@ function formatTableDetail(rows: number, bytes: number): string | undefined {
 export class MysqlDriver implements DatabaseDriver {
   private pool: mysql.Pool | undefined;
   private config: ConnectionConfig | undefined;
-  private activeThreadId: number | undefined;
+  private options?: mysql.ConnectionOptions;
+  private readonly active = new Map<mysql.PoolConnection, Promise<unknown> | undefined>();
 
   async connect(config: ConnectionConfig): Promise<void> {
-    this.config = config;
-    this.pool = mysql.createPool({
+    if (config.proxy) throw new Error('MySQL connections do not support a proxy.');
+    const options: mysql.ConnectionOptions = {
       host: config.host,
       port: config.port,
       user: config.username,
       password: config.password,
+      serverPublicKey: config.options?.serverPublicKey,
       database: config.database,
-      ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
-      connectionLimit: 5,
+      ssl: config.ssl ? { rejectUnauthorized: true, verifyIdentity: true } : undefined,
       connectTimeout: 10000,
       decimalNumbers: false,
+      supportBigNumbers: true,
       bigNumberStrings: true,
+      charset: config.options?.charset || 'utf8mb4',
       dateStrings: true,
-    });
-    const conn = await this.pool.getConnection();
-    conn.release();
+    };
+    const { createPool } = await import('mysql2/promise');
+    const pool = createPool({ ...options, connectionLimit: 5, resetOnRelease: true });
+    try {
+      const conn = await pool.getConnection();
+      conn.release();
+      this.pool = pool;
+      this.config = config;
+      this.options = options;
+    } catch (error) {
+      await pool.end();
+      throw error;
+    }
   }
 
   async disconnect(): Promise<void> {
-    await this.pool?.end();
+    const pool = this.pool;
     this.pool = undefined;
     this.config = undefined;
+    this.options = undefined;
+    this.active.clear();
+    await pool?.end();
   }
 
   async ping(): Promise<boolean> {
@@ -66,50 +82,57 @@ export class MysqlDriver implements DatabaseDriver {
   }
 
   async cancelQuery(): Promise<void> {
-    const id = this.activeThreadId;
-    if (!this.pool || !id) return;
-    const conn = await this.pool.getConnection();
+    const active = Array.from(this.active.keys()).at(-1);
+    if (!active?.threadId || !this.options || this.active.get(active)) return;
+    const { createConnection } = await import('mysql2/promise');
+    const control = await createConnection(this.options);
     try {
-      await conn.query(`KILL QUERY ${id}`);
+      if (!this.active.has(active) || this.active.get(active)) return;
+      const cancel = control.query('KILL QUERY ' + active.threadId);
+      this.active.set(active, cancel);
+      await cancel;
     } finally {
-      conn.release();
+      await control.end();
     }
   }
 
+  async getQueryPlan(query: string): Promise<string> {
+    const [rows] = await this.pool!.query<mysql.RowDataPacket[]>('EXPLAIN ' + query);
+    return rows.map(row => [row.type, row.table, row.key, row.rows, row.Extra].join('\t')).join('\n');
+  }
+
   async execute(query: string): Promise<QueryResult> {
+    return this.run(query, MAX_RESULT_ROWS);
+  }
+
+  async exportQuery(query: string, maxRows: number): Promise<QueryResult> {
+    if (!Number.isSafeInteger(maxRows) || maxRows < 1) throw new Error('Invalid MySQL export size');
+    if (!isReadOnlyQuery(query, 'mysql')) throw new Error('Only read queries can be exported.');
+    return this.run(query, maxRows);
+  }
+
+  private async run(query: string, limit: number): Promise<QueryResult> {
     const start = Date.now();
-    const conn = await this.pool!.getConnection();
+    let conn: mysql.PoolConnection | undefined;
+    const readonly = this.config?.readonly;
     try {
-      this.activeThreadId = conn.threadId;
-      const [rawResult, fields] = await conn.query(query);
-      const executionTimeMs = Date.now() - start;
-
-      if (!Array.isArray(rawResult)) {
-        const result = rawResult as mysql.ResultSetHeader;
-        return {
-          columns: [{ name: 'status', dataType: 'string' }],
-          rows: [{ status: `OK — ${result.affectedRows} row(s) affected` }],
-          rowCount: 1,
-          affectedRows: result.affectedRows,
-          executionTimeMs,
-        };
+      // A pooled query has no session affinity. Refuse transaction controls
+      // instead of reporting a successful rollback on an unrelated connection.
+      const statement = query.slice(firstSqlTokenOffset(query));
+      if (/^(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT|SET|USE)\b/i.test(statement)) {
+        throw new Error('Session changes and explicit transactions are not supported on pooled MySQL connections.');
       }
-
-      const rows = rawResult as mysql.RowDataPacket[];
-      const columns: QueryColumn[] = (fields as mysql.FieldPacket[] || []).map(f => ({
-        name: f.name,
-        dataType: mysqlTypeToString(f.type, typeof f.flags === 'number' ? f.flags : undefined),
-      }));
-
-      const truncated = rows.length > MAX_RESULT_ROWS;
-
-      return {
-        columns,
-        rows: truncated ? rows.slice(0, MAX_RESULT_ROWS) : rows,
-        rowCount: rows.length,
-        executionTimeMs,
-        truncated,
-      };
+      if (readonly && !isReadOnlyQuery(query, 'mysql')) {
+        throw new Error('MySQL connection is read-only.');
+      }
+      const raw = await new Promise<PoolConnection>((resolve, reject) => {
+        this.pool!.pool.getConnection((err, client) => err ? reject(err) : resolve(client));
+      });
+      conn = raw.promise();
+      this.active.set(conn, undefined);
+      if (readonly) await conn.query('START TRANSACTION READ ONLY');
+      const result = await readResult(raw, query, limit);
+      return { ...result, executionTimeMs: Date.now() - start };
     } catch (err) {
       return {
         columns: [],
@@ -119,14 +142,43 @@ export class MysqlDriver implements DatabaseDriver {
         error: wrapError(err),
       };
     } finally {
-      this.activeThreadId = undefined;
-      conn.release();
+      if (conn) await this.release(conn, !!readonly);
     }
+  }
+
+  private async release(conn: mysql.PoolConnection, readonly: boolean): Promise<void> {
+    // Never return a connection to the pool while KILL QUERY is in flight.
+    const cancel = this.active.get(conn);
+    this.active.delete(conn);
+    try {
+      if (cancel) await cancel;
+      if (readonly) await conn.rollback();
+      conn.release();
+    } catch (error) {
+      conn.destroy();
+      throw error;
+    }
+  }
+
+  private async databases(): Promise<string[]> {
+    const [rows] = await this.pool!.query<mysql.RowDataPacket[]>('SHOW DATABASES');
+    return rows.map(row => String(row.Database))
+      .filter(name => !['information_schema', 'mysql', 'performance_schema', 'sys'].includes(name));
   }
 
   async getSchema(): Promise<SchemaObject[]> {
     const db = this.config?.database;
-    if (!db) return [];
+    if (!db) {
+      const groups: SchemaObject[] = [];
+      for (const name of await this.databases()) {
+        groups.push({ type: 'schema', name, children: await this.schemaTables(name) });
+      }
+      return groups;
+    }
+    return this.schemaTables(db);
+  }
+
+  private async schemaTables(db: string): Promise<SchemaObject[]> {
 
     const [tablesRaw] = await this.pool!.query(`
       SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH AS total_bytes
@@ -253,15 +305,25 @@ export class MysqlDriver implements DatabaseDriver {
     return schema;
   }
 
-  async getDDL(name: string, type: string): Promise<string> {
+  async getDDL(name: string, type: string, schema?: string): Promise<string> {
     if (type === 'table' || type === 'view') {
       const keyword = type === 'view' ? 'VIEW' : 'TABLE';
-      const [rows] = await this.pool!.query(`SHOW CREATE ${keyword} ${quoteId(name)}`);
+      const [rows] = await this.pool!.query(`SHOW CREATE ${keyword} ${quoteTable(name, schema, 'mysql')}`);
       const row = (rows as mysql.RowDataPacket[])[0];
       return row?.['Create Table'] || row?.['Create View'] || `-- DDL not found for ${type} ${name}`;
     }
+    if (type === 'index') {
+      // Index names are scoped to their table in MySQL.
+      const db = schema || this.config?.database;
+      const [owners] = await this.pool!.query<mysql.RowDataPacket[]>(
+        'SELECT DISTINCT TABLE_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME = ? ORDER BY TABLE_NAME',
+        [db, name],
+      );
+      const tables = await Promise.all(owners.map(row => this.getDDL(row.TABLE_NAME, 'table', db)));
+      return tables.join(';\n\n') || '-- Index not found';
+    }
     if (type === 'trigger') {
-      const [rows] = await this.pool!.query(`SHOW CREATE TRIGGER ${quoteId(name)}`);
+      const [rows] = await this.pool!.query(`SHOW CREATE TRIGGER ${quoteTable(name, schema, 'mysql')}`);
       const row = (rows as mysql.RowDataPacket[])[0];
       return row?.['SQL Original Statement'] || `-- DDL not found for trigger ${name}`;
     }
@@ -300,19 +362,20 @@ export class MysqlDriver implements DatabaseDriver {
 
   async getTableRowCount(name: string, schema?: string): Promise<number> {
     const db = schema || this.config?.database;
-    const [rows] = await this.pool!.query(`SELECT COUNT(*) AS cnt FROM ${quoteTable(name, db)}`);
+    const [rows] = await this.pool!.query(`SELECT COUNT(*) AS cnt FROM ${quoteTable(name, db, 'mysql')}`);
     return parseInt(String((rows as mysql.RowDataPacket[])[0]?.cnt), 10) || 0;
   }
 
   async getTableData(name: string, schema?: string, limit = MAX_RESULT_ROWS, offset = 0, orderBy?: SortColumn[]): Promise<QueryResult> {
     const db = schema || this.config?.database;
-    let sql = `SELECT * FROM ${quoteTable(name, db)}`;
+    if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid MySQL page');
+    let sql = `SELECT * FROM ${quoteTable(name, db, 'mysql')}`;
     if (orderBy && orderBy.length > 0) {
-      const clauses = orderBy.map(s => `${quoteId(s.column)} ${s.direction === 'desc' ? 'DESC' : 'ASC'}`);
+      const clauses = orderBy.map(s => `${quoteIdentifier(s.column, 'mysql')} ${s.direction === 'desc' ? 'DESC' : 'ASC'}`);
       sql += ` ORDER BY ${clauses.join(', ')}`;
     }
     sql += ` LIMIT ${limit} OFFSET ${offset}`;
-    const result = await this.execute(sql);
+    const result = await this.run(sql, limit);
     result.query = sql;
 
     if (!result.error && result.columns.length > 0) {
@@ -321,30 +384,14 @@ export class MysqlDriver implements DatabaseDriver {
         FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
       `, [db, name]);
-      const nullableMap = new Map<string, boolean>();
+      const byName = new Map(result.columns.map(c => [c.name, c]));
       for (const row of metaRaw as mysql.RowDataPacket[]) {
-        nullableMap.set(row.COLUMN_NAME, row.IS_NULLABLE === 'YES');
-      }
-      for (const col of result.columns) {
-        col.nullable = nullableMap.get(col.name) ?? true;
-      }
-
-      const [enumRaw] = await this.pool!.query(`
-        SELECT COLUMN_NAME, COLUMN_TYPE
-        FROM information_schema.COLUMNS
-        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-          AND DATA_TYPE IN ('enum', 'set')
-      `, [db, name]);
-      for (const row of enumRaw as mysql.RowDataPacket[]) {
-        const match = String(row.COLUMN_TYPE).match(/^(?:enum|set)\((.+)\)$/i);
-        if (match) {
-          const values = match[1].split(',').map((v: string) => v.trim().replace(/^'|'$/g, ''));
-          const col = result.columns.find(c => c.name === row.COLUMN_NAME);
-          if (col) col.enumValues = values;
-        }
+        const col = byName.get(row.COLUMN_NAME);
+        if (!col) continue;
+        col.nullable = row.IS_NULLABLE === 'YES';
+        col.enumValues = enumValues(row.COLUMN_TYPE);
       }
     }
-
     return result;
   }
 
@@ -361,51 +408,47 @@ export class MysqlDriver implements DatabaseDriver {
   async getTableObjects(name: string, schema?: string): Promise<TableObjects> {
     const db = schema || this.config?.database;
 
-    // Indexes
-    const [idxRaw] = await this.pool!.query(`
-      SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS columns,
-             NOT NON_UNIQUE AS is_unique, INDEX_TYPE
+    const [idxRows] = await this.pool!.query<mysql.RowDataPacket[]>(`
+      SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME != 'PRIMARY'
-      GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE
-      ORDER BY INDEX_NAME
+      ORDER BY INDEX_NAME, SEQ_IN_INDEX
     `, [db, name]);
-    const indexes: IndexInfo[] = (idxRaw as mysql.RowDataPacket[]).map(row => ({
-      name: row.INDEX_NAME,
-      columns: String(row.columns).split(','),
-      unique: Boolean(row.is_unique),
-      type: row.INDEX_TYPE,
-    }));
+    const indexes = new Map<string, IndexInfo>();
+    for (const row of idxRows) {
+      let index = indexes.get(row.INDEX_NAME);
+      if (!index) {
+        index = { name: row.INDEX_NAME, columns: [], unique: Number(row.NON_UNIQUE) === 0, type: row.INDEX_TYPE };
+        indexes.set(index.name, index);
+      }
+      if (row.COLUMN_NAME != null) index.columns.push(row.COLUMN_NAME);
+    }
 
-    // Constraints
-    const [conRaw] = await this.pool!.query(`
-      SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE,
-             GROUP_CONCAT(DISTINCT kcu.COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS columns,
-             kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME,
-             GROUP_CONCAT(DISTINCT kcu.REFERENCED_COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS ref_columns,
-             rc.DELETE_RULE, rc.UPDATE_RULE
+    const [conRows] = await this.pool!.query<mysql.RowDataPacket[]>(`
+      SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, kcu.COLUMN_NAME, kcu.REFERENCED_COLUMN_NAME,
+             kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME, rc.DELETE_RULE, rc.UPDATE_RULE
       FROM information_schema.TABLE_CONSTRAINTS tc
       LEFT JOIN information_schema.KEY_COLUMN_USAGE kcu
         ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME
       LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
-        ON tc.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND tc.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
+        ON tc.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND tc.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA AND tc.TABLE_NAME = rc.TABLE_NAME
       WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ?
-      GROUP BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE,
-               kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME,
-               rc.DELETE_RULE, rc.UPDATE_RULE
-      ORDER BY tc.CONSTRAINT_TYPE, tc.CONSTRAINT_NAME
+      ORDER BY tc.CONSTRAINT_TYPE, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
     `, [db, name]);
-    const constraints: ConstraintInfo[] = (conRaw as mysql.RowDataPacket[]).map(row => ({
-      name: row.CONSTRAINT_NAME,
-      type: row.CONSTRAINT_TYPE as ConstraintInfo['type'],
-      columns: String(row.columns || '').split(',').filter(Boolean),
-      referencedTable: row.CONSTRAINT_TYPE === 'FOREIGN KEY' && row.REFERENCED_TABLE_NAME
-        ? `${row.REFERENCED_TABLE_SCHEMA}.${row.REFERENCED_TABLE_NAME}` : undefined,
-      referencedColumns: row.CONSTRAINT_TYPE === 'FOREIGN KEY' && row.ref_columns
-        ? String(row.ref_columns).split(',').filter(Boolean) : undefined,
-      onDelete: row.DELETE_RULE ?? undefined,
-      onUpdate: row.UPDATE_RULE ?? undefined,
-    }));
+    const constraints = new Map<string, ConstraintInfo>();
+    for (const row of conRows) {
+      let constraint = constraints.get(row.CONSTRAINT_NAME);
+      if (!constraint) {
+        constraint = {
+          name: row.CONSTRAINT_NAME, type: row.CONSTRAINT_TYPE, columns: [],
+          referencedTable: row.REFERENCED_TABLE_NAME ? `${row.REFERENCED_TABLE_SCHEMA}.${row.REFERENCED_TABLE_NAME}` : undefined,
+          onDelete: row.DELETE_RULE ?? undefined, onUpdate: row.UPDATE_RULE ?? undefined,
+        };
+        constraints.set(constraint.name, constraint);
+      }
+      if (row.COLUMN_NAME != null) constraint.columns.push(row.COLUMN_NAME);
+      if (row.REFERENCED_COLUMN_NAME != null) (constraint.referencedColumns ??= []).push(row.REFERENCED_COLUMN_NAME);
+    }
 
     // Triggers
     const [trigRaw] = await this.pool!.query(`
@@ -421,7 +464,7 @@ export class MysqlDriver implements DatabaseDriver {
       definition: row.ACTION_STATEMENT,
     }));
 
-    return { indexes, constraints, triggers, sequences: [] };
+    return { indexes: [...indexes.values()], constraints: [...constraints.values()], triggers, sequences: [] };
   }
 
   async getTableStatistics(name: string, schema?: string): Promise<TableStatistic[]> {
@@ -456,9 +499,9 @@ export class MysqlDriver implements DatabaseDriver {
       { key: 'total_size', label: 'Total size', value: toNumber(row?.total_size), unit: 'bytes' },
       { key: 'data_free', label: 'Free space', value: toNumber(row?.DATA_FREE), unit: 'bytes', badWhen: 'higher' },
       { key: 'avg_row_length', label: 'Avg row length', value: toNumber(row?.AVG_ROW_LENGTH), unit: 'bytes' },
-      { key: 'auto_increment', label: 'Auto increment', value: toNumber(row?.AUTO_INCREMENT), unit: 'count' },
+      { key: 'auto_increment', label: 'Auto increment', value: row?.AUTO_INCREMENT ?? null, unit: 'count' },
       { key: 'create_time', label: 'Created', value: toDate(row?.CREATE_TIME), unit: 'date' },
-      { key: 'update_time', label: 'Last updated', value: toDate(row?.UPDATE_TIME), unit: 'date' },
+      { key: 'last_modified', label: 'Last updated', value: toDate(row?.UPDATE_TIME), unit: 'date' },
       { key: 'engine', label: 'Engine', value: row?.ENGINE ?? null, unit: 'text' },
       { key: 'collation', label: 'Collation', value: row?.TABLE_COLLATION ?? null, unit: 'text' },
     ];
@@ -466,7 +509,9 @@ export class MysqlDriver implements DatabaseDriver {
 
   async getCompletions(): Promise<CompletionItem[]> {
     const db = this.config?.database;
-    if (!db) return [];
+    if (!db) {
+      return (await this.databases()).map(label => ({ label, kind: 'schema' }));
+    }
     const items: CompletionItem[] = [];
 
     const [tablesRaw] = await this.pool!.query(`
@@ -489,31 +534,55 @@ export class MysqlDriver implements DatabaseDriver {
       ORDER BY TABLE_NAME, ORDINAL_POSITION
     `, [db]);
 
-    const [enumRaw] = await this.pool!.query(`
-      SELECT COLUMN_NAME, TABLE_NAME, COLUMN_TYPE
-      FROM information_schema.COLUMNS
-      WHERE TABLE_SCHEMA = ? AND DATA_TYPE IN ('enum', 'set')
-    `, [db]);
-    const enumMap = new Map<string, string[]>();
-    for (const r of enumRaw as mysql.RowDataPacket[]) {
-      const match = String(r.COLUMN_TYPE).match(/^(?:enum|set)\((.+)\)$/i);
-      if (match) {
-        enumMap.set(`${r.TABLE_NAME}.${r.COLUMN_NAME}`, match[1].split(',').map((v: string) => v.trim().replace(/^'|'$/g, '')));
-      }
-    }
-
     for (const r of colsRaw as mysql.RowDataPacket[]) {
       items.push({
         label: r.COLUMN_NAME,
         kind: 'column',
         detail: r.COLUMN_TYPE,
         parent: r.TABLE_NAME,
-        enumValues: enumMap.get(`${r.TABLE_NAME}.${r.COLUMN_NAME}`),
+        enumValues: enumValues(r.COLUMN_TYPE),
       });
     }
 
     return items;
   }
+}
+
+// Drain the complete response before releasing the connection, retaining only
+// the requested window of the first result set, even for stored procedures.
+function readResult(conn: PoolConnection, query: string, limit: number): Promise<Omit<QueryResult, 'executionTimeMs'>> {
+  return new Promise((resolve, reject) => {
+    const rows: QueryResult['rows'] = [];
+    let columns: QueryColumn[] = [];
+    let affectedRows: number | undefined;
+    let truncated = false;
+    let sets = 0;
+    let isRow = false;
+    conn.query(query)
+      .on('fields', fields => {
+        // mysql2 emits an array for a row set and undefined for an OK packet.
+        isRow = false;
+        if (!Array.isArray(fields)) return;
+        isRow = true;
+        if (++sets > 1) { truncated = true; return; }
+        columns = fields.map((field: mysql.FieldPacket) => ({
+          name: field.name,
+          dataType: mysqlTypeToString(field.type, typeof field.flags === 'number' ? field.flags : undefined),
+        }));
+      })
+      .on('result', row => {
+        if (!sets) {
+          affectedRows = row.affectedRows;
+          columns = [{ name: 'status', dataType: 'string' }];
+          rows.push({ status: `OK — ${affectedRows} row(s) affected` });
+        } else if (isRow && sets === 1) {
+          if (rows.length < limit) rows.push(row as mysql.RowDataPacket);
+          else truncated = true;
+        }
+      })
+      .on('error', reject)
+      .on('end', () => resolve({ columns, rows, rowCount: rows.length, affectedRows, truncated }));
+  });
 }
 
 function mysqlTypeToString(typeId: number | undefined, flags: number | undefined): string {

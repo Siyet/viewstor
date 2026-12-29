@@ -612,10 +612,10 @@ describe('Workflow 6: DBeaver import -> connection configs round-trip', () => {
   it('produces warnings for unsupported DB types', () => {
     const dbeaverJson = JSON.stringify({
       connections: {
-        'mssql-prod': {
-          provider: 'mssql',
-          name: 'MSSQL Production',
-          configuration: { host: 'mssql.example.com', port: '1433' },
+        'db2-prod': {
+          provider: 'db2',
+          name: 'DB2 Production',
+          configuration: { host: 'db2.example.com', port: '50000' },
         },
         'oracle-legacy': {
           provider: 'oracle',
@@ -634,7 +634,7 @@ describe('Workflow 6: DBeaver import -> connection configs round-trip', () => {
 
     // Two unsupported providers should produce warnings
     expect(result.warnings).toHaveLength(2);
-    expect(result.warnings[0]).toContain('mssql');
+    expect(result.warnings[0]).toContain('db2');
     expect(result.warnings[1]).toContain('oracle');
 
     // Only the valid PostgreSQL connection is imported
