@@ -256,20 +256,22 @@ Two MCP interfaces — pick the one that fits your workflow:
 | `viewstor.mcp.openQuery` | Open SQL editor with query text (optionally execute one statement) |
 | `viewstor.mcp.openTableData` | Open table data view with optional custom query |
 
-**Standalone MCP server** (for Claude Code, Cline — CLI agents running outside VS Code):
+**Standalone MCP server** (for Qwen Code, Claude Code and Cline)
 
-The extension installs a launcher at `~/.viewstor/mcp-server.js` that auto-updates on each activation — no manual path changes needed when the extension updates.
+Open Viewstor in VS Code to create the launcher at `~/.viewstor/mcp-server.js`. Viewstor updates it on each activation. The MCP client needs `node` on its PATH.
 
-**Quick setup:** `Ctrl+Shift+P` → **Viewstor: Setup MCP** → **Copy Config** → paste into your agent's MCP config.
+In the Command Palette, run **Viewstor: Setup MCP Server** and select **Copy Config**. Merge the copied JSON into your client’s settings.
 
-Or add manually:
+For **Qwen Code**, use `~/.qwen/settings.json`. If `mcpServers` already exists, add only the `viewstor` entry to it. Run `qwen mcp list` and check that `viewstor` shows `Connected`.
+
+For manual setup, replace `/home/alex` below with the absolute path to your home directory. Qwen Code passes `~` in `args` literally to Node.js.
 
 ```json
 {
   "mcpServers": {
     "viewstor": {
       "command": "node",
-      "args": ["~/.viewstor/mcp-server.js"]
+      "args": ["/home/alex/.viewstor/mcp-server.js"]
     }
   }
 }
