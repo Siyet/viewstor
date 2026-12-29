@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { stringifyCell, computeRowDiff, computeSchemaDiff, computeObjectsDiff, computeStatsDiff, formatStatValue, toggleFilter, exportDiffAsCsv, exportDiffAsJson, buildDefaultDiffQuery, isReadOnlyStatement, computeNWayRowDiff, computeNWaySchemaDiff, computeNWayStatsDiff, nwayToLegacyRowDiff } from '../diff/diffEngine';
+import { stringifyCell, computeRowDiff, computeSchemaDiff, computeObjectsDiff, computeStatsDiff, formatStatValue, toggleFilter, exportDiffAsCsv, exportDiffAsJson, buildDefaultDiffQuery, isReadOnlyStatement,
+  computeNWayRowDiff, computeNWaySchemaDiff, computeNWayStatsDiff, nwayToLegacyRowDiff,
+} from '../diff/diffEngine';
 import { DiffSource, DiffOptions, NWayDiffOptions } from '../diff/diffTypes';
-import { ColumnInfo, TableStatistic } from '../types/schema';
+import { ColumnInfo, TableStatistic, COMMON_STAT_KEYS } from '../types/schema';
 
 // --- stringifyCell ---
 
@@ -144,6 +146,63 @@ describe('computeRowDiff', () => {
     expect(result.matched[0].changedColumns).toHaveLength(0);
   });
 
+  it('treats equivalent numeric representations from different drivers as equal', () => {
+    const left: DiffSource = {
+      label: 'PostgreSQL',
+      columns: [
+        { name: 'id', dataType: 'bigint' },
+        { name: 'total_amount', dataType: 'numeric' },
+      ],
+      rows: [{ id: '14', total_amount: '716.90' }],
+    };
+    const right: DiffSource = {
+      label: 'ClickHouse',
+      columns: [
+        { name: 'id', dataType: 'UInt64' },
+        { name: 'total_amount', dataType: 'Decimal(38, 2)' },
+      ],
+      rows: [{ id: 14, total_amount: 716.9 }],
+    };
+
+    const result = computeRowDiff(left, right, defaultOptions(['id']));
+    expect(result.summary.unchanged).toBe(1);
+    expect(result.matched[0].changedColumns).toEqual([]);
+  });
+
+  it('compares very large numeric strings exactly without Number precision loss', () => {
+    const left: DiffSource = {
+      label: 'PostgreSQL',
+      columns: [{ name: 'id', dataType: 'numeric' }],
+      rows: [{ id: '9007199254740992' }],
+    };
+    const right: DiffSource = {
+      label: 'ClickHouse',
+      columns: [{ name: 'id', dataType: 'Decimal(38, 0)' }],
+      rows: [{ id: '9007199254740993' }],
+    };
+
+    const result = computeRowDiff(left, right, defaultOptions(['id']));
+    expect(result.summary.removed).toBe(1);
+    expect(result.summary.added).toBe(1);
+  });
+
+  it('keeps text values with leading zeroes distinct from numeric-looking values', () => {
+    const left: DiffSource = {
+      label: 'left',
+      columns: [{ name: 'id', dataType: 'text' }],
+      rows: [{ id: '001' }],
+    };
+    const right: DiffSource = {
+      label: 'right',
+      columns: [{ name: 'id', dataType: 'varchar' }],
+      rows: [{ id: 1 }],
+    };
+
+    const result = computeRowDiff(left, right, defaultOptions(['id']));
+    expect(result.summary.removed).toBe(1);
+    expect(result.summary.added).toBe(1);
+  });
+
   it('empty tables produce zero diffs', () => {
     const result = computeRowDiff(makeSource([]), makeSource([]), defaultOptions(['id']));
     expect(result.summary.total).toBe(0);
@@ -182,6 +241,117 @@ describe('computeRowDiff', () => {
     expect(result.matched).toHaveLength(1);
     expect(result.matched[0].changedColumns).toContain('name');
     expect(result.matched[0].changedColumns).toContain('email');
+  });
+
+  it('compares only selected shared columns when table and view schemas differ', () => {
+    const customers = makeSource([
+      { id: 1, name: 'Alice', email: 'alice@example.com' },
+      { id: 2, name: 'Bob', email: 'bob@example.com' },
+    ], ['id', 'name', 'email']);
+    const summary = makeSource([
+      { id: 1, name: 'Alice', order_count: 3 },
+      { id: 2, name: 'Bob', order_count: 5 },
+    ], ['id', 'name', 'order_count']);
+
+    const result = computeRowDiff(customers, summary, {
+      keyColumns: ['id'],
+      compareColumns: ['id', 'name'],
+      rowLimit: 10000,
+    });
+
+    expect(result.allColumns).toEqual(['id', 'name']);
+    expect(result.summary).toMatchObject({ unchanged: 2, changed: 0, added: 0, removed: 0 });
+    expect(result.matched.every(row => row.changedColumns.length === 0)).toBe(true);
+  });
+
+  it('compares explicitly mapped columns with different names', () => {
+    const left = makeSource([{ id: 1, lifetime_value: '716.90' }], ['id', 'lifetime_value']);
+    left.columns[1].dataType = 'numeric';
+    const right = makeSource([{ id: 1, total_value: 716.9 }], ['id', 'total_value']);
+    right.columns[1].dataType = 'Decimal(12, 2)';
+
+    const result = computeRowDiff(left, right, {
+      keyColumns: ['id'],
+      columnMappings: [
+        { label: 'id', left: 'id', right: 'id' },
+        { label: 'lifetime_value ↔ total_value', left: 'lifetime_value', right: 'total_value' },
+      ],
+      rowLimit: 10000,
+    });
+
+    expect(result.allColumns).toEqual(['id', 'lifetime_value ↔ total_value']);
+    expect(result.summary.unchanged).toBe(1);
+    expect(result.matched[0].left['lifetime_value ↔ total_value']).toBe('716.90');
+    expect(result.matched[0].right['lifetime_value ↔ total_value']).toBe(716.9);
+  });
+
+  it('treats PostgreSQL booleans and SQLite integer flags as equal', () => {
+    const postgres: DiffSource = {
+      label: 'PostgreSQL',
+      columns: [
+        { name: 'id', dataType: 'bigint' },
+        { name: 'active', dataType: 'boolean' },
+      ],
+      rows: [{ id: 1, active: true }, { id: 2, active: false }],
+    };
+    const sqlite: DiffSource = {
+      label: 'SQLite',
+      columns: [
+        { name: 'id', dataType: 'INTEGER' },
+        { name: 'active', dataType: 'INTEGER' },
+      ],
+      rows: [{ id: 1, active: 1 }, { id: 2, active: 0 }],
+    };
+
+    const result = computeRowDiff(postgres, sqlite, defaultOptions(['id']));
+
+    expect(result.summary).toMatchObject({ unchanged: 2, changed: 0 });
+    expect(result.matched.every(row => row.changedColumns.length === 0)).toBe(true);
+  });
+
+  it('does not coerce arbitrary integer and text values to booleans', () => {
+    const left: DiffSource = {
+      label: 'left',
+      columns: [{ name: 'id', dataType: 'integer' }, { name: 'value', dataType: 'integer' }],
+      rows: [{ id: 1, value: 1 }],
+    };
+    const right: DiffSource = {
+      label: 'right',
+      columns: [{ name: 'id', dataType: 'integer' }, { name: 'value', dataType: 'text' }],
+      rows: [{ id: 1, value: true }],
+    };
+
+    expect(computeRowDiff(left, right, defaultOptions(['id'])).summary.changed).toBe(1);
+  });
+
+  it('treats PostgreSQL timestamps and equivalent SQLite UTC text as equal', () => {
+    const postgres: DiffSource = {
+      label: 'PostgreSQL',
+      columns: [{ name: 'id', dataType: 'bigint' }, { name: 'created_at', dataType: 'timestamptz' }],
+      rows: [{ id: 1, created_at: new Date('2026-01-01T01:00:00.000Z') }],
+    };
+    const sqlite: DiffSource = {
+      label: 'SQLite',
+      columns: [{ name: 'id', dataType: 'INTEGER' }, { name: 'created_at', dataType: 'TEXT' }],
+      rows: [{ id: 1, created_at: '2026-01-01 01:00:00' }],
+    };
+
+    expect(computeRowDiff(postgres, sqlite, defaultOptions(['id'])).summary.unchanged).toBe(1);
+  });
+
+  it('keeps genuinely different temporal values distinct', () => {
+    const left: DiffSource = {
+      label: 'left',
+      columns: [{ name: 'id', dataType: 'integer' }, { name: 'created_at', dataType: 'timestamp' }],
+      rows: [{ id: 1, created_at: '2026-01-01 01:00:00' }],
+    };
+    const right: DiffSource = {
+      label: 'right',
+      columns: [{ name: 'id', dataType: 'integer' }, { name: 'created_at', dataType: 'text' }],
+      rows: [{ id: 1, created_at: '2026-01-01 02:00:00' }],
+    };
+
+    expect(computeRowDiff(left, right, defaultOptions(['id'])).summary.changed).toBe(1);
   });
 
   it('duplicate keys: last occurrence wins', () => {
@@ -705,6 +875,161 @@ describe('computeStatsDiff', () => {
     expect(result.items[0].status).toBe('differs');
     expect(result.items[0].delta).toBeUndefined();
   });
+
+  // ---- Cross-type comparison (#74): intersect metric keys, count hidden per-side ----
+
+  describe('cross-type mode', () => {
+    const comparableMetrics = new Map([
+      ['row_count', { label: 'Row count', unit: 'count' as const }],
+      ['total_size', { label: 'Total size', unit: 'bytes' as const }],
+    ]);
+    const pgStats: TableStatistic[] = [
+      { key: 'row_count', label: 'Row count', value: 1000, unit: 'count' },
+      { key: 'total_size', label: 'Total size', value: 1024, unit: 'bytes' },
+      { key: 'dead_tuples', label: 'Dead tuples', value: 10, unit: 'count', badWhen: 'higher' },
+      { key: 'last_vacuum', label: 'Last vacuum', value: '2026-01-01T00:00:00Z', unit: 'date' },
+      { key: 'autovacuum_count', label: 'Autovacuums', value: 5, unit: 'count' },
+    ];
+    const chStats: TableStatistic[] = [
+      { key: 'row_count', label: 'Row count', value: 1500, unit: 'count' },
+      { key: 'total_size', label: 'Total size', value: 2048, unit: 'bytes' },
+      { key: 'parts_count', label: 'Parts', value: 12, unit: 'count' },
+      { key: 'compressed_size', label: 'Compressed size', value: 512, unit: 'bytes' },
+    ];
+
+    it('defines the normalized driver presence contract independently of comparability', () => {
+      expect(COMMON_STAT_KEYS).toEqual(['row_count', 'total_size', 'last_modified']);
+      const result = computeStatsDiff(pgStats, chStats, { crossType: true });
+      expect(result.items.map(item => item.key)).toEqual(['row_count']);
+      expect(result.items.some(item => item.key === 'total_size')).toBe(false);
+    });
+
+    it('restricts items to the intersection of keys', () => {
+      const result = computeStatsDiff(pgStats, chStats, { crossType: true, comparableMetrics });
+      expect(result.items.map(i => i.key)).toEqual(['row_count', 'total_size']);
+    });
+
+    it('reports hidden per-side counts in summary', () => {
+      const result = computeStatsDiff(pgStats, chStats, { crossType: true, comparableMetrics });
+      expect(result.summary.crossType).toBe(true);
+      expect(result.summary.leftHiddenCount).toBe(3); // dead_tuples, last_vacuum, autovacuum_count
+      expect(result.summary.rightHiddenCount).toBe(2); // parts_count, compressed_size
+    });
+
+    it('still computes delta/deltaPercent for common numeric metrics', () => {
+      const result = computeStatsDiff(pgStats, chStats, { crossType: true, comparableMetrics });
+      const rowCount = result.items.find(i => i.key === 'row_count')!;
+      expect(rowCount.delta).toBe(500);
+      expect(rowCount.deltaPercent).toBe(50);
+      expect(rowCount.status).toBe('differs');
+    });
+
+    it('never emits leftOnly/rightOnly statuses in cross-type mode', () => {
+      const result = computeStatsDiff(pgStats, chStats, { crossType: true, comparableMetrics });
+      for (const item of result.items) {
+        expect(item.status).not.toBe('leftOnly');
+        expect(item.status).not.toBe('rightOnly');
+      }
+    });
+
+    it('same-type mode (default) keeps existing union behaviour', () => {
+      const result = computeStatsDiff(pgStats, chStats);
+      expect(result.summary.crossType).toBe(false);
+      expect(result.summary.leftHiddenCount).toBe(0);
+      expect(result.summary.rightHiddenCount).toBe(0);
+      // Union order: pg keys first, then ch-only keys.
+      expect(result.items.map(i => i.key)).toEqual([
+        'row_count', 'total_size', 'dead_tuples', 'last_vacuum', 'autovacuum_count',
+        'parts_count', 'compressed_size',
+      ]);
+      expect(result.items.find(i => i.key === 'dead_tuples')!.status).toBe('leftOnly');
+      expect(result.items.find(i => i.key === 'parts_count')!.status).toBe('rightOnly');
+    });
+
+    it('explicit crossType:false behaves like default (union)', () => {
+      const a = computeStatsDiff(pgStats, chStats);
+      const b = computeStatsDiff(pgStats, chStats, { crossType: false });
+      expect(b.items.map(i => i.key)).toEqual(a.items.map(i => i.key));
+      expect(b.summary.crossType).toBe(false);
+    });
+
+    it('empty intersection → items empty, both counts populated', () => {
+      const left: TableStatistic[] = [{ key: 'pg_only', label: 'PG only', value: 1, unit: 'count' }];
+      const right: TableStatistic[] = [{ key: 'ch_only', label: 'CH only', value: 1, unit: 'count' }];
+      const result = computeStatsDiff(left, right, {
+        crossType: true,
+        comparableMetrics: new Map(),
+      });
+      expect(result.items).toEqual([]);
+      expect(result.summary.leftHiddenCount).toBe(1);
+      expect(result.summary.rightHiddenCount).toBe(1);
+    });
+
+    it('full intersection → zero hidden counts', () => {
+      const result = computeStatsDiff(pgStats.slice(0, 2), chStats.slice(0, 2), { crossType: true, comparableMetrics });
+      expect(result.items).toHaveLength(2);
+      expect(result.summary.leftHiddenCount).toBe(0);
+      expect(result.summary.rightHiddenCount).toBe(0);
+    });
+
+    it('handles undefined inputs in cross-type mode', () => {
+      const onlyRight = computeStatsDiff(undefined, chStats, { crossType: true, comparableMetrics });
+      expect(onlyRight.items).toEqual([]);
+      expect(onlyRight.summary.leftHiddenCount).toBe(0);
+      expect(onlyRight.summary.rightHiddenCount).toBe(chStats.length);
+
+      const onlyLeft = computeStatsDiff(pgStats, undefined, { crossType: true, comparableMetrics });
+      expect(onlyLeft.items).toEqual([]);
+      expect(onlyLeft.summary.leftHiddenCount).toBe(pgStats.length);
+      expect(onlyLeft.summary.rightHiddenCount).toBe(0);
+    });
+
+    it('uses an explicit semantic allowlist instead of trusting raw key collisions', () => {
+      const result = computeStatsDiff(pgStats, chStats, {
+        crossType: true,
+        comparableMetrics: new Map([['row_count', { label: 'Comparable row count', unit: 'count' }]]),
+      });
+      expect(result.items.map(item => item.key)).toEqual(['row_count']);
+      expect(result.summary.leftHiddenCount).toBe(4);
+      expect(result.summary.rightHiddenCount).toBe(3);
+      expect(result.items[0].label).toBe('Comparable row count');
+    });
+
+    it('rejects a shared key whose units differ', () => {
+      const left: TableStatistic[] = [{ key: 'shared', label: 'Shared', value: 10, unit: 'bytes' }];
+      const right: TableStatistic[] = [{ key: 'shared', label: 'Shared', value: 10, unit: 'count' }];
+      const result = computeStatsDiff(left, right, {
+        crossType: true,
+        comparableMetrics: new Map([['shared', { label: 'Shared', unit: 'bytes' }]]),
+      });
+      expect(result.items).toEqual([]);
+      expect(result.summary.leftHiddenCount).toBe(1);
+      expect(result.summary.rightHiddenCount).toBe(1);
+    });
+  });
+
+  it('deduplicates metric keys deterministically', () => {
+    const left: TableStatistic[] = [
+      { key: 'a', label: 'First A', value: 1, unit: 'count' },
+      { key: 'a', label: 'Second A', value: 2, unit: 'count' },
+    ];
+    const right: TableStatistic[] = [
+      { key: 'a', label: 'A', value: 3, unit: 'count' },
+      { key: 'b', label: 'First B', value: 4, unit: 'count' },
+      { key: 'b', label: 'Second B', value: 5, unit: 'count' },
+    ];
+    const result = computeStatsDiff(left, right);
+    expect(result.items.map(item => item.key)).toEqual(['a', 'b']);
+    expect(result.items[0].label).toBe('First A');
+    expect(result.items[0].leftValue).toBe(1);
+    expect(result.items[1].rightValue).toBe(4);
+  });
+
+  it('keeps directional coloring only when both sides agree', () => {
+    const left: TableStatistic[] = [{ key: 'x', label: 'X', value: 1, unit: 'count', badWhen: 'higher' }];
+    const right: TableStatistic[] = [{ key: 'x', label: 'X', value: 2, unit: 'count', badWhen: 'lower' }];
+    expect(computeStatsDiff(left, right).items[0].badWhen).toBeUndefined();
+  });
 });
 
 // --- formatStatValue ---
@@ -823,6 +1148,11 @@ describe('buildDefaultDiffQuery', () => {
     expect(buildDefaultDiffQuery('t', undefined, 1)).toBe('SELECT * FROM t LIMIT 1');
     expect(buildDefaultDiffQuery('t', undefined, 99999)).toBe('SELECT * FROM t LIMIT 99999');
   });
+
+  it('uses TOP(N) for MSSQL', () => {
+    expect(buildDefaultDiffQuery('users', 'dbo', 100, 'mssql')).toBe('SELECT TOP(100) * FROM dbo.users');
+    expect(buildDefaultDiffQuery('order', undefined, 50, 'mssql')).toBe('SELECT TOP(50) * FROM "order"');
+  });
 });
 
 // --- isReadOnlyStatement ---
@@ -851,10 +1181,6 @@ describe('isReadOnlyStatement', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// N-way (multi-source) diff
-// ---------------------------------------------------------------------------
-
 function nwayOptions(keyColumns: string[], rowLimit = 10000, referenceIndex = 0): NWayDiffOptions {
   return { keyColumns, rowLimit, referenceIndex };
 }
@@ -880,12 +1206,134 @@ describe('computeNWayRowDiff', () => {
     const nway = computeNWayRowDiff([left, right], opts);
     const converted = nwayToLegacyRowDiff(nway);
 
-    expect(converted.summary).toEqual(legacy.summary);
-    expect(converted.allColumns.sort()).toEqual(legacy.allColumns.sort());
-    expect(converted.leftOnly.length).toBe(legacy.leftOnly.length);
-    expect(converted.rightOnly.length).toBe(legacy.rightOnly.length);
-    expect(converted.matched.length).toBe(legacy.matched.length);
-    expect(converted.truncated).toBe(legacy.truncated);
+    expect(converted).toStrictEqual(legacy);
+  });
+
+  it('preserves duplicates and source order when converting either reference back to two tables', () => {
+    const left = makeSource([{ id: 1, v: 'old' }, { id: 1, v: 'new' }]);
+    const right = makeSource([{ id: 1, v: 'new' }, { id: 2, v: 'x' }, { id: 2, v: 'y' }]);
+    const options = nwayOptions(['id'], 100, 1);
+    const result = computeNWayRowDiff([left, right], options);
+    expect(result.summary).toEqual({ added: 0, removed: 2, total: 4, changed: 1, unchanged: 1 });
+    expect(nwayToLegacyRowDiff(result)).toStrictEqual(computeRowDiff(left, right, options));
+  });
+
+  it('projects differently named columns for two tables only', () => {
+    const left = makeSource([{ id: 1, a: 'same' }]);
+    const right = makeSource([{ id: 1, b: 'same' }]);
+    const options = { ...nwayOptions(['id']), columnMappings: [
+      { label: 'id', left: 'id', right: 'id' }, { label: 'value', left: 'a', right: 'b' },
+    ] };
+    const diff = computeNWayRowDiff([left, right], options);
+    expect(nwayToLegacyRowDiff(diff)).toStrictEqual(computeRowDiff(left, right, options));
+    expect(() => computeNWayRowDiff([left, right, left], options)).toThrow(/mapping/i);
+  });
+
+  it('counts a missing peer even if the key is the only column', () => {
+    const data = makeSource([{ id: 4 }]);
+    const empty = makeSource([], ['id']);
+    const result = computeNWayRowDiff([empty, data, data], nwayOptions(['id'], 10, 2));
+    expect(result.matched[0].values).toEqual([null, { id: 4 }, { id: 4 }]);
+    expect(result.summary).toEqual({ total: 1, added: 0, removed: 0, changed: 1, unchanged: 0 });
+  });
+
+  it('counts a new key once and keeps its rows from both peers', () => {
+    const a = makeSource([{ id: 2, name: 'a' }]);
+    const b = makeSource([{ id: 2, name: 'b' }]);
+    const result = computeNWayRowDiff([a, makeSource([], ['id']), b], nwayOptions(['id'], 10, 1));
+    expect(result.sourceOnly).toEqual([a.rows, [], b.rows]);
+    expect(result.summary).toEqual({ total: 1, added: 1, removed: 0, changed: 0, unchanged: 0 });
+  });
+
+  it('matches signed integer keys with exact decimal representations at both source counts', () => {
+    const ints = makeSource([-0, -12000, 1000000000000000, Number.MAX_SAFE_INTEGER].map(id => ({ id })));
+    const decimals = makeSource(['-1.20e4', '9007199254740991.0', '0.00', '1e15'].map(id => ({ id })));
+    ints.columns[0].dataType = 'bigint';
+    decimals.columns[0].dataType = 'numeric';
+    const opts = nwayOptions(['id']);
+    expect(computeRowDiff(ints, decimals, opts).summary.unchanged).toBe(4);
+    const result = computeNWayRowDiff([ints, decimals, ints], opts);
+    expect(result.summary.unchanged).toBe(4);
+    expect(result.matched.map(row => row.values[1]?.id)).toEqual(['0.00', '-1.20e4', '1e15', '9007199254740991.0']);
+  });
+
+  it('does not round a decimal key onto a safe integer', () => {
+    const a = makeSource([{ id: 1 }, { id: '1.00000000000000001' }, { id: '1e-400' }, { id: 0 }]);
+    const b = makeSource([{ id: '0.00' }, { id: '1e0' }]);
+    for (const source of [a, b]) source.columns[0].dataType = 'decimal';
+    const result = computeNWayRowDiff([a, b, b], nwayOptions(['id']));
+    expect(result.sourceOnly[0]).toEqual([a.rows[1], a.rows[2]]);
+    expect(result.matched.map(row => row.values[1]?.id)).toEqual(['1e0', '0.00']);
+  });
+
+  it('compares only own fields, including column names shared with Object.prototype', () => {
+    const reference = makeSource([{ id: 1, name: null, constructor: null }]);
+    const peer = makeSource([Object.assign(Object.create({ name: 'inherited' }), { id: 1 })]);
+    const plain = makeSource([{ id: 1 }]);
+    expect(computeNWayRowDiff([reference, peer, plain], nwayOptions(['id'])).summary.unchanged).toBe(1);
+    const selected = { ...nwayOptions(['id']), compareColumns: ['name'] };
+    expect(computeNWayRowDiff([reference, peer, plain], selected).summary.unchanged).toBe(1);
+  });
+
+  it('compares typed decimal keys and flag values without coercing text', () => {
+    const a = makeSource([{ id: '2.00', flag: true, code: '012' }]);
+    const b = makeSource([{ id: 2, flag: 1, code: '12' }]);
+    a.columns[0].dataType = 'numeric';
+    b.columns[0].dataType = 'UInt32';
+    a.columns[1].dataType = 'boolean';
+    b.columns[1].dataType = 'integer';
+    const options = nwayOptions(['id']);
+    const result = computeNWayRowDiff([a, b, b], options);
+    expect(result.matched[0].changedColumns).toEqual(['code']);
+    const selected = computeNWayRowDiff([a, b, b], { ...options, compareColumns: ['flag'] });
+    expect(selected.allColumns).toEqual(['id', 'flag']);
+    expect(selected.summary.unchanged).toBe(1);
+  });
+
+  it('keeps SQL null, the text NULL and embedded key separators distinct', () => {
+    const left = makeSource([{ a: 'x\0y', b: 'z' }, { a: null, b: 'z' }]);
+    const peer = makeSource([{ a: 'x', b: 'y\0z' }, { a: 'NULL', b: 'z' }]);
+    const result = computeNWayRowDiff([left, peer, peer], nwayOptions(['a', 'b']));
+    expect(result.summary).toEqual({ total: 4, added: 2, removed: 2, changed: 0, unchanged: 0 });
+  });
+
+  it('normalizes each peer independently and excludes unselected values', () => {
+    const ref = makeSource([{ id: '2.00', ignore: 1 }]);
+    const numeric = makeSource([{ id: 2, ignore: 2 }]);
+    ref.columns[0].dataType = 'numeric';
+    numeric.columns[0].dataType = 'integer';
+    const text = makeSource([{ id: '2.00' }]);
+    const opts = { ...nwayOptions(['id']), compareColumns: [] };
+    const result = computeNWayRowDiff([numeric, ref, text], { ...opts, referenceIndex: 1 });
+    expect(result.summary.unchanged).toBe(1);
+    expect(result.matched[0].values).toEqual([{ id: 2 }, { id: '2.00' }, { id: '2.00' }]);
+    expect(computeNWayRowDiff([ref, numeric, makeSource([{ id: '2' }])], opts).summary.added).toBe(1);
+  });
+
+  it('keeps the count of new numeric keys stable when adding a text table', () => {
+    const ref = makeSource([], ['id']);
+    const a = makeSource([{ id: '1.00' }]);
+    const b = makeSource([{ id: 1 }]);
+    for (const source of [ref, a, b]) source.columns[0].dataType = 'numeric';
+    const result = computeNWayRowDiff([ref, a, b, makeSource([], ['id'])], nwayOptions(['id']));
+    expect(result.summary.added).toBe(1);
+    expect(result.sourceOnly).toEqual([[], a.rows, b.rows, []]);
+    for (const id of ['X', '1', '1.00']) {
+      const mixed = computeNWayRowDiff([ref, a, b, makeSource([{ id }])], nwayOptions(['id']));
+      expect(mixed.summary).toMatchObject({ total: 2, added: 2 });
+    }
+  });
+
+  it('rejects ambiguous N-way matches and invalid source selections', () => {
+    const a = makeSource([{ id: 1 }]);
+    const bad = makeSource([{ id: 1 }, { id: 1 }]);
+    const options = nwayOptions(['id']);
+    expect(() => computeNWayRowDiff([a, a, makeSource([], ['name'])], options)).toThrow(/missing key/i);
+    expect(() => computeNWayRowDiff([a, a, a], { ...options, rowLimit: -1 })).toThrow(/rowLimit/);
+    expect(() => computeNWayRowDiff([a, bad, a], options)).toThrow(/duplicate key/i);
+    expect(() => computeNWayRowDiff([a, a, makeSource([{ x: 1 }])], options)).toThrow(/missing key/i);
+    expect(() => computeNWayRowDiff([a, a, a], { ...options, referenceIndex: 0.5 })).toThrow(/referenceIndex/);
+    expect(() => computeNWayRowDiff(Array(6).fill(a), options)).toThrow(/2 to 5/);
   });
 
   it('nwayToLegacyRowDiff throws for more than 2 sources', () => {
@@ -916,12 +1364,12 @@ describe('computeNWayRowDiff', () => {
 
     expect(result.sourceCount).toBe(3);
     // id=1: unchanged across reference (s0) — s1 matches, s2 matches
-    const row1 = result.matched.find(m => m.key === '1');
+    const row1 = result.matched.find(m => m.values[0]?.id === 1);
     expect(row1).toBeDefined();
     expect(row1!.changedColumns).toHaveLength(0);
 
     // id=2: changed (s1 has 'Robert', s2 doesn't have it → null in values[2])
-    const row2 = result.matched.find(m => m.key === '2');
+    const row2 = result.matched.find(m => m.values[0]?.id === 2);
     expect(row2).toBeDefined();
     expect(row2!.changedColumns).toContain('name');
     expect(row2!.values[0]).toBeTruthy();
@@ -929,16 +1377,12 @@ describe('computeNWayRowDiff', () => {
     expect(row2!.values[2]).toBeNull();
 
     // id=3: in s0 and s2 but not s1 → matched (at least one non-ref present)
-    const row3 = result.matched.find(m => m.key === '3');
+    const row3 = result.matched.find(m => m.values[0]?.id === 3);
     expect(row3).toBeDefined();
     expect(row3!.values[1]).toBeNull();
     expect(row3!.changedColumns).toContain('name');
 
-    // id=5: only in s1 → added
-    expect(result.summary.added).toBeGreaterThanOrEqual(1);
-
-    // id=6: only in s2 → added
-    expect(result.summary.removed).toBe(0);
+    expect(result.summary).toEqual({ total: 5, added: 2, removed: 0, changed: 2, unchanged: 1 });
   });
 
   it('row only in reference and no other source → removed', () => {
@@ -1108,20 +1552,22 @@ describe('computeNWayStatsDiff', () => {
       { key: 'total_size', label: 'Total size', value: 4096, unit: 'bytes' },
       { key: 'compression_ratio', label: 'Compression', value: 0.5, unit: 'percent' },
     ];
-    const result = computeNWayStatsDiff([pgStats, chStats]);
+    const result = computeNWayStatsDiff([pgStats, chStats, pgStats], { crossType: true });
+    expect(result.items.map(item => item.key)).toEqual(['row_count']);
+    expect(result.items[0].hasDifferences).toBe(false);
+    expect(result.hiddenCounts).toEqual([2, 2, 2]);
+    expect(computeNWayStatsDiff([pgStats, chStats, undefined], { crossType: true }).items).toEqual([]);
+  });
 
-    const common = result.items.filter(i => i.present.every(p => p));
-    expect(common).toHaveLength(2);
-    expect(common.map(i => i.key).sort()).toEqual(['row_count', 'total_size']);
-
-    const rowCount = common.find(i => i.key === 'row_count')!;
-    expect(rowCount.hasDifferences).toBe(false);
-    const totalSize = common.find(i => i.key === 'total_size')!;
-    expect(totalSize.hasDifferences).toBe(true);
-
-    const pgOnlyItems = result.items.filter(i => i.present[0] && !i.present[1]);
-    expect(pgOnlyItems).toHaveLength(1);
-    expect(pgOnlyItems[0].key).toBe('dead_tuples');
+  it('keeps the first sample, drops conflicting hints and hides mismatched units', () => {
+    const first: TableStatistic = { key: 'row_count', label: 'Rows', value: 1, unit: 'count', badWhen: 'higher' };
+    const result = computeNWayStatsDiff([[first, { ...first, value: 2 }], [{ ...first, badWhen: 'lower' }]]);
+    expect(result.items[0].values).toEqual([1, 1]);
+    expect(computeNWayStatsDiff([[first], [{ ...first, value: '1' }]]).items[0].hasDifferences).toBe(false);
+    expect(result.items[0].badWhen).toBeUndefined();
+    const bad: TableStatistic = { ...first, unit: 'bytes' };
+    expect(computeNWayStatsDiff([[first], [bad]], { crossType: true }).items).toEqual([]);
+    expect(computeNWayStatsDiff([[first], [bad]]).items).toEqual([]);
   });
 
   it('preserves order: reference keys first, then others', () => {
