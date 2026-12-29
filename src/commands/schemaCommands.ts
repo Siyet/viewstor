@@ -8,7 +8,7 @@ export function registerSchemaCommands(context: vscode.ExtensionContext, ctx: Co
   context.subscriptions.push(
     vscode.commands.registerCommand('viewstor.showDDL', async (item?: ConnectionTreeItem) => {
       if (!item?.connectionId || !item.schemaObject) return;
-      const driver = connectionManager.getDriver(item.connectionId);
+      const driver = await getRequiredDriver(connectionManager, item.connectionId, item.databaseName);
       if (!driver || !driver.getDDL) {
         vscode.window.showWarningMessage(vscode.l10n.t('DDL generation is not supported for this connection type.'));
         return;

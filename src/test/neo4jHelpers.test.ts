@@ -1,3 +1,4 @@
+import neo4j from 'neo4j-driver';
 import { describe, it, expect } from 'vitest';
 import { escapeCypherLabel, toJsNumber, toJsValue, neo4jTypeOf, formatCounters } from '../drivers/neo4j';
 
@@ -24,8 +25,8 @@ describe('toJsNumber', () => {
     expect(toJsNumber(42)).toBe(42);
   });
 
-  it('converts Neo4j Integer-like objects', () => {
-    expect(toJsNumber({ low: 5, high: 0, toNumber: () => 5 })).toBe(5);
+  it('converts Neo4j Integer objects', () => {
+    expect(toJsNumber(neo4j.int(5))).toBe(5);
   });
 
   it('converts bigint', () => {
@@ -52,8 +53,8 @@ describe('toJsValue', () => {
     expect(toJsValue(undefined)).toBeNull();
   });
 
-  it('converts Neo4j Integer-like objects', () => {
-    expect(toJsValue({ low: 7, high: 0, toNumber: () => 7 })).toBe(7);
+  it('converts Neo4j Integer objects', () => {
+    expect(toJsValue(neo4j.int(7))).toBe(7);
   });
 
   it('converts bigint', () => {
@@ -69,12 +70,12 @@ describe('toJsValue', () => {
   });
 
   it('recursively converts arrays', () => {
-    const input = [1, 'two', { low: 3, high: 0, toNumber: () => 3 }];
+    const input = [1, 'two', neo4j.int(3)];
     expect(toJsValue(input)).toEqual([1, 'two', 3]);
   });
 
-  it('flattens node-like objects with properties', () => {
-    const node = { labels: ['Person'], properties: { name: 'Alice', age: { low: 30, high: 0, toNumber: () => 30 } } };
+  it('flattens nodes with properties', () => {
+    const node = new neo4j.types.Node(neo4j.int(1), ['Person'], { name: 'Alice', age: neo4j.int(30) });
     expect(toJsValue(node)).toEqual({ name: 'Alice', age: 30 });
   });
 });
@@ -85,8 +86,8 @@ describe('neo4jTypeOf', () => {
     expect(neo4jTypeOf(undefined)).toBe('Null');
   });
 
-  it('detects Integer for Neo4j Integer-like', () => {
-    expect(neo4jTypeOf({ low: 1, high: 0, toNumber: () => 1 })).toBe('Integer');
+  it('detects Integer for Neo4j Integer', () => {
+    expect(neo4jTypeOf(neo4j.int(1))).toBe('Integer');
   });
 
   it('detects Integer for whole numbers', () => {
@@ -109,8 +110,8 @@ describe('neo4jTypeOf', () => {
     expect(neo4jTypeOf([1, 2])).toBe('List');
   });
 
-  it('detects Node for objects with properties', () => {
-    expect(neo4jTypeOf({ properties: { name: 'Alice' } })).toBe('Node');
+  it('keeps plain maps with a properties key', () => {
+    expect(neo4jTypeOf({ properties: { name: 'Alice' } })).toBe('Object');
   });
 
   it('returns Object for plain objects', () => {

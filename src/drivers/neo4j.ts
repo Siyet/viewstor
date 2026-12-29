@@ -1,69 +1,119 @@
-import neo4j, { type Driver, type Session, type Record as Neo4jRecord, Integer } from 'neo4j-driver';
+import type { Driver, Session, Record as Neo4jRecord } from 'neo4j-driver';
 import { DatabaseDriver, CompletionItem } from '../types/driver';
 import { ConnectionConfig } from '../types/connection';
-import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
+import { QueryResult, SortColumn, MAX_RESULT_ROWS } from '../types/query';
 import { SchemaObject, TableInfo, ColumnInfo, TableObjects, IndexInfo, ConstraintInfo } from '../types/schema';
 import { wrapError } from '../utils/errors';
+
+// Keep the Bolt client out of extension and MCP startup for other engines.
+type Neo4j = typeof import('neo4j-driver');
+let client: Neo4j | undefined;
+function sdk(): Neo4j {
+  return client ??= require('neo4j-driver');
+}
 
 export class Neo4jDriver implements DatabaseDriver {
   private driver: Driver | undefined;
   private database: string | undefined;
+  private readonly active = new Set<Session>();
+  private readonlyMode = false;
 
   async connect(config: ConnectionConfig): Promise<void> {
-    const scheme = config.ssl ? 'neo4j+s' : 'neo4j';
-    const uri = `${scheme}://${config.host}:${config.port}`;
-    this.database = config.database || undefined;
-    this.driver = neo4j.driver(
-      uri,
-      config.username ? neo4j.auth.basic(config.username, config.password || '') : undefined,
-    );
-    await this.driver.verifyConnectivity({ database: this.database });
+    if (config.proxy) throw new Error('Neo4j connections do not support a proxy.');
+    const protocol = config.options?.protocol === 'neo4j' ? 'neo4j' : 'bolt';
+    const scheme = config.ssl ? protocol + '+s' : protocol;
+    const auth = config.options?.authType;
+    const password = config.password || '';
+    const neo4j = sdk();
+    const token = auth === 'bearer' ? neo4j.auth.bearer(password)
+      : auth === 'kerberos' ? neo4j.auth.kerberos(password)
+        : config.username ? neo4j.auth.basic(config.username, password) : undefined;
+    const driver = neo4j.driver(`${scheme}://${config.host}:${config.port}`, token, {
+      connectionTimeout: 10000, connectionAcquisitionTimeout: 10000,
+    });
+    try {
+      await checkDatabase(driver, config.database);
+      this.database = config.database;
+      this.readonlyMode = !!config.readonly;
+      this.driver = driver;
+    } catch (error) {
+      await driver.close();
+      throw error;
+    }
   }
 
   async disconnect(): Promise<void> {
-    await this.driver?.close();
+    const driver = this.driver;
     this.driver = undefined;
+    await driver?.close();
+  }
+
+  async cancelQuery(): Promise<void> {
+    await Array.from(this.active).at(-1)?.close();
   }
 
   async ping(): Promise<boolean> {
     try {
-      await this.driver!.verifyConnectivity({ database: this.database });
+      await checkDatabase(this.driver!, this.database);
       return true;
     } catch {
       return false;
     }
   }
 
-  async execute(query: string): Promise<QueryResult> {
+  async execute(query: string, readOnly = false): Promise<QueryResult> {
+    return this.run(query, readOnly);
+  }
+
+  private async run(query: string, readOnly: boolean, pageSize?: number): Promise<QueryResult> {
     const start = Date.now();
     const session = this.openSession();
+    this.active.add(session);
     try {
-      const result = await session.run(query);
+      if (this.readonlyMode || readOnly) {
+        const plan = await session.run('EXPLAIN ' + query);
+        if (plan.summary.queryType !== 'r') throw new Error('Neo4j connection is read-only.');
+      }
+      const result = session.run(query);
+      // Generated page queries already limit the server response to one extra record.
+      let records: Neo4jRecord[];
+      if (pageSize !== undefined) {
+        records = (await result).records;
+      } else {
+        records = [];
+        for await (const record of result) {
+          records.push(record);
+          if (records.length > MAX_RESULT_ROWS) break;
+        }
+      }
+      const limit = pageSize ?? MAX_RESULT_ROWS;
+      const truncated = records.length > limit;
+      if (truncated) records.length = limit;
       const executionTimeMs = Date.now() - start;
-
-      if (result.records.length === 0) {
-        const counters = result.summary.counters.updates();
-        const affectedRows = Object.values(counters).reduce((a: number, b) => a + (b as number), 0);
-        if (affectedRows > 0) {
+      if (!records.length) {
+        const counters = (await result.summary()).counters.updates();
+        const changes = Object.values(counters).reduce((a: number, b) => a + Number(b), 0);
+        if (changes) {
           return {
             columns: [{ name: 'status', dataType: 'string' }],
-            rows: [{ status: `OK — ${formatCounters(counters)}` }],
-            rowCount: 1,
-            affectedRows,
-            executionTimeMs,
+            rows: [{ status: formatCounters(counters) }],
+            rowCount: 1, executionTimeMs,
           };
         }
-        return { columns: [], rows: [], rowCount: 0, executionTimeMs };
       }
-
-      const columns = extractColumns(result.records);
-      const rows = result.records.slice(0, MAX_RESULT_ROWS).map(r => recordToRow(r));
-      const truncated = result.records.length > MAX_RESULT_ROWS;
-
-      return { columns, rows, rowCount: result.records.length, executionTimeMs, truncated };
+      const rows = records.map(recordToRow);
+      const types = new Map<string, string>();
+      for (const row of rows) {
+        for (const name of Object.keys(row)) {
+          if (!types.has(name) || types.get(name) === 'Null') types.set(name, neo4jTypeOf(row[name]));
+        }
+      }
+      const columns = Array.from(types, ([name, dataType]) => ({ name, dataType }));
+      return { columns, rows, rowCount: rows.length, executionTimeMs, truncated };
     } catch (err) {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start, error: wrapError(err) };
     } finally {
+      this.active.delete(session);
       await session.close();
     }
   }
@@ -77,39 +127,31 @@ export class Neo4jDriver implements DatabaseDriver {
       const relTypesRes = await session.run('CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType ORDER BY relationshipType');
       const relTypes = relTypesRes.records.map(r => String(r.get('relationshipType')));
 
-      let propsMap: Map<string, SchemaObject[]>;
-      try {
-        const propsRes = await session.run(
-          'CALL db.schema.nodeTypeProperties() YIELD nodeType, propertyName, propertyTypes ' +
-          'RETURN nodeType, propertyName, propertyTypes',
-        );
-        propsMap = new Map();
-        for (const rec of propsRes.records) {
-          const nodeType = String(rec.get('nodeType'));
-          const label = nodeType.replace(/^:`/, '').replace(/`$/, '');
-          const propName = String(rec.get('propertyName'));
-          const propTypes = rec.get('propertyTypes') as string[];
-          if (!propsMap.has(label)) propsMap.set(label, []);
-          propsMap.get(label)!.push({
-            name: propName,
-            type: 'column',
-            detail: propTypes?.join(' | ') || 'Any',
-          });
+      const propsMap = new Map<string, Map<string, SchemaObject>>();
+      const props = await session.run(
+        'CALL db.schema.nodeTypeProperties() YIELD nodeLabels, propertyName, propertyTypes ' +
+        'WHERE propertyName IS NOT NULL RETURN nodeLabels, propertyName, propertyTypes',
+      );
+      for (const rec of props.records) {
+        for (const label of rec.get('nodeLabels') as string[]) {
+          const name = String(rec.get('propertyName'));
+          if (!propsMap.has(label)) propsMap.set(label, new Map());
+          propsMap.get(label)!.set(name, { name, type: 'column', detail: rec.get('propertyTypes')?.join(' | ') });
         }
-      } catch {
-        propsMap = new Map();
       }
 
       const labelNodes: SchemaObject[] = labels.map(label => ({
         name: label,
         type: 'table' as const,
-        children: propsMap.get(label) || [],
+        schema: 'Node Labels',
+        children: Array.from(propsMap.get(label)?.values() ?? []),
       }));
 
       const relTypeNodes: SchemaObject[] = relTypes.map(rt => ({
         name: rt,
         type: 'table' as const,
         detail: 'relationship',
+        schema: 'Relationship Types',
         children: [],
       }));
 
@@ -137,141 +179,90 @@ export class Neo4jDriver implements DatabaseDriver {
     }
   }
 
-  async getTableInfo(name: string): Promise<TableInfo> {
+  async getTableInfo(name: string, schema?: string): Promise<TableInfo> {
     const session = this.openSession();
     try {
-      let columns: ColumnInfo[];
-      try {
-        const propsRes = await session.run(
-          'CALL db.schema.nodeTypeProperties() YIELD nodeType, propertyName, propertyTypes ' +
-          'WHERE nodeType = $nodeType ' +
-          'RETURN propertyName, propertyTypes',
-          { nodeType: `:\`${name}\`` },
-        );
-        columns = propsRes.records.map(r => ({
-          name: String(r.get('propertyName')),
-          dataType: (r.get('propertyTypes') as string[])?.join(' | ') || 'Any',
-          nullable: true,
-          isPrimaryKey: false,
-        }));
-      } catch {
-        columns = await this.inferColumnsFromSample(session, name);
-      }
-
-      return { name, columns };
+      const relationship = schema === 'Relationship Types';
+      const metadata = relationship
+        ? 'CALL db.schema.relTypeProperties() YIELD relType, propertyName, propertyTypes WHERE relType = $name'
+        : 'CALL db.schema.nodeTypeProperties() YIELD nodeLabels, propertyName, propertyTypes WHERE $name IN nodeLabels';
+      const result = await session.run(metadata +
+        ' AND propertyName IS NOT NULL UNWIND propertyTypes AS t RETURN propertyName, collect(DISTINCT t) AS types',
+      { name: relationship ? ':`' + escapeCypherLabel(name) + '`' : name });
+      const columns: ColumnInfo[] = result.records.map(r => ({
+        name: r.get('propertyName'), dataType: r.get('types').join(' | '), nullable: true, isPrimaryKey: false,
+      }));
+      return { name, schema, columns };
     } finally {
       await session.close();
     }
   }
 
-  async getTableData(name: string, _schema?: string, limit = MAX_RESULT_ROWS, offset = 0, orderBy?: SortColumn[]): Promise<QueryResult> {
-    let query = `MATCH (n:\`${escapeCypherLabel(name)}\`) RETURN n`;
-    if (orderBy && orderBy.length > 0) {
-      const clauses = orderBy.map(s => `n.\`${escapeCypherLabel(s.column)}\` ${s.direction === 'desc' ? 'DESC' : 'ASC'}`);
-      query += ` ORDER BY ${clauses.join(', ')}`;
+  async getTableData(name: string, schema?: string, limit = MAX_RESULT_ROWS, offset = 0, orderBy?: SortColumn[]): Promise<QueryResult> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error('Invalid graph page');
     }
-    query += ` SKIP ${offset} LIMIT ${limit}`;
-    const result = await this.execute(query);
+    const order = (orderBy ?? []).map(s => `n.\`${escapeCypherLabel(s.column)}\` ${s.direction === 'desc' ? 'DESC' : 'ASC'}`);
+    order.push('elementId(n)');
+    const query = `${matchEntity(name, schema)} RETURN n ORDER BY ${order.join(', ')} SKIP ${offset} LIMIT ${limit + 1}`;
+    const result = await this.run(query, false, limit);
     result.query = query;
     return result;
   }
 
-  async getEstimatedRowCount(name: string): Promise<number> {
+  async getEstimatedRowCount(name: string, schema?: string): Promise<number> {
     const session = this.openSession();
     try {
-      const res = await session.run(
-        'MATCH (n:`' + escapeCypherLabel(name) + '`) RETURN count(n) AS cnt',
-      );
+      const res = await session.run(matchEntity(name, schema) + ' RETURN count(n) AS cnt');
       return toJsNumber(res.records[0]?.get('cnt'));
     } finally {
       await session.close();
     }
   }
 
-  async getTableRowCount(name: string): Promise<number> {
-    return this.getEstimatedRowCount(name);
+  async getTableRowCount(name: string, schema?: string): Promise<number> {
+    return this.getEstimatedRowCount(name, schema);
   }
 
-  async getDDL(name: string, type: string): Promise<string> {
+  async getDDL(name: string, type: string, schema?: string): Promise<string> {
     const session = this.openSession();
     try {
-      if (type === 'index') {
-        const res = await session.run('SHOW INDEXES YIELD name, type, labelsOrTypes, properties WHERE name = $name RETURN *', { name });
-        if (res.records.length > 0) {
-          const r = res.records[0];
-          return `// Index: ${r.get('name')}\n// Type: ${r.get('type')}\n// Labels: ${JSON.stringify(r.get('labelsOrTypes'))}\n// Properties: ${JSON.stringify(r.get('properties'))}`;
+      const statements = new Set<string>();
+      const entity = schema === 'Relationship Types' ? 'RELATIONSHIP' : 'NODE';
+      for (const source of ['INDEXES', 'CONSTRAINTS']) {
+        if (type === 'index' && source !== 'INDEXES') continue;
+        if (type === 'constraint' && source !== 'CONSTRAINTS') continue;
+        const where = type === 'index' || type === 'constraint'
+          ? 'name = $name' : 'entityType = $entity AND $name IN labelsOrTypes';
+        const result = await session.run('SHOW ' + source +
+          ' YIELD name, entityType, labelsOrTypes, createStatement WHERE ' + where + ' RETURN createStatement',
+        { name, entity });
+        for (const row of result.records) {
+          if (row.get('createStatement')) statements.add(row.get('createStatement'));
         }
       }
-      if (type === 'constraint') {
-        const res = await session.run('SHOW CONSTRAINTS YIELD name, type, labelsOrTypes, properties WHERE name = $name RETURN *', { name });
-        if (res.records.length > 0) {
-          const r = res.records[0];
-          return `// Constraint: ${r.get('name')}\n// Type: ${r.get('type')}\n// Labels: ${JSON.stringify(r.get('labelsOrTypes'))}\n// Properties: ${JSON.stringify(r.get('properties'))}`;
-        }
-      }
-      const res = await session.run('SHOW INDEXES YIELD name, type, labelsOrTypes, properties RETURN *');
-      const indexLines = res.records
-        .filter(r => {
-          const labels = r.get('labelsOrTypes') as string[];
-          return labels?.includes(name);
-        })
-        .map(r => `// Index: ${r.get('name')} (${r.get('type')}) on ${JSON.stringify(r.get('properties'))}`);
-
-      const cRes = await session.run('SHOW CONSTRAINTS YIELD name, type, labelsOrTypes, properties RETURN *');
-      const constraintLines = cRes.records
-        .filter(r => {
-          const labels = r.get('labelsOrTypes') as string[];
-          return labels?.includes(name);
-        })
-        .map(r => `// Constraint: ${r.get('name')} (${r.get('type')}) on ${JSON.stringify(r.get('properties'))}`);
-
-      const lines = [...indexLines, ...constraintLines];
-      return lines.length > 0 ? lines.join('\n') : `// No indexes or constraints for label "${name}"`;
-    } catch (err) {
-      return `// Error fetching DDL: ${wrapError(err)}`;
+      return [...statements].join(';\n') || '// No indexes or constraints';
     } finally {
       await session.close();
     }
   }
 
-  async getTableObjects(name: string): Promise<TableObjects> {
+  async getTableObjects(name: string, schema?: string): Promise<TableObjects> {
     const session = this.openSession();
     try {
-      const indexes: IndexInfo[] = [];
-      const constraints: ConstraintInfo[] = [];
-
-      try {
-        const idxRes = await session.run('SHOW INDEXES YIELD name, type, labelsOrTypes, properties RETURN *');
-        for (const r of idxRes.records) {
-          const labels = r.get('labelsOrTypes') as string[];
-          if (!labels?.includes(name)) continue;
-          indexes.push({
-            name: String(r.get('name')),
-            columns: (r.get('properties') as string[]) || [],
-            unique: String(r.get('type')).includes('UNIQUE'),
-            type: String(r.get('type')),
-          });
-        }
-      } catch { /* SHOW INDEXES requires admin in some editions */ }
-
-      try {
-        const cRes = await session.run('SHOW CONSTRAINTS YIELD name, type, labelsOrTypes, properties RETURN *');
-        for (const r of cRes.records) {
-          const labels = r.get('labelsOrTypes') as string[];
-          if (!labels?.includes(name)) continue;
-          const cType = String(r.get('type'));
-          let mappedType: ConstraintInfo['type'] = 'UNIQUE';
-          if (cType.includes('UNIQUE')) mappedType = 'UNIQUE';
-          else if (cType.includes('KEY')) mappedType = 'PRIMARY KEY';
-          else if (cType.includes('EXIST')) mappedType = 'CHECK';
-          constraints.push({
-            name: String(r.get('name')),
-            type: mappedType,
-            columns: (r.get('properties') as string[]) || [],
-          });
-        }
-      } catch { /* SHOW CONSTRAINTS requires admin in some editions */ }
-
+      const params = { name, entity: schema === 'Relationship Types' ? 'RELATIONSHIP' : 'NODE' };
+      const filter = ' WHERE entityType = $entity AND $name IN labelsOrTypes RETURN *';
+      const fields = ' YIELD name, type, labelsOrTypes, properties, entityType';
+      const idx = await session.run('SHOW INDEXES' + fields + ', owningConstraint' + filter, params);
+      const indexes: IndexInfo[] = idx.records.map(r => ({
+        name: r.get('name'), columns: r.get('properties') ?? [],
+        unique: r.get('owningConstraint') != null, type: r.get('type'),
+      }));
+      const cons = await session.run('SHOW CONSTRAINTS' + fields + filter, params);
+      const constraints: ConstraintInfo[] = cons.records.map(r => ({
+        name: r.get('name'), columns: r.get('properties') ?? [],
+        type: r.get('type').includes('KEY') ? 'PRIMARY KEY' : r.get('type').includes('UNIQUE') ? 'UNIQUE' : 'CHECK',
+      }));
       return { indexes, constraints, triggers: [], sequences: [] };
     } finally {
       await session.close();
@@ -279,67 +270,38 @@ export class Neo4jDriver implements DatabaseDriver {
   }
 
   async getCompletions(): Promise<CompletionItem[]> {
-    const session = this.openSession();
-    try {
-      const items: CompletionItem[] = [];
-
-      const labelsRes = await session.run('CALL db.labels() YIELD label RETURN label');
-      for (const r of labelsRes.records) {
-        items.push({ label: String(r.get('label')), kind: 'table' });
-      }
-
-      const relRes = await session.run('CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType');
-      for (const r of relRes.records) {
-        items.push({ label: String(r.get('relationshipType')), kind: 'table', detail: 'relationship' });
-      }
-
-      try {
-        const propsRes = await session.run(
-          'CALL db.schema.nodeTypeProperties() YIELD nodeType, propertyName, propertyTypes RETURN nodeType, propertyName, propertyTypes',
-        );
-        for (const r of propsRes.records) {
-          const nodeType = String(r.get('nodeType'));
-          const parent = nodeType.replace(/^:`/, '').replace(/`$/, '');
-          items.push({
-            label: String(r.get('propertyName')),
-            kind: 'column',
-            detail: (r.get('propertyTypes') as string[])?.join(' | '),
-            parent,
-          });
+    const items: CompletionItem[] = [];
+    for (const group of await this.getSchema()) {
+      for (const table of group.children ?? []) {
+        items.push({ label: table.name, kind: 'table', detail: table.detail });
+        for (const column of table.children ?? []) {
+          items.push({ label: column.name, kind: 'column', detail: column.detail, parent: table.name });
         }
-      } catch { /* nodeTypeProperties not available in all editions */ }
-
-      return items;
-    } finally {
-      await session.close();
+      }
     }
+    return items;
   }
 
   private openSession(): Session {
-    return this.driver!.session({ database: this.database });
+    return this.driver!.session({
+      database: this.database,
+      defaultAccessMode: this.readonlyMode ? sdk().session.READ : sdk().session.WRITE,
+    });
   }
+}
 
-  private async inferColumnsFromSample(session: Session, label: string): Promise<ColumnInfo[]> {
-    const res = await session.run(
-      `MATCH (n:\`${escapeCypherLabel(label)}\`) RETURN n LIMIT 100`,
-    );
-    const propSet = new Map<string, Set<string>>();
-    for (const rec of res.records) {
-      const node = rec.get('n');
-      if (node && node.properties) {
-        for (const [key, val] of Object.entries(node.properties)) {
-          if (!propSet.has(key)) propSet.set(key, new Set());
-          propSet.get(key)!.add(neo4jTypeOf(val));
-        }
-      }
-    }
-    return Array.from(propSet.entries()).map(([name, types]) => ({
-      name,
-      dataType: Array.from(types).join(' | '),
-      nullable: true,
-      isPrimaryKey: false,
-    }));
+async function checkDatabase(driver: Driver, database?: string): Promise<void> {
+  const session = driver.session({ database, defaultAccessMode: sdk().session.READ });
+  try {
+    await session.run('RETURN 1');
+  } finally {
+    await session.close();
   }
+}
+
+function matchEntity(name: string, schema?: string): string {
+  const entity = 'n:`' + escapeCypherLabel(name) + '`';
+  return schema === 'Relationship Types' ? 'MATCH ()-[' + entity + ']->()' : 'MATCH (' + entity + ')';
 }
 
 export function escapeCypherLabel(name: string): string {
@@ -347,19 +309,17 @@ export function escapeCypherLabel(name: string): string {
 }
 
 export function toJsNumber(value: unknown): number {
-  if (value instanceof Integer || (value && typeof value === 'object' && 'low' in value && 'high' in value)) {
-    return (value as Integer).toNumber();
-  }
+  if (value instanceof sdk().Integer) return value.toNumber();
   if (typeof value === 'bigint') return Number(value);
   return typeof value === 'number' ? value : parseInt(String(value), 10) || 0;
 }
 
 export function toJsValue(value: unknown): unknown {
   if (value === null || value === undefined) return null;
-  if (value instanceof Integer || (value && typeof value === 'object' && 'low' in value && 'high' in value)) {
-    return (value as Integer).toNumber();
-  }
-  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
+  if (typeof value !== 'object') return value;
+  const neo4j = sdk();
+  if (value instanceof neo4j.Integer) return value.inSafeRange() ? value.toNumber() : value.toString();
   if (neo4j.isPoint(value)) {
     const p = value as { x: number; y: number; z?: number };
     return p.z !== undefined ? `POINT(${p.x} ${p.y} ${p.z})` : `POINT(${p.x} ${p.y})`;
@@ -369,66 +329,32 @@ export function toJsValue(value: unknown): unknown {
     return value.toString();
   }
   if (Array.isArray(value)) return value.map(toJsValue);
-  if (value && typeof value === 'object' && 'properties' in value) {
-    const node = value as { labels?: string[]; properties: Record<string, unknown> };
-    const props: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node.properties)) {
-      props[k] = toJsValue(v);
-    }
-    return props;
+  if (neo4j.isNode(value) || neo4j.isRelationship(value)) return toJsValue(value.properties);
+  if (neo4j.isPath(value)) {
+    if (!value.segments.length) return { elementId: value.start.elementId, properties: toJsValue(value.start) };
+    return value.segments.map(s => ({
+      from: s.start.elementId, to: s.end.elementId, type: s.relationship.type, properties: toJsValue(s.relationship),
+    }));
   }
-  return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toJsValue(v)]));
 }
 
 function recordToRow(record: Neo4jRecord): Record<string, unknown> {
-  const row: Record<string, unknown> = {};
-  for (const key of record.keys) {
-    const keyStr = String(key);
-    const value = record.get(keyStr);
-    const jsValue = toJsValue(value);
-    if (jsValue && typeof jsValue === 'object' && !Array.isArray(jsValue) && record.keys.length === 1) {
-      for (const [k, v] of Object.entries(jsValue)) {
-        row[k] = v;
-      }
-    } else {
-      row[keyStr] = jsValue;
+  if (record.keys.length === 1) {
+    const neo4j = sdk();
+    const value = record.get(0);
+    if (neo4j.isNode(value) || neo4j.isRelationship(value)) {
+      const row = toJsValue(value) as Record<string, unknown>;
+      return Object.keys(row).length ? row : { elementId: value.elementId };
     }
   }
-  return row;
-}
-
-function extractColumns(records: Neo4jRecord[]): QueryColumn[] {
-  if (records.length === 0) return [];
-
-  const first = records[0];
-  if (first.keys.length === 1) {
-    const firstKey = String(first.keys[0]);
-    const value = first.get(firstKey);
-    if (value && typeof value === 'object' && 'properties' in value) {
-      const node = value as { properties: Record<string, unknown> };
-      const propNames = new Set<string>();
-      for (const rec of records.slice(0, 100)) {
-        const v = rec.get(firstKey) as { properties: Record<string, unknown> } | null;
-        if (v?.properties) {
-          for (const k of Object.keys(v.properties)) propNames.add(k);
-        }
-      }
-      return Array.from(propNames).map(name => ({
-        name,
-        dataType: neo4jTypeOf(node.properties[name]),
-      }));
-    }
-  }
-
-  return first.keys.map(key => ({
-    name: String(key),
-    dataType: neo4jTypeOf(first.get(String(key))),
-  }));
+  return Object.fromEntries(record.keys.map(k => [String(k), toJsValue(record.get(k))]));
 }
 
 export function neo4jTypeOf(value: unknown): string {
   if (value === null || value === undefined) return 'Null';
-  if (value instanceof Integer || (value && typeof value === 'object' && 'low' in value && 'high' in value)) return 'Integer';
+  const neo4j = sdk();
+  if (value instanceof neo4j.Integer) return 'Integer';
   if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Float';
   if (typeof value === 'string') return 'String';
   if (typeof value === 'boolean') return 'Boolean';
@@ -441,7 +367,8 @@ export function neo4jTypeOf(value: unknown): string {
   if (neo4j.isTime(value)) return 'Time';
   if (neo4j.isLocalTime(value)) return 'LocalTime';
   if (neo4j.isDuration(value)) return 'Duration';
-  if (value && typeof value === 'object' && 'properties' in value) return 'Node';
+  if (neo4j.isNode(value)) return 'Node';
+  if (neo4j.isRelationship(value)) return 'Relationship';
   return 'Object';
 }
 
