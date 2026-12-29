@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333, mongodb: 27017 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -71,6 +71,7 @@
     const showDbChips = !isRedis && !isSqlite && !isKafka && !isQdrant;
     const showAuth = !isRedis && !isSqlite && !isQdrant;
     $('qdrantApiKeyField').classList.toggle('hidden', !isQdrant);
+    $('mongoAuthDbField').classList.toggle('hidden', dbType.value !== 'mongodb');
     authFields.style.display = showAuth ? 'block' : 'none';
     dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
@@ -80,9 +81,9 @@
     if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
     $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || dbType.value === 'qdrant') ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb') ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
-    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka || dbType.value === 'qdrant') ? 'none' : '';
+    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb') ? 'none' : '';
     updateProxyVisibility();
   }
 
@@ -288,6 +289,8 @@
       password: isQdrant ? valueOf($('qdrantApiKey')) : valueOf(password),
       database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka || isQdrant ? '' : database.value.trim(),
       databases: (isRedis || isSqlite || isKafka || isQdrant) ? '' : databases.value.trim(),
+      mongoReplicaSet: valueOf($('mongoReplicaSet')).trim(),
+      mongoAuthDb: valueOf($('mongoAuthDb')).trim(),
       saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
       color: colorPicker.getValue(),
@@ -297,7 +300,7 @@
       safeMode: $('safeMode').value,
       agentAccess: $('agentAccess').value,
       agentWriteApproval: $('agentWriteApproval').value,
-      proxyType: isKafka || dbType.value === 'qdrant' ? 'none' : proxyType.value,
+      proxyType: isKafka || isQdrant || dbType.value === 'mongodb' ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
@@ -387,6 +390,8 @@
           const c = message.config;
           connId.value = c.id || '';
           dbType.value = c.type || 'postgresql';
+          $('mongoReplicaSet').value = c.options?.replicaSet || '';
+          $('mongoAuthDb').value = c.options?.authSource || 'admin';
           connName.value = c.name || '';
           host.value = c.host || 'localhost';
           port.value = String(c.port || defaultPorts[c.type || 'postgresql']);

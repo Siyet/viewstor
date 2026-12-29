@@ -41,6 +41,7 @@ import { SqliteDriver } from '../drivers/sqlite';
 import { KafkaDriver } from '../drivers/kafka';
 import { MssqlDriver } from '../drivers/mssql';
 import { QdrantDriver } from '../drivers/qdrant';
+import { MongoDriver } from '../drivers/mongodb';
 import { createDriver } from '../drivers';
 import type { DatabaseDriver } from '../types/driver';
 
@@ -71,7 +72,7 @@ const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
 
 interface DriverSpec {
   name: string;
-  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant';
+  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant' | 'mongodb';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   DriverClass: new (...args: any[]) => DatabaseDriver;
   expectedOptional: (keyof DatabaseDriver)[];
@@ -149,6 +150,20 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getCompletions',
       'getTableRowCount',
       'getEstimatedRowCount',
+    ],
+  },
+  {
+    name: 'MongoDriver',
+    type: 'mongodb',
+    DriverClass: MongoDriver,
+    expectedOptional: [
+      'cancelQuery',
+      'getDDL',
+      'getCompletions',
+      'getTableRowCount',
+      'getEstimatedRowCount',
+      'getTableObjects',
+      'getTableStatistics',
     ],
   },
   {

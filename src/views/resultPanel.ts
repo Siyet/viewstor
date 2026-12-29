@@ -512,7 +512,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       </span>
     </div>
   </div>
-  ${isTableMode && opts?.databaseType !== 'qdrant' ? `<div class="query-bar">
+  ${isTableMode && opts?.databaseType !== 'qdrant' && opts?.databaseType !== 'mongodb' ? `<div class="query-bar">
     <div class="query-editor-wrap">
       <div class="query-editor-highlight" id="queryHighlight" aria-hidden="true"></div>
       <textarea class="query-editor-textarea has-highlight" id="queryInput" rows="1" wrap="off" spellcheck="false">${esc(defaultQuery)}</textarea>
@@ -577,7 +577,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   let pageRows = ${safeJsonForScript(result.rows)};
   const pkColumns = ${safeJsonForScript(opts?.pkColumns || [])};
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
-  const IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant'};
+  const IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant' || opts?.databaseType === 'mongodb'};
   const IS_KAFKA = ${isKafka};
   const IS_MSSQL = ${opts?.databaseType === 'mssql'};
   const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};

@@ -59,6 +59,7 @@ const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
   kafka: 'Apache Kafka',
   mssql: 'SQL Server',
   qdrant: 'Qdrant',
+  mongodb: 'MongoDB',
   redis: 'Redis',
 };
 

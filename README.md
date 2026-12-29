@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <b>PostgreSQL + Redis + ClickHouse + SQLite + Kafka + SQL Server + Qdrant in one extension.<br>Free. Open source. No paywalls.</b>
+  <b>PostgreSQL + Redis + ClickHouse + SQLite + Kafka + SQL Server + Qdrant + MongoDB in one extension.<br>Free. Open source. No paywalls.</b>
 </p>
 
 ---
@@ -24,7 +24,7 @@
 
 Database extensions for VS Code are either locked to one database, or freemium with crippled free tiers (limited connections, no export, closed source). Switching between DBeaver and VS Code breaks flow. DataGrip costs money.
 
-Viewstor is a free, open-source extension that covers PostgreSQL, Redis, ClickHouse, SQLite, Apache Kafka, SQL Server, and Qdrant in a single tool — with features you won't find elsewhere:
+Viewstor is a free, open-source VS Code extension for working with PostgreSQL, Redis, ClickHouse, SQLite, Apache Kafka, SQL Server, Qdrant and MongoDB.
 
 | | Viewstor | Database Client | SQLTools | DBCode |
 |---|---|---|---|---|
@@ -320,8 +320,11 @@ All shortcuts use physical key codes — work on any keyboard layout.
 | Apache Kafka | TCP | [kafkajs](https://www.npmjs.com/package/kafkajs) |
 | SQL Server | TDS | [mssql](https://www.npmjs.com/package/mssql) (wraps tedious) |
 | Qdrant | REST | [@qdrant/js-client-rest](https://www.npmjs.com/package/@qdrant/js-client-rest) |
+| MongoDB | MongoDB wire protocol | [mongodb](https://www.npmjs.com/package/mongodb) |
 
 **Qdrant.** Use port 6333 and enable TLS for API keys. Browse collections and use `SCROLL docs limit=50`, `SEARCH docs vector=[1,0]`, `UPSERT docs id=7 vector=[1,0]` or `DELETE docs 7`. Use the returned `next_page_offset` with `offset=`. Writes accept canonical UUIDs and safe non-negative integers.
+
+**MongoDB.** Select a database and set the authentication database separately. Use `db.orders.find({"status":"open"})` or `db.orders.aggregate([{"$limit":10}])`. Use Extended JSON for BSON literals. The grid is read-only.
 
 
 SQL Server connections use SQL authentication with a host and TCP port. Use SQL Server 2022 or later for preset chart time buckets. The table browser pages ordinary table reads using `OFFSET/FETCH`. When you enter custom T-SQL in its SQL bar, Viewstor runs the statement as written and displays a single result page.

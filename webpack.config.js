@@ -33,6 +33,7 @@ module.exports = (_env, argv) => {
       'cpu-features': 'commonjs cpu-features',
       'better-sqlite3': 'commonjs better-sqlite3',
       mssql: 'commonjs mssql',
+      'mongodb': 'commonjs mongodb',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
@@ -68,6 +69,7 @@ module.exports = (_env, argv) => {
       'cpu-features': 'commonjs cpu-features',
       'better-sqlite3': 'commonjs better-sqlite3',
       mssql: 'commonjs mssql',
+      'mongodb': 'commonjs mongodb',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),

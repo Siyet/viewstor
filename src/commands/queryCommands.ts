@@ -93,7 +93,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       : editor.document.getText();
 
     const editorType = connectionManager.get(connectionId)?.config.type;
-    const isCommand = editorType === 'kafka' || editorType === 'qdrant';
+    const isCommand = editorType === 'kafka' || editorType === 'qdrant' || editorType === 'mongodb';
     let query: string;
     let queryStartLine = 0;
     if (agentRun) {
@@ -146,7 +146,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     {
       const trimmed = type === 'kafka' ? query.trim() : query.trim().replace(/;+\s*$/, '');
       const upper = trimmed.toUpperCase();
-      if (type !== 'qdrant' && type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
+      if (type !== 'qdrant' && type !== 'mongodb' && type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
         const autoLimit = Math.max(
           vscode.workspace.getConfiguration('viewstor').get<number>('defaultPageSize', 100),
           1000,
@@ -157,7 +157,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       }
     }
 
-    const manualWrite = !agentRun && (type === 'kafka' || type === 'qdrant')
+    const manualWrite = !agentRun && (type === 'kafka' || type === 'qdrant' || type === 'mongodb')
       && classifyAgentQuery(type, finalQuery).kind !== 'read';
     const readonlyError = type === 'kafka'
       ? vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection')

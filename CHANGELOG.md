@@ -7,6 +7,7 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 ### Added
 - The diff engine can compare rows, columns and statistics across two to five sources. The panel still shows two sources ([#74](https://github.com/Siyet/viewstor/issues/74)).
 - Browse Qdrant collections, search vectors and manage points over REST.
+- Browse MongoDB collections and run document queries.
 
 ### Changed
 - Result and Diff now share the copy menu, formatters and selection borders. Press Escape in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).

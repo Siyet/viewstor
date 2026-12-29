@@ -152,6 +152,9 @@ export class ConnectionFormPanel {
       } else if (config.type === 'clickhouse') {
         const res = await driver.execute('SHOW DATABASES');
         databases = res.rows.map((r: Record<string, unknown>) => String(r.name || Object.values(r)[0]));
+      } else if (config.type === 'mongodb') {
+        const res = await driver.execute('db._admin.listDatabases()');
+        databases = res.rows.map(row => String(row.name));
       } else if (config.type === 'mssql') {
         const res = await driver.execute('SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name');
         databases = res.rows.map((r: Record<string, unknown>) => String(r.name));
@@ -176,7 +179,7 @@ export class ConnectionFormPanel {
       password: data.password || undefined,
       database: kafka ? undefined : data.database || undefined,
       databases: !kafka && data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
-      options: kafka ? { saslMechanism: mechanism } : undefined,
+      options: data.type === 'mongodb' ? { authSource: data.mongoAuthDb || 'admin', replicaSet: data.mongoReplicaSet } : kafka ? { saslMechanism: mechanism } : undefined,
       ssl: data.ssl === 'true',
       color: data.color || undefined,
       readonly: data.readonly === 'true' ? true : undefined,
@@ -269,6 +272,7 @@ export class ConnectionFormPanel {
         <vscode-option value="sqlite"${c?.type === 'sqlite' ? ' selected' : ''}>SQLite</vscode-option>
         <vscode-option value="kafka"${c?.type === 'kafka' ? ' selected' : ''}>Apache Kafka</vscode-option>
         <vscode-option value="qdrant"${c?.type === 'qdrant' ? ' selected' : ''}>Qdrant</vscode-option>
+        <vscode-option value="mongodb"${c?.type === 'mongodb' ? ' selected' : ''}>MongoDB</vscode-option>
         <vscode-option value="mssql"${c?.type === 'mssql' ? ' selected' : ''}>SQL Server</vscode-option>
       </vscode-single-select>
     </div>
@@ -330,6 +334,16 @@ export class ConnectionFormPanel {
     <div id="qdrantApiKeyField" class="form-group hidden">
       <label for="qdrantApiKey">API Key</label>
       <vscode-textfield id="qdrantApiKey" type="password" placeholder="Optional" value="${c?.type === 'qdrant' ? esc(c?.password) : ''}"></vscode-textfield>
+    </div>
+
+    <div id="mongoAuthDbField" class="form-group hidden">
+      <label for="mongoReplicaSet">Replica Set</label>
+      <vscode-textfield id="mongoReplicaSet" placeholder="Optional" value="${esc(c?.options?.replicaSet || '')}"></vscode-textfield>
+      <label for="mongoAuthDb">Authentication Database</label>
+      <vscode-textfield id="mongoAuthDb" placeholder="admin" value="${esc(c?.type === 'mongodb' && c?.options?.authSource ? c.options.authSource : 'admin')}"></vscode-textfield>
+      <div class="field-hint">
+        Database used to authenticate credentials (default: <code>admin</code>).
+      </div>
     </div>
 
     <div id="redisDbField" class="form-group hidden">

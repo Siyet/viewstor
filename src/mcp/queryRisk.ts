@@ -12,6 +12,7 @@
 
 import { parseRedisCommand } from '../drivers/redis';
 import { parseQdrantCommand } from '../drivers/qdrant';
+import { parseMongoCommand, isMongoRead } from '../drivers/mongodb';
 import { parseKafkaCommand } from '../drivers/kafka';
 import type { AgentWriteApproval, ConnectionConfig, ConnectionFolder } from '../types/connection';
 import { firstSqlTokenOffset, isReadOnlyQuery } from '../utils/queryHelpers';
@@ -335,6 +336,19 @@ export function classifyAgentQuery(type: ConnectionConfig['type'], query: string
     } catch {
       return { kind: 'unknown' };
     }
+  }
+  if (type === 'mongodb') {
+    try {
+      const cmd = parseMongoCommand(query);
+      const verb = cmd.operation;
+      if (isMongoRead(cmd)) return { kind: 'read', verb };
+      if (verb === 'insertOne' || verb === 'insertMany') return { kind: 'write', verb: 'INSERT' };
+      if (verb === 'updateOne' || verb === 'updateMany') return { kind: 'write', verb: 'UPDATE' };
+      if (verb === 'deleteOne' || verb === 'deleteMany') return { kind: 'write', verb: 'DELETE' };
+    } catch {
+      return { kind: 'unknown' };
+    }
+    return { kind: 'unknown' };
   }
   if (type === 'kafka') {
     try {
