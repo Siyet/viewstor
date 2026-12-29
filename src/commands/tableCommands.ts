@@ -1,9 +1,15 @@
 import * as vscode from 'vscode';
 import { CommandContext, logQueryToOutput, logAndShowError, getRequiredDriver, wrapError, customQueryCountCache } from './shared';
+import { tablePanelKey } from '../views/resultPanel';
 import { SortColumn } from '../types/query';
 import { enhanceColumnError, buildUpdateSql, buildDeleteSql, buildInsertDefaultSql, buildInsertRowSql, splitCustomQueryLimit, isReadOnlyQuery, RowEdit } from '../utils/queryHelpers';
 import { classifyAgentQuery } from '../mcp/queryRisk';
 import { dbg } from '../utils/debug';
+
+function tableTitle(table: string, schema?: string, connection?: string, database?: string): string {
+  const name = schema ? `${schema}.${table}` : table;
+  return database ? `${name} — ${connection} / ${database}` : `${name} — ${connection}`;
+}
 
 export function registerTableCommands(context: vscode.ExtensionContext, ctx: CommandContext) {
   const { connectionManager, resultPanelManager, tempFileManager } = ctx;
@@ -22,9 +28,10 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       if (!item?.connectionId || !item.schemaObject) return;
 
       const state = connectionManager.get(item.connectionId);
-      const title = `${item.schemaObject.name} — ${state?.config.name}`;
+      const title = tableTitle(item.schemaObject.name, item.schemaObject.schema, state?.config.name, item.databaseName);
+      const panelKey = tablePanelKey(item.connectionId, item.databaseName, item.schemaObject.schema, item.schemaObject.name);
       const color = connectionManager.getConnectionColor(item.connectionId);
-      resultPanelManager.showLoading(title, { color });
+      resultPanelManager.showLoading(title, { color, panelKey });
       const pageSize = 100;
 
       try {
@@ -52,7 +59,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         const result = await driver.getTableData(item.schemaObject!.name, item.schemaObject!.schema, pageSize, 0);
         if (result.error) {
           if (result.query) logQueryToOutput(result.query, `Error: ${result.error.split('\n')[0]}`, true);
-          resultPanelManager.closePanel(title);
+          resultPanelManager.closePanel(panelKey);
           logAndShowError(vscode.l10n.t('Failed to load data: {0}', result.error));
           return;
         }
@@ -62,6 +69,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           name: c.name, nullable: c.nullable, defaultValue: c.defaultValue,
         }));
         resultPanelManager.show(result, title, {
+          panelKey,
           connectionId: item.connectionId,
           tableName: item.schemaObject.name,
           schema: item.schemaObject.schema,
@@ -71,7 +79,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           columnInfo: columnInfoForWebview,
         });
       } catch (err) {
-        resultPanelManager.closePanel(title);
+        resultPanelManager.closePanel(panelKey);
         logAndShowError(vscode.l10n.t('Failed to load data: {0}', wrapError(err)));
       }
     }),
@@ -80,6 +88,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver) return;
 
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
       try {
         let totalRowCount: number | undefined;
         let isEstimatedCount = false;
@@ -101,12 +110,10 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         if (result.error) {
           if (result.query) logQueryToOutput(result.query, `Error: ${result.error.split('\n')[0]}`, true);
           logAndShowError(vscode.l10n.t('Failed to load data: {0}', result.error));
-          resultPanelManager.postMessage(explicitPanelKey || `${tableName} — ${connectionManager.get(connectionId)?.config.name}`, { type: 'hideLoading' });
+          resultPanelManager.postMessage(panelKey, { type: 'hideLoading' });
           return;
         }
         if (result.query) logQueryToOutput(result.query, `${result.rowCount} rows, ${result.executionTimeMs} ms`, false);
-        const state = connectionManager.get(connectionId);
-        const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
         resultPanelManager.postMessage(panelKey, {
           type: 'updateData',
           columns: result.columns,
@@ -128,7 +135,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       if (!driver) { dbg('saveEdits', 'no driver found'); return; }
 
       const state = connectionManager.get(connectionId);
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
 
       const statements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit, state?.config.type) + ';');
 
@@ -160,7 +167,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
 
       const tableInfo = await driver.getTableInfo(tableName, schema);
       const colNames = tableInfo.columns.map(c => c.name);
@@ -191,7 +198,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const state = connectionManager.get(connectionId);
       const statements = rows.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes, state?.config.type) + ';');
       const confirmEdits = vscode.workspace.getConfiguration('viewstor').get<boolean>('confirmEdits', true);
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
 
       if (confirmEdits) {
         const fullSql = statements.join('\n');
@@ -224,7 +231,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
 
       const insertStatements = inserts.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes, state?.config.type) + ';');
       const editStatements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit, state?.config.type) + ';');
@@ -272,13 +279,13 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
       const state = connectionManager.get(connectionId);
       const statements = rows.map(pkValues => buildDeleteSql(tableName, schema, pkColumns, pkValues, pkTypes, state?.config.type) + ';');
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
       await tempFileManager.openSqlEditor(statements.join('\n'), {
         panelKey, connectionId, tableName, databaseName, context: 'deleteRows',
       });
     }),
 
-    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, _schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, page: number = 0, agentInitiated = false) => {
+    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, page: number = 0, agentInitiated = false) => {
       const origin = connectionManager.get(connectionId);
       const allowed = () => !agentInitiated || (connectionManager.get(connectionId) === origin &&
         !connectionManager.getAgentAccessError(connectionId, 'data-read'));
@@ -286,7 +293,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver || !allowed()) return;
       const state = connectionManager.get(connectionId);
-      const panelKey = explicitPanelKey || `${tableName} — ${state?.config.name}`;
+      const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
       try {
         const cleaned = query.trim().replace(/;+\s*$/, '');
 
@@ -422,7 +429,8 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver || !allowed()) return;
 
-      const title = `${tableName} — ${state?.config.name}`;
+      const title = tableTitle(tableName, schema, state?.config.name, databaseName);
+      const panelKey = tablePanelKey(connectionId, databaseName, schema, tableName);
       const color = connectionManager.getConnectionColor(connectionId);
       const readonly = connectionManager.isConnectionReadonly(connectionId);
       const pageSize = 100;
@@ -456,6 +464,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           name: c.name, nullable: c.nullable, defaultValue: c.defaultValue,
         }));
         resultPanelManager.show(result, title, {
+          panelKey,
           connectionId,
           tableName,
           schema,
@@ -473,7 +482,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           if (!allowed()) return;
           await vscode.commands.executeCommand(
             'viewstor._runCustomTableQuery',
-            connectionId, tableName, schema, customQuery, queryPageSize, databaseName, title, 0, true,
+            connectionId, tableName, schema, customQuery, queryPageSize, databaseName, panelKey, 0, true,
           );
         }
       } catch (err) {

@@ -47,7 +47,12 @@ function loadWebviewAsset(relative: string): string {
   throw new Error(`[viewstor] shared webview asset not found: ${relative}`);
 }
 
+export function tablePanelKey(connectionId: string, database: string | undefined, schema: string | undefined, table: string): string {
+  return JSON.stringify([connectionId, database, schema, table]);
+}
+
 export interface ShowOptions {
+  panelKey?: string;
   connectionId?: string;
   tableName?: string;
   schema?: string;
@@ -122,10 +127,11 @@ export class ResultPanelManager {
     this._chartNotifier = fn;
   }
 
-  private getOrCreatePanel(title: string): vscode.WebviewPanel {
+  private getOrCreatePanel(title: string, panelKey: string): vscode.WebviewPanel {
     const targetColumn = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
-    let panel = this.panels.get(title);
+    let panel = this.panels.get(panelKey);
     if (panel) {
+      panel.title = title;
       panel.reveal(targetColumn);
     } else {
       panel = vscode.window.createWebviewPanel(
@@ -139,13 +145,13 @@ export class ResultPanelManager {
         },
       );
       panel.onDidDispose(() => {
-        this.panels.delete(title);
-        this.sourceQueries.delete(title);
-        this.messageDisposables.get(title)?.dispose();
-        this.messageDisposables.delete(title);
-        if (this._tempFileManager) this._tempFileManager.cleanupForPanel(title);
+        this.panels.delete(panelKey);
+        this.sourceQueries.delete(panelKey);
+        this.messageDisposables.get(panelKey)?.dispose();
+        this.messageDisposables.delete(panelKey);
+        if (this._tempFileManager) this._tempFileManager.cleanupForPanel(panelKey);
       });
-      this.panels.set(title, panel);
+      this.panels.set(panelKey, panel);
       // Move results panel below the editor, then return focus to editor
       vscode.commands.executeCommand('workbench.action.moveEditorToBelowGroup')
         .then(() => vscode.commands.executeCommand('workbench.action.focusPreviousGroup'))
@@ -168,27 +174,26 @@ export class ResultPanelManager {
   }
 
   /** Open panel immediately with animated loading screen (before data is fetched) */
-  showLoading(title: string, opts?: { color?: string }) {
-    const panel = this.getOrCreatePanel(title);
+  showLoading(title: string, opts?: { color?: string; panelKey?: string }) {
+    const panel = this.getOrCreatePanel(title, opts?.panelKey ?? title);
     panel.webview.html = buildLoadingHtml(getLoadingPhrases(), opts?.color);
   }
 
-  /** Close and dispose a panel by title */
-  closePanel(title: string) {
-    this.panels.get(title)?.dispose();
+  closePanel(panelKey: string) {
+    this.panels.get(panelKey)?.dispose();
   }
 
   show(result: QueryResult, title?: string, opts?: ShowOptions) {
     const panelTitle = title || 'Query Results';
-    const panelKey = panelTitle;
+    const panelKey = opts?.panelKey ?? panelTitle;
     const isKafka = opts?.databaseType === 'kafka';
     const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
-    const panel = this.getOrCreatePanel(panelTitle);
+    const panel = this.getOrCreatePanel(panelTitle, panelKey);
 
     const phrases = getLoadingPhrases();
     const uris = this.getWebviewUris(panel.webview);
     const widthKey = isTableMode
-      ? 'viewstor.columnWidths.' + JSON.stringify([opts.connectionId, opts.databaseName, opts.schema, opts.tableName])
+      ? 'viewstor.columnWidths.' + tablePanelKey(opts.connectionId!, opts.databaseName, opts.schema, opts.tableName!)
       : undefined;
     const columnWidths = widthKey ? this.context.workspaceState.get<[string, number][]>(widthKey) : undefined;
     panel.webview.html = buildResultHtml(result, { ...opts, loadingPhrases: phrases, columnWidths }, uris);
