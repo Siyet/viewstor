@@ -1,4 +1,4 @@
-import { GenericContainer, StartedTestContainer } from 'testcontainers';
+import { GenericContainer, StartedTestContainer, Wait } from 'testcontainers';
 import { PostgresDriver } from '../../drivers/postgres';
 import { ConnectionConfig } from '../../types/connection';
 import { isDockerAvailable, describeIf } from './helpers/dockerCheck';
@@ -36,6 +36,10 @@ describeIf(isDockerAvailable)('Unified Query Editor E2E', () => {
         POSTGRES_PASSWORD: 'test',
         POSTGRES_DB: 'testdb',
       })
+      .withWaitStrategy(Wait.forAll([
+        Wait.forListeningPorts(),
+        Wait.forSuccessfulCommand('pg_isready -h 127.0.0.1 -U test -d testdb'),
+      ]))
       .start();
 
     config = {

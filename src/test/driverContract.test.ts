@@ -27,10 +27,19 @@ vi.mock('ssh2', () => ({
   Client: class MockSSHClient {},
 }));
 
+vi.mock('kafkajs', () => ({
+  Kafka: class MockKafka {
+    admin() { return { connect: vi.fn(), disconnect: vi.fn() }; }
+    producer() { return { connect: vi.fn(), disconnect: vi.fn(), send: vi.fn() }; }
+    consumer() { return { connect: vi.fn(), disconnect: vi.fn(), subscribe: vi.fn(), run: vi.fn() }; }
+  },
+}));
 import { PostgresDriver } from '../drivers/postgres';
 import { RedisDriver } from '../drivers/redis';
 import { ClickHouseDriver } from '../drivers/clickhouse';
 import { SqliteDriver } from '../drivers/sqlite';
+import { KafkaDriver } from '../drivers/kafka';
+import { MssqlDriver } from '../drivers/mssql';
 import { createDriver } from '../drivers';
 import type { DatabaseDriver } from '../types/driver';
 
@@ -46,6 +55,8 @@ const REQUIRED_METHODS: (keyof DatabaseDriver)[] = [
 
 const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
   'cancelQuery',
+  'getQueryPlan',
+  'exportQuery',
   'getDDL',
   'getCompletions',
   'getIndexedColumns',
@@ -53,11 +64,13 @@ const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
   'getEstimatedRowCount',
   'getTableObjects',
   'getTableStatistics',
+  'getDatabaseStatistics',
+  'getForeignKeys',
 ];
 
 interface DriverSpec {
   name: string;
-  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite';
+  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   DriverClass: new (...args: any[]) => DatabaseDriver;
   expectedOptional: (keyof DatabaseDriver)[];
@@ -77,13 +90,17 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getEstimatedRowCount',
       'getTableObjects',
       'getTableStatistics',
+      'getDatabaseStatistics',
+      'getForeignKeys',
     ],
   },
   {
     name: 'RedisDriver',
     type: 'redis',
     DriverClass: RedisDriver,
-    expectedOptional: [],
+    expectedOptional: [
+      'getTableStatistics',
+    ],
   },
   {
     name: 'ClickHouseDriver',
@@ -97,6 +114,7 @@ const DRIVER_SPECS: DriverSpec[] = [
       'getEstimatedRowCount',
       'getTableObjects',
       'getTableStatistics',
+      'getDatabaseStatistics',
     ],
   },
   {
@@ -104,6 +122,31 @@ const DRIVER_SPECS: DriverSpec[] = [
     type: 'sqlite',
     DriverClass: SqliteDriver,
     expectedOptional: [
+      'getDDL',
+      'getCompletions',
+      'getIndexedColumns',
+      'getTableRowCount',
+      'getEstimatedRowCount',
+      'getTableObjects',
+      'getTableStatistics',
+      'getDatabaseStatistics',
+      'getForeignKeys',
+    ],
+  },
+  {
+    name: 'KafkaDriver',
+    type: 'kafka',
+    DriverClass: KafkaDriver,
+    expectedOptional: [],
+  },
+  {
+    name: 'MssqlDriver',
+    type: 'mssql',
+    DriverClass: MssqlDriver,
+    expectedOptional: [
+      'cancelQuery',
+      'getQueryPlan',
+      'exportQuery',
       'getDDL',
       'getCompletions',
       'getIndexedColumns',

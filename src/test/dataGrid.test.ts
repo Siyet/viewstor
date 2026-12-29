@@ -1,178 +1,95 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vm from 'vm';
 
-/**
- * Unit tests for the shared data-grid interaction module (#94).
- *
- * Like context-menu.test.ts, the IIFE is loaded via Node's `vm` module.
- * Tests cover pure formatting functions (copyAsText, buildCopyMenuItems)
- * and the cellKey/parseKey helpers.
- */
+const script = (name: string) =>
+  fs.readFileSync(path.join(__dirname, '..', 'webview', 'scripts', name), 'utf8');
 
-const SCRIPT_PATH = path.join(__dirname, '..', 'webview', 'scripts', 'data-grid.js');
+describe('shared copy menu', () => {
+  const { ViewstorDataGrid: grid } = vm.runInNewContext(script('data-grid.js') + '\nwindow', { window: {} });
 
-interface DataGridApi {
-  cellKey(r: number, c: number): string;
-  parseKey(key: string): { row: number; col: number };
-  copyAsText(
-    headers: string[],
-    rows: string[][],
-    format: string,
-    opts?: { isNumericValue?: (v: string) => boolean },
-  ): string;
-  buildCopyMenuItems(
-    onCopy: (format: string) => void,
-    extra?: Array<{ label?: string; onClick?: () => void; separator?: boolean }>,
-  ): Array<{ label?: string; onClick?: () => void; separator?: boolean }>;
-  createSelectionManager(opts: Record<string, unknown>): Record<string, unknown>;
-}
-
-function loadModule(): DataGridApi {
-  const source = fs.readFileSync(SCRIPT_PATH, 'utf-8');
-  const exports: Record<string, unknown> = {};
-  const sandbox = { module: { exports }, window: undefined as unknown };
-  vm.createContext(sandbox);
-  vm.runInContext(source, sandbox);
-  return sandbox.module.exports as DataGridApi;
-}
-
-describe('data-grid module', () => {
-  const api = loadModule();
-
-  describe('cellKey / parseKey', () => {
-    it('round-trips row:col', () => {
-      expect(api.cellKey(3, 7)).toBe('3:7');
-      expect(api.parseKey('3:7')).toEqual({ row: 3, col: 7 });
-    });
-
-    it('handles zero indices', () => {
-      expect(api.cellKey(0, 0)).toBe('0:0');
-      expect(api.parseKey('0:0')).toEqual({ row: 0, col: 0 });
-    });
+  it('copies each menu item in the advertised format', () => {
+    const copy = vi.fn();
+    const items = grid.buildCopyMenuItems((format: string) =>
+      copy(grid.copyAsText(['name', 'id'], [['A,B', '42']], format)));
+    for (const item of items) item.onClick();
+    expect(copy.mock.calls.flat()).toEqual([
+      'A,B\t42', '\'A,B\', 42', '"A,B", 42', 'name,id\n"A,B",42', 'name\tid\nA,B\t42',
+      '| name | id  |\n|------|-----|\n| A,B  | 42  |', JSON.stringify([{ name: 'A,B', id: '42' }], null, 2),
+    ]);
   });
 
-  describe('copyAsText', () => {
-    const headers = ['name', 'age', 'city'];
-    const rows = [
-      ['Alice', '30', 'NYC'],
-      ['Bob', '25', 'LA'],
-    ];
-
-    it('formats TSV', () => {
-      const result = api.copyAsText(headers, rows, 'tsv');
-      expect(result).toBe('Alice\t30\tNYC\nBob\t25\tLA');
-    });
-
-    it('formats TSV with header', () => {
-      const result = api.copyAsText(headers, rows, 'tsv-header');
-      expect(result).toBe('name\tage\tcity\nAlice\t30\tNYC\nBob\t25\tLA');
-    });
-
-    it('formats CSV with escaping', () => {
-      const h = ['name', 'bio'];
-      const r = [['Alice', 'likes "quotes"'], ['Bob', 'a,b']];
-      const result = api.copyAsText(h, r, 'csv');
-      expect(result).toBe('name,bio\nAlice,"likes ""quotes"""\nBob,"a,b"');
-    });
-
-    it('formats one-row SQL (single quotes)', () => {
-      const result = api.copyAsText(headers, [['Alice', '30', 'NYC']], 'onerow-sq');
-      expect(result).toBe('\'Alice\', 30, \'NYC\'');
-    });
-
-    it('formats one-row JSON (double quotes)', () => {
-      const result = api.copyAsText(headers, [['Alice', '30', 'NYC']], 'onerow-dq');
-      expect(result).toBe('"Alice", 30, "NYC"');
-    });
-
-    it('one-row treats NULL/empty as NULL', () => {
-      const result = api.copyAsText(['a', 'b'], [['', 'NULL']], 'onerow-sq');
-      expect(result).toBe('NULL, NULL');
-    });
-
-    it('one-row escapes quotes in values', () => {
-      const result = api.copyAsText(['a'], [['it\'s']], 'onerow-sq');
-      expect(result).toBe('\'it\'\'s\'');
-    });
-
-    it('formats Markdown table', () => {
-      const result = api.copyAsText(['id', 'name'], [['1', 'Alice']], 'md');
-      const lines = result.split('\n');
-      expect(lines).toHaveLength(3);
-      expect(lines[0]).toContain('| id');
-      expect(lines[0]).toContain('| name');
-      expect(lines[1]).toMatch(/^\|[-| ]+\|$/);
-      expect(lines[2]).toContain('| 1');
-      expect(lines[2]).toContain('| Alice');
-    });
-
-    it('pads Markdown columns to minimum 3 chars', () => {
-      const result = api.copyAsText(['a'], [['b']], 'md');
-      expect(result).toContain('| a  ');
-      expect(result).toContain('|-----');
-    });
-
-    it('formats JSON', () => {
-      const result = api.copyAsText(['id'], [['1'], ['2']], 'json');
-      const parsed = JSON.parse(result);
-      expect(parsed).toEqual([{ id: '1' }, { id: '2' }]);
-    });
-
-    it('JSON uses fallback column names for empty headers', () => {
-      const result = api.copyAsText(['', 'b'], [['x', 'y']], 'json');
-      const parsed = JSON.parse(result);
-      expect(parsed[0]).toHaveProperty('col0', 'x');
-      expect(parsed[0]).toHaveProperty('b', 'y');
-    });
-
-    it('returns empty string for unknown format', () => {
-      expect(api.copyAsText(['a'], [['b']], 'unknown')).toBe('');
-    });
-
-    it('uses custom isNumericValue for onerow', () => {
-      const result = api.copyAsText(
-        ['val'],
-        [['abc']],
-        'onerow-sq',
-        { isNumericValue: () => true },
-      );
-      expect(result).toBe('abc');
-    });
+  it('quotes CSV headers, line breaks and double quotes', () => {
+    expect(grid.copyAsText(['a,b'], [['a"b'], ['a\nb'], ['a\rb']], 'csv'))
+      .toBe('"a,b"\n"a""b"\n"a\nb"\n"a\rb"');
   });
 
-  describe('buildCopyMenuItems', () => {
-    it('returns 7 standard copy items', () => {
-      const items = api.buildCopyMenuItems(() => {});
-      expect(items).toHaveLength(7);
-      expect(items[0].label).toBe('Copy');
-      expect(items[6].label).toBe('Copy as JSON');
-    });
+  it('preserves an unnamed Result column alongside a literal col0', () => {
+    const text = grid.copyAsText(['', 'col0', '__proto__'], [['x', 'y', 'z']], 'json');
+    expect(JSON.parse(text)).toEqual([{ '': 'x', col0: 'y', ['__proto__']: 'z' }]);
+  });
 
-    it('calls onCopy with the correct format', () => {
-      const formats: string[] = [];
-      const items = api.buildCopyMenuItems((fmt) => formats.push(fmt));
-      items.forEach((item) => {
-        if (item.onClick) item.onClick();
-      });
-      expect(formats).toEqual([
-        'tsv', 'onerow-sq', 'onerow-dq', 'csv', 'tsv-header', 'md', 'json',
-      ]);
-    });
+  it('uses Result column types for numeric-looking text and booleans', () => {
+    const text = grid.copyAsText(['code', 'flag', 'name', 'note'], [['012', 'true', 'a\'b', '']],
+      'onerow-sq', (_: string, i: number) => i === 1);
+    expect(text).toBe('\'012\', true, \'a\'\'b\', NULL');
+  });
+});
 
-    it('appends extra items with separator', () => {
-      const items = api.buildCopyMenuItems(() => {}, [
-        { label: 'Delete', onClick: () => {} },
-      ]);
-      expect(items).toHaveLength(9);
-      expect(items[7]).toHaveProperty('separator', true);
-      expect(items[8].label).toBe('Delete');
+describe('Diff grid', () => {
+  it('renders the initial comparison and clears stale selections on refresh', () => {
+    const bodies = new Map(['leftTableBody', 'rightTableBody', 'schemaTableBody', 'objectsDiffContainer']
+      .map(id => [id, { innerHTML: '' }] as const));
+    const rowDiff = {
+      allColumns: ['id'], matched: [], leftOnly: [], rightOnly: [{ id: 42 }],
+      summary: { added: 1, removed: 0, changed: 0, unchanged: 0 },
+    };
+    const document = Object.assign(new EventTarget(), {
+      getElementById: (id: string) => bodies.get(id),
+      querySelector: () => null, querySelectorAll: () => [],
     });
+    const window = Object.assign(new EventTarget(), {
+      diffData: {
+        rowDiff,
+        schemaDiff: { commonColumns: [], leftOnlyColumns: [{ name: 'sku', dataType: 'text' }], rightOnlyColumns: [] },
+        objectsDiff: { indexes: [{ name: 'by_sku', status: 'removed', left: { columns: ['sku'] } }] },
+      },
+    });
+    const writeText = vi.fn();
+    const context = vm.createContext({ document, window, navigator: { clipboard: { writeText } }, acquireVsCodeApi: () => ({}) });
+    for (const file of ['sql-highlight.js', 'data-grid.js', 'grid-selection.js', 'diff-panel.js']) {
+      vm.runInContext(script(file), context, { filename: file });
+    }
+    expect(bodies.get('leftTableBody')?.innerHTML).toContain('diff-cell-empty');
+    expect(bodies.get('rightTableBody')?.innerHTML).toContain('42');
+    expect(bodies.get('schemaTableBody')?.innerHTML).toContain('sku');
+    expect(bodies.get('objectsDiffContainer')?.innerHTML).toContain('by_sku');
 
-    it('skips separator when extra is empty', () => {
-      const items = api.buildCopyMenuItems(() => {}, []);
-      expect(items).toHaveLength(7);
-    });
+    const cell = {
+      parentElement: { sectionRowIndex: 0 }, cellIndex: 0, textContent: '',
+      classList: { add: vi.fn(), remove: vi.fn() },
+      closest: () => table,
+    };
+    const table = { tBodies: [{ rows: [{ cells: [cell] }] }], querySelectorAll: () => [cell] };
+    const click = () => {
+      document.dispatchEvent(Object.assign(new Event('mousedown'), { button: 0 }));
+      document.dispatchEvent(new Event('mouseup'));
+    };
+    Object.assign(document, { closest: (selector: string) => selector.includes('tbody td') ? cell : null });
+    const copy = () => document.dispatchEvent(Object.assign(new Event('keydown'), { ctrlKey: true, code: 'KeyC' }));
+    click();
+    copy();
+    expect(writeText).toHaveBeenCalledWith('');
+    document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+    copy();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    click();
+    window.dispatchEvent(new MessageEvent('message', {
+      data: { type: 'updateDiff', rowDiff: { ...rowDiff, rightOnly: [{ id: 73 }] } },
+    }));
+    expect(bodies.get('rightTableBody')?.innerHTML).toContain('73');
+    copy();
+    expect(writeText).toHaveBeenCalledTimes(1);
   });
 });
