@@ -1,3 +1,4 @@
+import type { SchemaCache } from '../editors/schemaCache';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { DiffSource, DiffOptions, RowDiffResult, SchemaDiffResult, ObjectsDiffResult, StatsDiffResult } from './diffTypes';
@@ -67,6 +68,7 @@ export class DiffPanelManager {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly connectionManager?: ConnectionManager,
+    private readonly schemaCache?: SchemaCache,
   ) {}
 
   // --- Read-only query API (production + tests) ---
@@ -260,6 +262,16 @@ export class DiffPanelManager {
   private registerMessageHandler(state: DiffState): vscode.Disposable {
     return state.panel.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
+        case 'editorSchema': {
+          const source = msg.id === 'diffQueryLeft' ? state.left : msg.id === 'diffQueryRight' ? state.right : undefined;
+          if (!source?.connectionId || !this.schemaCache) break;
+          const current = state.disposable;
+          const tables = await this.schemaCache.editorSchema(source.connectionId, source.databaseName);
+          if (!state.disposed && state.disposable === current) {
+            await state.panel.webview.postMessage({ type: 'editorSchema', id: msg.id, tables });
+          }
+          break;
+        }
         case 'exportDiff': {
           const content = msg.format === 'csv'
             ? exportDiffAsCsv(state.rowDiff, state.options.keyColumns)
@@ -521,6 +533,9 @@ export class DiffPanelManager {
       rightQuery: state.rightQuery,
       syncMode: state.syncMode,
       canEditQueries,
+      editorUri: canEditQueries ? webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'sql-editor.js')).toString() : undefined,
+      leftType: state.leftType,
+      rightType: state.rightType,
     };
 
     const summary = state.rowDiff.summary;

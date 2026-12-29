@@ -164,7 +164,10 @@
   const swapBtn = document.getElementById('swapSides');
   if (exportCsvBtn) exportCsvBtn.addEventListener('click', () => vscode.postMessage({ type: 'exportDiff', format: 'csv' }));
   if (exportJsonBtn) exportJsonBtn.addEventListener('click', () => vscode.postMessage({ type: 'exportDiff', format: 'json' }));
-  if (swapBtn) swapBtn.addEventListener('click', () => vscode.postMessage({ type: 'swapSides' }));
+  if (swapBtn) swapBtn.addEventListener('click', () => {
+    if (sendQueryStateTimer !== null) flushQueries();
+    vscode.postMessage({ type: 'swapSides' });
+  });
 
   // ---- Custom query editor ----
   const queryLeftEl = document.getElementById('diffQueryLeft');
@@ -191,7 +194,13 @@
     if (h > 0) textarea.style.height = h + 'px';
   }
 
+  const editors = new Map();
   function updateHighlight(textarea, highlight) {
+    const editor = editors.get(textarea);
+    if (editor) {
+      editor.sync();
+      return;
+    }
     if (!textarea || !highlight) return;
     highlight.innerHTML = highlightSql(textarea.value) + '\n';
     autoSize(textarea);
@@ -209,7 +218,7 @@
   }
 
   function applySyncVisibility() {
-    if (queryPanesEl) queryPanesEl.classList.toggle('synced', isSyncOn());
+    if (queryPanesEl) queryPanesEl.classList.toggle('synced', isSyncOn() && queryLeftEl.value === queryRightEl.value);
     if (querySyncIndicator) {
       if (isSyncOn()) querySyncIndicator.removeAttribute('hidden');
       else querySyncIndicator.setAttribute('hidden', '');
@@ -241,15 +250,18 @@
   function sendQueryState() {
     if (!queryLeftEl || !queryRightEl) return;
     if (sendQueryStateTimer !== null) clearTimeout(sendQueryStateTimer);
-    sendQueryStateTimer = setTimeout(function () {
-      sendQueryStateTimer = null;
-      vscode.postMessage({
-        type: 'updateQueries',
-        leftQuery: queryLeftEl.value,
-        rightQuery: queryRightEl.value,
-        syncMode: isSyncOn(),
-      });
-    }, 200);
+    sendQueryStateTimer = setTimeout(flushQueries, 200);
+  }
+
+  function flushQueries() {
+    clearTimeout(sendQueryStateTimer);
+    sendQueryStateTimer = null;
+    vscode.postMessage({
+      type: 'updateQueries',
+      leftQuery: queryLeftEl.value,
+      rightQuery: queryRightEl.value,
+      syncMode: isSyncOn(),
+    });
   }
 
   function clearQueryErrorsOnEdit() {
@@ -331,6 +343,12 @@
     }
     queryLeftEl.addEventListener('keydown', runOnCtrlEnter);
     queryRightEl.addEventListener('keydown', runOnCtrlEnter);
+    document.addEventListener('DOMContentLoaded', applySyncVisibility);
+    window.ViewstorSql.loadOnFocus([queryLeftEl, queryRightEl], data.editorUri, (editor, [left, right]) => {
+      const run = () => { if (!queryRunEl.hasAttribute('disabled')) queryRunEl.click(); };
+      editors.set(queryLeftEl, editor.attach(queryLeftEl, data.leftType, vscode, run, left));
+      editors.set(queryRightEl, editor.attach(queryRightEl, data.rightType, vscode, run, right));
+    });
   }
 
   // ---- Helpers ----

@@ -83,12 +83,13 @@ export async function activate(context: vscode.ExtensionContext) {
     const queryHistoryProvider = new QueryHistoryProvider(context);
     queryFileManager = new QueryFileManager();
     const queryEditorProvider = new QueryEditorProvider(connectionManager, queryFileManager);
-    const resultPanelManager = new ResultPanelManager(context);
+    const schemaCache = new SchemaCache(connectionManager);
+    const resultPanelManager = new ResultPanelManager(context, schemaCache);
     const chartPanelManager = new ChartPanelManager(context);
     chartPanelManager.setPinnedQueryProvider(queryHistoryProvider);
     chartPanelManager.setConnectionManager(connectionManager);
     setChartOutputChannel(outputChannel);
-    const diffPanelManager = new DiffPanelManager(context, connectionManager);
+    const diffPanelManager = new DiffPanelManager(context, connectionManager, schemaCache);
     const mapPanelManager = new MapPanelManager(context);
     const erDiagramPanelManager = new ErDiagramPanelManager(context);
     tempFileManager = new TempFileManager(context, queryFileManager);
@@ -162,8 +163,6 @@ export async function activate(context: vscode.ExtensionContext) {
     // Copilot Chat participant (@viewstor)
     registerChatParticipant(context, connectionManager, queryEditorProvider);
 
-    // Single schema cache shared by completion + diagnostics — one driver call serves both passes.
-    const schemaCache = new SchemaCache(connectionManager);
     const completionProvider = new SqlCompletionProvider(connectionManager, queryEditorProvider, schemaCache);
     const indexHintProvider = new IndexHintProvider(connectionManager, queryEditorProvider);
     indexHintProvider.register(context);

@@ -1,3 +1,4 @@
+import type { SchemaCache } from '../editors/schemaCache';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import { QueryResult, QueryColumn } from '../types/query';
@@ -11,6 +12,7 @@ export interface ResultWebviewUris {
   resultPanelUri: string;
   shellUri: string;
   elementsUri: string;
+  editorUri?: string;
   cspSource: string;
 }
 
@@ -106,7 +108,7 @@ export class ResultPanelManager {
   private _tempFileManager: TempFileManager | null = null;
   private _chartNotifier: ((panelKey: string, columns: QueryColumn[], rows: Record<string, unknown>[], query?: string | null) => void) | null = null;
 
-  constructor(private readonly context: vscode.ExtensionContext) {}
+  constructor(private readonly context: vscode.ExtensionContext, private readonly schemaCache?: SchemaCache) {}
 
   setTempFileManager(t: TempFileManager) { this._tempFileManager = t; }
 
@@ -160,6 +162,7 @@ export class ResultPanelManager {
       resultPanelUri: webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'styles', 'result-panel.css')).toString(),
       shellUri: webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'webview-shell.js')).toString(),
       elementsUri: webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'vscode-elements.js')).toString(),
+      editorUri: webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'scripts', 'sql-editor.js')).toString(),
       cspSource: webview.cspSource,
     };
   }
@@ -207,6 +210,14 @@ export class ResultPanelManager {
             Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && Number.isInteger(entry[1]) && entry[1] >= 40 && entry[1] <= 2000)) {
             void this.context.workspaceState.update(widthKey, msg.widths).then(undefined, error => {
               void vscode.window.showWarningMessage(vscode.l10n.t('Could not save column widths: {0}', String(error)));
+            });
+          }
+          break;
+        case 'editorSchema':
+          if (isTableMode && ctx.connectionId && this.schemaCache) {
+            void this.schemaCache.editorSchema(ctx.connectionId, ctx.databaseName).then(tables => {
+              if (this.messageDisposables.get(panelKey) !== disposable) return;
+              return panel.webview.postMessage({ type: 'editorSchema', id: 'queryInput', tables });
             });
           }
           break;
@@ -443,6 +454,7 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions & { colu
   return `<!DOCTYPE html>
 <html>
 <head>
+<meta charset="UTF-8">
 ${headLinks}
 <style>
   ${loadWebviewAsset('styles/context-menu.css')}
@@ -610,7 +622,12 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden';
   }
 
+  var sqlEditor;
   function updateQueryHighlight() {
+    if (sqlEditor) {
+      sqlEditor.sync();
+      return;
+    }
     var textarea = document.getElementById('queryInput');
     var highlight = document.getElementById('queryHighlight');
     if (!textarea || !highlight) return;
@@ -1017,6 +1034,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   const unsaved = document.getElementById('unsaved');
+  // A button can restore SQL focus on keydown, before the browser inserts the key.
+  unsaved.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') e.preventDefault();
+  });
   document.getElementById('cancelNavigation').addEventListener('click', () => unsaved.close('cancel'));
   document.getElementById('discardNavigation').addEventListener('click', () => unsaved.close('discard'));
 
@@ -1664,6 +1685,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       if (await confirmNavigation()) runCustomQuery();
     }
     queryRunBtn.addEventListener('click', requestQuery);
+    window.ViewstorSql.loadOnFocus([queryInput], ${safeJsonForScript(uris?.editorUri || '')}, (editor, [initial]) => {
+      sqlEditor = editor.attach(queryInput, ${safeJsonForScript(opts?.databaseType || '')}, vscode, requestQuery, initial);
+    });
     updateQueryHighlight();
   }
   function runCustomQuery() {

@@ -8,6 +8,7 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 - Result and Diff now share the copy menu, formatters and selection borders. Press Escape in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).
 - **Result Grid** uses VS Code controls, sizes columns by data type, and remembers resized columns per table ([#89](https://github.com/Siyet/viewstor/issues/89)).
 - **Compare Data** opens a comparison tab where you can pick either table first ([#74](https://github.com/Siyet/viewstor/issues/74)).
+- **SQL editing** in table and comparison panels now supports CodeMirror completion and Ctrl/Cmd+Enter ([#90](https://github.com/Siyet/viewstor/issues/90)).
 
 ## [0.6.0] — 2026-12-03
 

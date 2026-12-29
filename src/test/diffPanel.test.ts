@@ -75,6 +75,7 @@ vi.mock('vscode', () => ({
   },
 }));
 
+import { SchemaCache } from '../editors/schemaCache';
 import { DiffPanelManager } from '../diff/diffPanel';
 
 function source(label: string, connectionId: string): DiffSource {
@@ -108,6 +109,35 @@ function setup() {
     connectionManager,
   };
 }
+
+describe('Diff SQL completion', () => {
+  beforeEach(() => { mocks.panels.length = 0; });
+
+  it('routes each editor to its own database and ignores a late reply after swap', async () => {
+    const { connectionManager } = setup();
+    const cache = new SchemaCache(connectionManager as never);
+    const fetch = vi.spyOn(cache, 'get').mockResolvedValue([
+      { kind: 'column', parent: 'items', label: 'id' },
+      { kind: 'table', label: 'items' },
+      { kind: 'view', label: 'summary' },
+    ]);
+    const manager = new DiffPanelManager({ extensionPath: '/test' } as never, connectionManager as never, cache);
+    const left = { ...source('Left', 'pg'), databaseName: 'one' };
+    const right = { ...source('Right', 'ch'), databaseName: 'two' };
+    manager.show(left, right, { keyColumns: ['id'], rowLimit: 10 });
+    const { webview } = mocks.panels[0];
+    await webview.handler?.({ type: 'editorSchema', id: 'diffQueryRight', connectionId: 'pg' });
+    expect(fetch).toHaveBeenCalledWith('ch', 'two');
+    expect(webview.postMessage).toHaveBeenCalledWith({
+      type: 'editorSchema', id: 'diffQueryRight', tables: { items: ['id'], summary: [] },
+    });
+    const pending = webview.handler?.({ type: 'editorSchema', id: 'diffQueryLeft' });
+    expect(fetch).toHaveBeenCalledWith('pg', 'one');
+    await webview.handler?.({ type: 'swapSides' });
+    await pending;
+    expect(webview.postMessage).toHaveBeenCalledOnce();
+  });
+});
 
 describe('DiffPanelManager pending comparison', () => {
   beforeEach(() => { mocks.panels.length = 0; });

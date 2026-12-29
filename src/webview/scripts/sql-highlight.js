@@ -129,5 +129,21 @@
     return output.join('');
   }
 
-  return Object.freeze({ highlightSql });
+  // Keep the lightweight preview until a query field actually receives focus.
+  function loadOnFocus(inputs, src, ready) {
+    if (!src) return;
+    function load() {
+      for (const input of inputs) input.removeEventListener('focus', load);
+      const script = document.createElement('script');
+      script.src = src;
+      const initial = inputs.map(input => input.value);
+      script.onload = () => {
+        if (window.ViewstorSqlEditor?.attach) ready(window.ViewstorSqlEditor, initial);
+      };
+      document.head.appendChild(script);
+    }
+    for (const input of inputs) input.addEventListener('focus', load);
+  }
+
+  return Object.freeze({ highlightSql, loadOnFocus });
 });
