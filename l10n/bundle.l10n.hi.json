@@ -1,4 +1,5 @@
 {
+  "Port must be an integer from 1 to 65535.": "पोर्ट 1 से 65535 के बीच एक पूर्णांक होना चाहिए।",
   "Connection refused. Check the host and port.": "कनेक्शन अस्वीकार कर दिया गया। होस्ट और पोर्ट जाँचें।",
   "Host not found. Check the host name.": "होस्ट नहीं मिला। होस्ट का नाम जाँचें।",
   "Connection timed out. Check the network and port.": "कनेक्शन का समय समाप्त हो गया। नेटवर्क और पोर्ट जाँचें।",

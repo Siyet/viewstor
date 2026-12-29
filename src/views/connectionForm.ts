@@ -198,7 +198,7 @@ export class ConnectionFormPanel {
       name: data.name,
       type: data.type as DatabaseType,
       host: data.host || 'localhost',
-      port: parseInt(data.port, 10) || DEFAULT_PORTS[data.type as DatabaseType],
+      port: Number(data.port || DEFAULT_PORTS[data.type as DatabaseType]),
       username: data.username || undefined,
       password: data.password || undefined,
       database: kafka ? undefined : data.database || undefined,
@@ -316,7 +316,7 @@ export class ConnectionFormPanel {
       </div>
       <div class="form-group port-field">
         <label for="port">Port</label>
-        <vscode-textfield id="port" type="number" value="${c?.port || DEFAULT_PORTS[c?.type || 'postgresql']}"></vscode-textfield>
+        <vscode-textfield id="port" type="number" data-error="${esc(vscode.l10n.t('Port must be an integer from 1 to 65535.'))}" value="${c?.port || DEFAULT_PORTS[c?.type || 'postgresql']}"></vscode-textfield>
       </div>
     </div>
 

@@ -1,4 +1,5 @@
 {
+  "Port must be an integer from 1 to 65535.": "A porta deve ser um número inteiro de 1 a 65535.",
   "Connection refused. Check the host and port.": "Conexão recusada. Verifique o host e a porta.",
   "Host not found. Check the host name.": "Host não encontrado. Verifique o nome do host.",
   "Connection timed out. Check the network and port.": "Tempo de conexão esgotado. Verifique a rede e a porta.",

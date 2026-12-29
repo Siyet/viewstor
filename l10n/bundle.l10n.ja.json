@@ -1,4 +1,5 @@
 {
+  "Port must be an integer from 1 to 65535.": "ポートには 1 から 65535 までの整数を指定してください。",
   "Connection refused. Check the host and port.": "接続が拒否されました。ホストとポートを確認してください。",
   "Host not found. Check the host name.": "ホストが見つかりません。ホスト名を確認してください。",
   "Connection timed out. Check the network and port.": "接続がタイムアウトしました。ネットワークとポートを確認してください。",

@@ -1,4 +1,5 @@
 {
+  "Port must be an integer from 1 to 65535.": "পোর্ট 1 থেকে 65535 এর মধ্যে একটি পূর্ণসংখ্যা হতে হবে।",
   "Connection refused. Check the host and port.": "সংযোগ প্রত্যাখ্যান করা হয়েছে। হোস্ট ও পোর্ট পরীক্ষা করুন।",
   "Host not found. Check the host name.": "হোস্ট পাওয়া যায়নি। হোস্টের নাম পরীক্ষা করুন।",
   "Connection timed out. Check the network and port.": "সংযোগের সময়সীমা শেষ। নেটওয়ার্ক ও পোর্ট পরীক্ষা করুন।",

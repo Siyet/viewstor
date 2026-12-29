@@ -25,6 +25,9 @@ export class PostgresDriver implements DatabaseDriver {
   private tunnel: TunnelInfo | undefined;
 
   async connect(config: ConnectionConfig): Promise<void> {
+    if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
+      throw new RangeError('Port must be an integer from 1 to 65535.');
+    }
     const { Client, types } = requireAdapter('postgresql');
     types.setTypeParser(20, (value: string) => value);
     types.setTypeParser(1700, (value: string) => value);

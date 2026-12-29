@@ -21,6 +21,13 @@ describe('PostgresDriver connections', () => {
     vi.clearAllMocks();
   });
 
+  it.each([0, 1.5, 65536])('rejects port %s before starting the client timeout', async port => {
+    await expect(new PostgresDriver().connect({
+      id: 'pg', name: 'Test', type: 'postgresql', host: 'localhost', port,
+    })).rejects.toThrow(RangeError);
+    expect(clientConstructor).not.toHaveBeenCalled();
+  });
+
   it('closes the client on authentication failure and preserves the original error', async () => {
     const driver = new PostgresDriver();
     const failure = new Error('client password must be a string');
