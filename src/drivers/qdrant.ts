@@ -37,7 +37,7 @@ export class QdrantDriver implements DatabaseDriver {
       if (!parsed) {
         return {
           columns: [], rows: [], rowCount: 0, executionTimeMs: Date.now() - start,
-          error: `Unknown Qdrant command: ${query.trim().split(/\s+/)[0]?.toUpperCase() || query}. Supported: LIST COLLECTIONS, DESCRIBE <collection>, SEARCH <collection> vector=[...] limit=N, SCROLL <collection> [limit=N], COUNT <collection>, UPSERT <collection> id=<id> vector=[...] [key=value ...], DELETE <collection> id1 id2 ...`,
+          error: `Unknown Qdrant command: ${query.trim().split(/\s+/)[0]?.toUpperCase() || query}. Supported: LIST COLLECTIONS, DESCRIBE <collection>, SEARCH <collection> vector=[...] limit=N, SCROLL <collection> [limit=N], FILTER <collection> payload.field=value, COUNT <collection>, UPSERT <collection> id=<id> vector=[...] [key=value ...], DELETE <collection> id1 id2 ...`,
         };
       }
 
@@ -47,7 +47,8 @@ export class QdrantDriver implements DatabaseDriver {
       switch (parsed.command) {
         case 'LIST': return await this.execList(start);
         case 'DESCRIBE': return await this.execDescribe(parsed.collection!, start);
-        case 'SCROLL': return await this.execScroll(parsed.collection!, parsed.options, start);
+        case 'FILTER':
+        case 'SCROLL': return await this.execScroll(parsed.collection!, parsed.options, start, parsed.filter);
         case 'SEARCH': return await this.execSearch(parsed.collection!, parsed.options, start);
         case 'COUNT': return await this.execCount(parsed.collection!, start);
         case 'UPSERT': return await this.execUpsert(parsed.collection!, parsed.options, start);
@@ -144,7 +145,7 @@ export class QdrantDriver implements DatabaseDriver {
       // Ignore errors during completion
     }
 
-    for (const cmd of ['LIST COLLECTIONS', 'DESCRIBE', 'SCROLL', 'SEARCH', 'COUNT', 'UPSERT', 'DELETE']) {
+    for (const cmd of ['LIST COLLECTIONS', 'DESCRIBE', 'SCROLL', 'FILTER', 'SEARCH', 'COUNT', 'UPSERT', 'DELETE']) {
       items.push({ label: cmd, kind: 'keyword', detail: 'Qdrant command' });
     }
 
@@ -189,8 +190,9 @@ export class QdrantDriver implements DatabaseDriver {
     return { columns, rows, rowCount: rows.length, executionTimeMs: Date.now() - start };
   }
 
-  private async execScroll(collection: string, options: Record<string, string>, start: number): Promise<QueryResult> {
+  private async execScroll(collection: string, options: Record<string, string>, start: number, filter?: Schemas['Filter']): Promise<QueryResult> {
     const page = await this.client!.scroll(collection, {
+      filter,
       limit: parseLimit(options.limit, 100),
       offset: options.offset == null ? undefined : scrollOffset(options.offset),
       with_payload: true, with_vector: options.with_vector === 'true',
@@ -354,6 +356,7 @@ interface ParsedCommand {
   command: string;
   collection?: string;
   options: Record<string, string>;
+  filter?: Schemas['Filter'];
 }
 
 export function parseQdrantCommand(input: string): ParsedCommand | null {
@@ -372,7 +375,7 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
   const cmd = match[1].toUpperCase();
   const rest = match[2].trim();
 
-  if (!['DESCRIBE', 'SCROLL', 'SEARCH', 'COUNT', 'UPSERT', 'DELETE'].includes(cmd)) {
+  if (!['DESCRIBE', 'SCROLL', 'FILTER', 'SEARCH', 'COUNT', 'UPSERT', 'DELETE'].includes(cmd)) {
     return null;
   }
 
@@ -386,26 +389,42 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
     return { command: cmd, collection, options: { _args: optionsStr } };
   }
 
-  const options = parseOptions(optionsStr);
+  const options = parseOptions(optionsStr, cmd === 'FILTER');
   if (cmd !== 'UPSERT') {
-    const allowed = cmd === 'SCROLL' ? ['limit', 'offset', 'with_vector']
+    const allowed = cmd === 'SCROLL' || cmd === 'FILTER' ? ['limit', 'offset', 'with_vector']
       : cmd === 'SEARCH' ? ['limit', 'vector', 'vector_name'] : [];
+    const must: Schemas['FieldCondition'][] = [];
     for (const key of Object.keys(options)) {
-      if (!allowed.includes(key)) throw new Error('Unsupported option: ' + key);
+      if (cmd === 'FILTER' && key.startsWith('payload.')) {
+        const raw = options[key];
+        if (raw.includes('=') && !/^['"]/.test(raw)) throw new Error('Quote payload values containing =');
+        const value = tryParseJson(raw);
+        if (typeof value !== 'string' && typeof value !== 'boolean'
+          && !(typeof value === 'number' && /^-?\d+$/.test(raw))) {
+          throw new Error('Expected a string, boolean or safe integer payload value');
+        }
+        must.push({ key: key.slice('payload.'.length), match: { value } });
+      } else if (!allowed.includes(key)) {
+        throw new Error('Unsupported option: ' + key);
+      }
     }
     if (options.with_vector && !['true', 'false'].includes(options.with_vector)) {
       throw new Error('Expected with_vector=true or false');
+    }
+    if (cmd === 'FILTER') {
+      if (!must.length) throw new Error('FILTER requires at least one payload.field=value condition');
+      return { command: cmd, collection, options, filter: { must } };
     }
   }
   return { command: cmd, collection, options };
 }
 
-function parseOptions(str: string): Record<string, string> {
+function parseOptions(str: string, filter: boolean): Record<string, string> {
   const result: Record<string, string> = Object.create(null);
-  const re = /(\w+)\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
+  const re = /(payload(?:\.[\w-]+)+|\w+)\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
   while (re.lastIndex < str.length) {
     const m = re.exec(str);
-    if (!m || Object.hasOwn(result, m[1])) throw new Error('Invalid or duplicate command option');
+    if (!m || (!filter && m[1].includes('.')) || Object.hasOwn(result, m[1])) throw new Error('Invalid or duplicate command option');
     const value = m[2];
     result[m[1]] = value;
   }

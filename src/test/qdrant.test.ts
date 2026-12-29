@@ -67,6 +67,37 @@ describe('parseQdrantCommand', () => {
     });
   });
 
+  describe('FILTER', () => {
+    it('matches nested keys and distinguishes strings, booleans and integers', () => {
+      const result = parseQdrantCommand('filter docs payload.author.name="a b" payload.id="42" payload.active=false payload.rank=-2');
+      expect(result?.filter).toEqual({ must: [
+        { key: 'author.name', match: { value: 'a b' } },
+        { key: 'id', match: { value: '42' } },
+        { key: 'active', match: { value: false } },
+        { key: 'rank', match: { value: -2 } },
+      ] });
+    });
+
+    it.each([
+      '', 'limit=3', 'tag=red', 'payload.x=1 payload.x=2', 'payload.x=', 'payload..key=foo',
+      'payload.a=null', 'payload.a=1.5', 'payload.a=9007199254740993', 'payload.a=[1,2]', 'payload.a={}',
+      'payload.x= payload.y=true', 'payload.x= limit=1', 'payload.x==1',
+      'payload.a=true with_vector=bad', 'payload.a=red limt=5',
+    ])('rejects missing or invalid conditions: %s', suffix => {
+      expect(() => parseQdrantCommand('FILTER docs ' + suffix)).toThrow();
+    });
+
+    it('keeps equals signs inside quoted strings', () => {
+      expect(parseQdrantCommand('FILTER docs payload.x="limit=1"')?.filter).toEqual({
+        must: [{ key: 'x', match: { value: 'limit=1' } }],
+      });
+    });
+
+    it.each(['SCROLL', 'UPSERT', 'SEARCH'])('does not extend the option grammar of %s', verb => {
+      expect(() => parseQdrantCommand(verb + ' docs payload.x=1')).toThrow();
+    });
+  });
+
   describe('SEARCH', () => {
     it('parses SEARCH with vector and limit', () => {
       const result = parseQdrantCommand('SEARCH docs vector=[0.1,0.2,0.3] limit=5');
