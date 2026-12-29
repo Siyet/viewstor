@@ -689,6 +689,7 @@
     "@lezer/common": "^1.5.2",
     "@lezer/highlight": "^1.2.3",
     "@modelcontextprotocol/sdk": "^1.28.0",
+    "@qdrant/js-client-rest": "^1.17.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/glob": "^8.1.0",
     "@types/mocha": "^10.0.10",

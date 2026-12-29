@@ -92,6 +92,8 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       ? queryFileManager.getQueryText(editor.document)
       : editor.document.getText();
 
+    const editorType = connectionManager.get(connectionId)?.config.type;
+    const isCommand = editorType === 'kafka' || editorType === 'qdrant';
     let query: string;
     let queryStartLine = 0;
     if (agentRun) {
@@ -103,7 +105,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     } else if (!selection.isEmpty) {
       query = editor.document.getText(selection);
       queryStartLine = selection.start.line;
-    } else if (connectionManager.get(connectionId)?.config.type === 'kafka') {
+    } else if (isCommand) {
       query = fullText;
       queryStartLine = editor.document.positionAt(editor.document.getText().length - fullText.length).line;
     } else {
@@ -126,7 +128,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
 
     const state = connectionManager.get(connectionId);
     const type = state?.config.type;
-    if (agentRun && type !== 'redis' && type !== 'kafka') {
+    if (agentRun && type !== 'redis' && !isCommand) {
       const statements = splitStatements(query).filter(({ text }) => {
         const statement = text.slice(firstSqlTokenOffset(text)).trim();
         return statement !== '' && statement !== ';';
@@ -144,7 +146,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     {
       const trimmed = type === 'kafka' ? query.trim() : query.trim().replace(/;+\s*$/, '');
       const upper = trimmed.toUpperCase();
-      if (type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
+      if (type !== 'qdrant' && type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
         const autoLimit = Math.max(
           vscode.workspace.getConfiguration('viewstor').get<number>('defaultPageSize', 100),
           1000,
@@ -155,9 +157,13 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       }
     }
 
-    const manualKafkaWrite = !agentRun && type === 'kafka' && classifyAgentQuery(type, finalQuery).kind === 'write';
-    if (manualKafkaWrite && connectionManager.isConnectionReadonly(connectionId)) {
-      logAndShowError(vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection'));
+    const manualWrite = !agentRun && (type === 'kafka' || type === 'qdrant')
+      && classifyAgentQuery(type, finalQuery).kind !== 'read';
+    const readonlyError = type === 'kafka'
+      ? vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection')
+      : vscode.l10n.t('Only read queries are allowed on this connection.');
+    if (manualWrite && connectionManager.isConnectionReadonly(connectionId)) {
+      logAndShowError(readonlyError);
       return;
     }
 
@@ -263,10 +269,10 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
         { location: vscode.ProgressLocation.Notification, title: `Running: ${shortQuery}` },
         () => {
           if (approval && !approval.unchanged()) return Promise.resolve(undefined);
-          if (manualKafkaWrite) {
-            if (connectionManager.get(connectionId) !== state) throw new Error('Kafka connection changed. Run the query again.');
+          if (manualWrite) {
+            if (connectionManager.get(connectionId) !== state) throw new Error('Connection changed. Run the query again.');
             if (connectionManager.isConnectionReadonly(connectionId)) {
-              throw new Error(vscode.l10n.t('PRODUCE is not allowed on a read-only Kafka connection'));
+              throw new Error(readonlyError);
             }
           }
           return driver.execute(finalQuery);

@@ -198,6 +198,8 @@ describe('add_connection modes', () => {
   });
 
   it.each([
+    [{ name: 'Unknown', type: 'unknown' }, 'qdrant'],
+    [{ name: 'Wrong type', type: ['qdrant'] }, 'type must be'],
     [{ name: 'Redis', type: 'redis' }, 'Redis is not supported'],
     [{ name: 'Memory SQLite', type: 'sqlite', database: ':memory:' }, 'file-backed SQLite'],
     [{ name: 'Default SQLite', type: 'sqlite' }, 'file-backed SQLite'],

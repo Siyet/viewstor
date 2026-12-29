@@ -11,6 +11,7 @@
  */
 
 import { parseRedisCommand } from '../drivers/redis';
+import { parseQdrantCommand } from '../drivers/qdrant';
 import { parseKafkaCommand } from '../drivers/kafka';
 import type { AgentWriteApproval, ConnectionConfig, ConnectionFolder } from '../types/connection';
 import { firstSqlTokenOffset, isReadOnlyQuery } from '../utils/queryHelpers';
@@ -326,6 +327,15 @@ export function isRedisDatabaseSelection(type: ConnectionConfig['type'], query: 
 
 /** Use the established read-only guard to decide whether execution needs consent. */
 export function classifyAgentQuery(type: ConnectionConfig['type'], query: string): QueryRisk {
+  if (type === 'qdrant') {
+    try {
+      const verb = parseQdrantCommand(query)?.command;
+      if (!verb) return { kind: 'unknown' };
+      return verb === 'UPSERT' || verb === 'DELETE' ? { kind: 'write', verb } : { kind: 'read', verb };
+    } catch {
+      return { kind: 'unknown' };
+    }
+  }
   if (type === 'kafka') {
     try {
       const command = parseKafkaCommand(query);

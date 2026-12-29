@@ -45,6 +45,9 @@ export async function authorizeAgentQuery(
   const state = cm.get(connectionId);
   if (!state) return { error: 'Connection not found.', kind: 'connection_not_found' };
   const { config } = state;
+  if (config.type === 'qdrant' && database !== undefined) {
+    return { error: 'Qdrant commands specify a collection. Omit the database argument.', kind: 'invalid_database' };
+  }
   if (config.type === 'kafka' && database !== undefined) {
     return { error: 'Kafka commands use the broker cluster and topic. Omit the database argument.', kind: 'invalid_database' };
   }
@@ -74,6 +77,7 @@ export async function authorizeAgentQuery(
       clickhouse: 'default',
       kafka: vscode.l10n.t('Kafka cluster'),
       mssql: 'master',
+      qdrant: 'Qdrant',
       postgresql: process.env.PGDATABASE || config.username || process.env.PGUSER || fallback,
     }[config.type];
     const target = redisDatabase || database || config.database || configuredDefault || vscode.l10n.t('Connection default');

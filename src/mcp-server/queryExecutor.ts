@@ -46,6 +46,9 @@ async function executeGuardedQuery(
 ): Promise<GuardedExecution> {
   const config = store.get(connectionId);
   if (!config) return { ok: false, response: errorResponse('Connection not found.') };
+  if (config.type === 'qdrant' && database !== undefined) {
+    return { ok: false, response: errorResponse('Qdrant commands specify a collection. Omit the database argument.', { kind: 'invalid_database' }) };
+  }
   if (config.type === 'kafka' && database !== undefined) {
     return { ok: false, response: errorResponse('Kafka commands use the broker cluster and topic. Omit the database argument.', { kind: 'invalid_database' }) };
   }

@@ -40,6 +40,7 @@ import { ClickHouseDriver } from '../drivers/clickhouse';
 import { SqliteDriver } from '../drivers/sqlite';
 import { KafkaDriver } from '../drivers/kafka';
 import { MssqlDriver } from '../drivers/mssql';
+import { QdrantDriver } from '../drivers/qdrant';
 import { createDriver } from '../drivers';
 import type { DatabaseDriver } from '../types/driver';
 
@@ -70,7 +71,7 @@ const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
 
 interface DriverSpec {
   name: string;
-  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql';
+  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   DriverClass: new (...args: any[]) => DatabaseDriver;
   expectedOptional: (keyof DatabaseDriver)[];
@@ -138,6 +139,17 @@ const DRIVER_SPECS: DriverSpec[] = [
     type: 'kafka',
     DriverClass: KafkaDriver,
     expectedOptional: [],
+  },
+  {
+    name: 'QdrantDriver',
+    type: 'qdrant',
+    DriverClass: QdrantDriver,
+    expectedOptional: [
+      'getDDL',
+      'getCompletions',
+      'getTableRowCount',
+      'getEstimatedRowCount',
+    ],
   },
   {
     name: 'MssqlDriver',

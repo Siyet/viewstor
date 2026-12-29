@@ -6,6 +6,7 @@ import { ClickHouseDriver } from './clickhouse';
 import { SqliteDriver } from './sqlite';
 import { KafkaDriver } from './kafka';
 import { MssqlDriver } from './mssql';
+import { QdrantDriver } from './qdrant';
 
 export function createDriver(type: DatabaseType): DatabaseDriver {
   switch (type) {
@@ -21,6 +22,8 @@ export function createDriver(type: DatabaseType): DatabaseDriver {
       return new KafkaDriver();
     case 'mssql':
       return new MssqlDriver();
+    case 'qdrant':
+      return new QdrantDriver();
     default:
       throw new Error(`Unsupported database type: ${type}`);
   }

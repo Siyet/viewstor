@@ -512,7 +512,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       </span>
     </div>
   </div>
-  ${isTableMode ? `<div class="query-bar">
+  ${isTableMode && opts?.databaseType !== 'qdrant' ? `<div class="query-bar">
     <div class="query-editor-wrap">
       <div class="query-editor-highlight" id="queryHighlight" aria-hidden="true"></div>
       <textarea class="query-editor-textarea has-highlight" id="queryInput" rows="1" wrap="off" spellcheck="false">${esc(defaultQuery)}</textarea>
@@ -577,7 +577,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   let pageRows = ${safeJsonForScript(result.rows)};
   const pkColumns = ${safeJsonForScript(opts?.pkColumns || [])};
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
-  const IS_READONLY = ${!!opts?.readonly || isKafka};
+  const IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant'};
   const IS_KAFKA = ${isKafka};
   const IS_MSSQL = ${opts?.databaseType === 'mssql'};
   const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
@@ -720,7 +720,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       return '<th data-col="' + i + '" data-type-class="' + tc + '">' + escHtml(c.name) + icon + '<span class="col-type">' + escHtml(c.dataType) + '</span><div class="col-resize-handle"></div></th>';
     }).join('');
     headerRow.querySelectorAll('th[data-col]').forEach(th => {
-      if (!IS_KAFKA) {
+      if (!IS_KAFKA && ${opts?.databaseType !== 'qdrant'}) {
         th.addEventListener('click', (e) => { if (e.target.classList && e.target.classList.contains('col-resize-handle')) return; handleSortClick(Number(th.dataset.col), e.shiftKey); });
       }
       th.addEventListener('contextmenu', (e) => {

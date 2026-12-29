@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -64,11 +64,13 @@
     vscode.postMessage({ type: 'adapterStatus', databaseType: dbType.value });
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
+    const isQdrant = dbType.value === 'qdrant';
     const isKafka = dbType.value === 'kafka';
     // Kafka uses host/port + optional SASL creds (username/password) but has no
     // SQL-style "databases" — topics live under a single cluster.
-    const showDbChips = !isRedis && !isSqlite && !isKafka;
-    const showAuth = !isRedis && !isSqlite;
+    const showDbChips = !isRedis && !isSqlite && !isKafka && !isQdrant;
+    const showAuth = !isRedis && !isSqlite && !isQdrant;
+    $('qdrantApiKeyField').classList.toggle('hidden', !isQdrant);
     authFields.style.display = showAuth ? 'block' : 'none';
     dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
@@ -78,9 +80,9 @@
     if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
     $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || dbType.value === 'qdrant') ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
-    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka) ? 'none' : '';
+    if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka || dbType.value === 'qdrant') ? 'none' : '';
     updateProxyVisibility();
   }
 
@@ -274,6 +276,7 @@
   function getFormData() {
     const isRedis = dbType.value === 'redis';
     const isSqlite = dbType.value === 'sqlite';
+    const isQdrant = dbType.value === 'qdrant';
     const isKafka = dbType.value === 'kafka';
     return {
       id: connId.value || '',
@@ -281,10 +284,10 @@
       type: dbType.value,
       host: valueOf(host).trim(),
       port: valueOf(port),
-      username: valueOf(username).trim(),
-      password: valueOf(password),
-      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka ? '' : database.value.trim(),
-      databases: (isRedis || isSqlite || isKafka) ? '' : databases.value.trim(),
+      username: isQdrant ? '' : valueOf(username).trim(),
+      password: isQdrant ? valueOf($('qdrantApiKey')) : valueOf(password),
+      database: isRedis ? valueOf(redisDb) : isSqlite ? valueOf(sqliteFile).trim() : isKafka || isQdrant ? '' : database.value.trim(),
+      databases: (isRedis || isSqlite || isKafka || isQdrant) ? '' : databases.value.trim(),
       saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
       color: colorPicker.getValue(),
@@ -294,7 +297,7 @@
       safeMode: $('safeMode').value,
       agentAccess: $('agentAccess').value,
       agentWriteApproval: $('agentWriteApproval').value,
-      proxyType: isKafka ? 'none' : proxyType.value,
+      proxyType: isKafka || dbType.value === 'qdrant' ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
@@ -388,7 +391,8 @@
           host.value = c.host || 'localhost';
           port.value = String(c.port || defaultPorts[c.type || 'postgresql']);
           username.value = c.username || '';
-          password.value = c.password || '';
+          if (c.type === 'qdrant') $('qdrantApiKey').value = c.password || '';
+          else password.value = c.password || '';
           database.value = c.database || '';
           databases.value = (c.databases || []).join(',');
           if (c.type === 'redis') redisDb.value = c.database || '0';

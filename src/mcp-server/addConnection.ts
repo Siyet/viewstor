@@ -13,6 +13,8 @@ export interface ToolDef {
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] };
 }
 
+const databaseTypes = Object.keys(DEFAULT_PORTS);
+
 export const ADD_CONNECTION_TOOL: ToolDef = {
   name: 'add_connection',
   description: 'Add a new database connection. Restricted mode supports PostgreSQL, ClickHouse, Kafka, and file-backed SQLite; SQL Server, Redis and in-memory/temporary SQLite require unrestricted mode. For SQLite set database="/path/to/file.db" (or ":memory:" in unrestricted mode); host and port are ignored.',
@@ -20,7 +22,7 @@ export const ADD_CONNECTION_TOOL: ToolDef = {
     type: 'object',
     properties: {
       name: { type: 'string', description: 'Display name' },
-      type: { type: 'string', enum: ['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka', 'mssql'], description: 'Database type' },
+      type: { type: 'string', enum: databaseTypes, description: 'Database type' },
       host: { type: 'string', description: 'Host (ignored for SQLite)' },
       port: { type: 'number', description: 'Port (ignored for SQLite)' },
       username: { type: 'string', description: 'Username' },
@@ -141,6 +143,9 @@ export async function handleAddConnection(store: ConnectionStore, args: unknown)
   let input: AddConnectionInput;
   try {
     input = parseAddConnectionInput(args);
+    if (mode === 'restricted' && input.type === 'qdrant') {
+      throw new Error('Adding Qdrant connections requires unrestricted mode.');
+    }
     if (mode === 'restricted' && input.type === 'mssql') {
       throw new Error('Adding SQL Server connections requires unrestricted mode.');
     }
@@ -213,8 +218,8 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
   if (typeof value.name !== 'string' || !value.name.trim()) {
     throw new Error('name must be a non-empty string');
   }
-  if (!['postgresql', 'redis', 'clickhouse', 'sqlite', 'kafka', 'mssql'].includes(String(value.type))) {
-    throw new Error('type must be postgresql, redis, clickhouse, sqlite, kafka, or mssql');
+  if (typeof value.type !== 'string' || !databaseTypes.includes(value.type)) {
+    throw new Error(`type must be ${databaseTypes.slice(0, -1).join(', ')}, or ${databaseTypes.at(-1)}`);
   }
   for (const key of ['username', 'password', 'database'] as const) {
     if (value[key] !== undefined && typeof value[key] !== 'string') {
@@ -237,6 +242,9 @@ function parseAddConnectionInput(args: unknown): AddConnectionInput {
   const saslMechanism = value.saslMechanism;
   if (saslMechanism !== undefined && (type !== 'kafka' || !isKafkaSaslMechanism(saslMechanism))) {
     throw new Error('saslMechanism must be plain, scram-sha-256, or scram-sha-512 on a Kafka connection');
+  }
+  if (type === 'qdrant' && value.database !== undefined) {
+    throw new Error('Omit the database argument for Qdrant');
   }
   if (type === 'kafka' && value.database !== undefined) {
     throw new Error('Omit the database argument for Kafka');
