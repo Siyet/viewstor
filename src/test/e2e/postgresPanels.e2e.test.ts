@@ -33,7 +33,8 @@ vi.mock('vscode', () => ({
     showTextDocument: vi.fn(),
     showInformationMessage: vi.fn(),
     withProgress: (_options: unknown, run: () => unknown) => run(),
-    createWebviewPanel: () => ({
+    createWebviewPanel: (_type: string, title: string) => ({
+      title,
       reveal: vi.fn(), onDidDispose: vi.fn(),
       webview: {
         asWebviewUri: String, postMessage: vi.fn(),
@@ -103,15 +104,18 @@ describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => 
       const page = await secondary.getTableData('books', 'app');
       let finish!: () => void;
       const delayed = new Promise<void>(resolve => { finish = resolve; });
-      vi.spyOn(secondary, 'getTableData').mockImplementationOnce(async () => { await delayed; return page; });
+      const fetch = vi.spyOn(secondary, 'getTableData').mockReturnValueOnce(delayed.then(() => page));
       receive({ type: 'changePage', page: 0, pageSize: 100 });
       const pending = vi.mocked(vscode.commands.executeCommand).mock.results.at(-1)!.value;
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
       await vscode.commands.executeCommand('viewstor.showTableData', await books(config.database));
       await vscode.commands.executeCommand('viewstor.showTableData', await books('second', 'public'));
       finish();
       await pending;
       expect(results.getPanelsForTesting()).toHaveLength(3);
       const [, other, sibling] = results.getPanelsForTesting();
+      expect(first.title).toBe('app.books — PG / second');
+      expect(sibling.title).toBe('public.books — PG / second');
       expect(other.webview.html).toContain('original row');
       expect(first.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ rows: page.rows }));
 

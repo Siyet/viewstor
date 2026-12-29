@@ -6,8 +6,9 @@ import { enhanceColumnError, buildUpdateSql, buildDeleteSql, buildInsertDefaultS
 import { classifyAgentQuery } from '../mcp/queryRisk';
 import { dbg } from '../utils/debug';
 
-function tableTitle(table: string, connection?: string, database?: string): string {
-  return database ? `${table} — ${connection} / ${database}` : `${table} — ${connection}`;
+function tableTitle(table: string, schema?: string, connection?: string, database?: string): string {
+  const name = schema ? `${schema}.${table}` : table;
+  return database ? `${name} — ${connection} / ${database}` : `${name} — ${connection}`;
 }
 
 export function registerTableCommands(context: vscode.ExtensionContext, ctx: CommandContext) {
@@ -27,7 +28,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       if (!item?.connectionId || !item.schemaObject) return;
 
       const state = connectionManager.get(item.connectionId);
-      const title = tableTitle(item.schemaObject.name, state?.config.name, item.databaseName);
+      const title = tableTitle(item.schemaObject.name, item.schemaObject.schema, state?.config.name, item.databaseName);
       const panelKey = tablePanelKey(item.connectionId, item.databaseName, item.schemaObject.schema, item.schemaObject.name);
       const color = connectionManager.getConnectionColor(item.connectionId);
       resultPanelManager.showLoading(title, { color, panelKey });
@@ -428,7 +429,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver || !allowed()) return;
 
-      const title = tableTitle(tableName, state?.config.name, databaseName);
+      const title = tableTitle(tableName, schema, state?.config.name, databaseName);
       const panelKey = tablePanelKey(connectionId, databaseName, schema, tableName);
       const color = connectionManager.getConnectionColor(connectionId);
       const readonly = connectionManager.isConnectionReadonly(connectionId);
