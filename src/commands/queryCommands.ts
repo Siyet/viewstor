@@ -321,7 +321,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
           let querySchema: string | undefined;
           let queryPkColumns: string[] | undefined;
           let queryColumnInfo: Array<{ name: string; nullable: boolean; defaultValue?: string }> | undefined;
-          const tables = type === 'kafka' ? [] : parseTablesFromQuery(finalQuery);
+          const tables = type === 'kafka' || type === 'qdrant' ? [] : parseTablesFromQuery(finalQuery);
           dbg('queryResult', 'tables:', tables, 'readonly:', readonly);
           if (tables.length === 1 && !readonly) {
             queryTableName = tables[0].table;
@@ -337,7 +337,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
 
           // MySQL query results occupy one in-memory page. In LIMIT offset,count
           // the first number is not the size of that page.
-          const queryLimitMatch = type === 'mysql' ? null : finalQuery.match(/\bLIMIT\s+(\d+)/i);
+          const queryLimitMatch = type === 'mysql' || type === 'qdrant' ? null : finalQuery.match(/\bLIMIT\s+(\d+)/i);
           const queryPageSize = queryLimitMatch
             ? Math.min(parseInt(queryLimitMatch[1], 10), 1000)
             : Math.min(result.rowCount, 1000);

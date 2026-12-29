@@ -42,7 +42,7 @@ export class SqlDiagnosticProvider {
     const connectionId = this.queryEditorProvider.getConnectionIdFromUri(document.uri);
     const databaseName = this.queryEditorProvider.getDatabaseNameFromUri(document.uri);
     dbg('sqlDiag', 'checkDocument uri:', document.uri.fsPath, 'connectionId:', connectionId, 'database:', databaseName);
-    if (!connectionId) {
+    if (!connectionId || this.connectionManager.get(connectionId)?.config.type === 'qdrant') {
       this.diagnosticCollection.delete(document.uri);
       return;
     }

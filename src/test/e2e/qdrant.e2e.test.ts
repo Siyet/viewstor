@@ -36,6 +36,37 @@ describe('Qdrant collections', () => {
     expect(search.rows[0]).toMatchObject({ score: 1, 'payload.score': 'value' });
   });
 
+  it('filters before paging and preserves payload types on a read-only connection', async () => {
+    await client.createCollection('articles', { vectors: { size: 2, distance: 'Dot' } });
+    const article = { author: { name: 'A B' }, id: '42', published: true, rank: -2 };
+    await client.upsert('articles', { wait: true, points: [
+      { id: 1, vector: [1, 0], payload: { ...article, id: 42 } },
+      { id: 2, vector: [1, 0], payload: article },
+      { id: 3, vector: [1, 0], payload: { ...article, published: 'true' } },
+      { id: 4, vector: [1, 0], payload: { ...article, rank: 2 } },
+      { id: 5, vector: [1, 0], payload: { ...article, author: { name: 'B' } } },
+      { id: 6, vector: [0, 1], payload: article },
+    ] });
+    const reader = new QdrantDriver();
+    await reader.connect({ ...config, readonly: true });
+    try {
+      const query = 'FILTER articles payload.author.name="A B" payload.id="42" payload.published=true payload.rank=-2 limit=1';
+      const first = await reader.execute(query);
+      expect(first.error).toBeUndefined();
+      expect(first.rows).toHaveLength(1);
+      expect(first.rows[0]).toMatchObject({ id: 2, 'payload.id': '42', next_page_offset: 6 });
+      const second = await reader.execute(query + ' with_vector=true offset=' + first.rows[0].next_page_offset);
+      expect(second.rows).toHaveLength(1);
+      expect(second.rows[0]).toMatchObject({ id: 6, vector: '[0, 1]' });
+      expect(second.rows[0]).not.toHaveProperty('next_page_offset');
+      const empty = await reader.execute('FILTER articles payload.rank=10');
+      expect(empty.error).toBeUndefined();
+      expect(empty.rows).toEqual([]);
+    } finally {
+      await reader.disconnect();
+    }
+  });
+
   it('waits for writes, rejects malformed changes and preserves read-only data', async () => {
     const id = 'cf98b720-6f00-49f2-8d95-d7678d463adb';
     expect((await driver.execute('UPSERT docs id=' + id + ' vector=[0,1] title="true"')).error).toBeUndefined();
