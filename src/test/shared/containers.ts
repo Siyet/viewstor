@@ -180,6 +180,7 @@ async function startKafka(): Promise<{ container: StartedTestContainer; info: Ka
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
       KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT',
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: '1',
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
@@ -211,6 +212,8 @@ async function startKafka(): Promise<{ container: StartedTestContainer; info: Ka
             throw new Error('Kafka advertised the wrong broker address');
           }
           await probe.listTopics();
+          // The driver uses random group IDs. All groups share one offsets partition in this fixture.
+          await probe.describeGroups(['viewstor-readiness']);
           break;
         } catch (err) {
           if (Date.now() >= deadline) throw err;
