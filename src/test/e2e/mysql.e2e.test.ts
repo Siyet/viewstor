@@ -24,7 +24,11 @@ vi.mock('vscode', () => ({
   },
 }));
 
-describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
+describe.each([
+  ['mysql:8.4', 'utf8mb4'],
+  ['mysql:8.4', 'latin1'],
+  ['mariadb:11.4', 'utf8mb4'],
+])('MySQL driver with %s and %s server charset', (image, serverCharset) => {
   let container: StartedTestContainer;
   let config: ConnectionConfig;
   const driver = new MysqlDriver();
@@ -32,6 +36,7 @@ describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
   const database = 'fixture';
   beforeAll(async () => {
     container = await new GenericContainer(image)
+      .withCommand(['--character-set-server=' + serverCharset])
       .withEnvironment({ MYSQL_ROOT_PASSWORD: 'test-db-root', MYSQL_DATABASE: database, MYSQL_USER: 'fixture', MYSQL_PASSWORD: 'test-db-user' })
       .withExposedPorts(3306).withWaitStrategy(Wait.forLogMessage(/port: 3306/i)).start();
     config = { id: 'mysql', type: 'mysql', name: 'mysql',
@@ -53,6 +58,34 @@ describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
   afterAll(async () => {
     await Promise.all([driver.disconnect(), reader.disconnect()]);
     await container?.stop();
+  });
+
+  it('keeps latin1 on reused and queued connections while clearing session variables', async () => {
+    const latin = new MysqlDriver();
+    await latin.connect({ ...config, options: { ...config.options, charset: 'latin1' } });
+    try {
+      const batch = (sql: string) => Promise.all(Array.from({ length: 10 }, () => latin.execute(sql)));
+      const first = await batch('SELECT CONNECTION_ID() AS id, @marker := \'previous\' AS marker');
+      const ids = new Set(first.map(result => result.rows[0].id));
+      for (const result of first) expect(result.rows[0].marker).toBe('previous');
+
+      const second = await batch('SELECT CONNECTION_ID() AS id, @marker AS prior, @@character_set_client AS charset, HEX(\'café\') AS bytes');
+      expect(second.some(result => ids.has(result.rows[0].id))).toBe(true);
+      for (const result of second) {
+        expect(result.error).toBeUndefined();
+        expect(result.rows[0]).toMatchObject({ charset: 'latin1', bytes: '636166E9', prior: null });
+      }
+    } finally {
+      await latin.disconnect();
+    }
+  });
+
+  it('browses Unicode table names with the default client charset', async () => {
+    const created = await driver.execute('CREATE TABLE `猫` (id INT)');
+    expect(created.error).toBeUndefined();
+    expect((await reader.getSchema()).map(item => item.name)).toContain('猫');
+    expect((await reader.getTableInfo('猫')).columns[0].name).toBe('id');
+    expect((await reader.getTableData('猫')).error).toBeUndefined();
   });
 
   it('preserves two adjacent BIGINT values and quoted enum members', async () => {
