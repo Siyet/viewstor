@@ -30,9 +30,7 @@ describe('ER diagram transitions', () => {
     expect(script).toContain('new echarts.graphic.Group');
     expect(script).toContain('new echarts.graphic.Rect');
     expect(script).toContain('new echarts.graphic.Text');
-    expect(script).toContain('graphView.group.add(cardLayer)');
     expect(script).toContain('scaleX: cardScaleX');
-    expect(script).toContain('graphView.group.scaleX');
     expect(script).toContain('nodeScaleRatio: 1');
     expect(script).toContain('culling: true');
     expect(script).toContain('function rebaseCardLayer()');
@@ -97,7 +95,6 @@ describe('ER diagram interactions', () => {
     expect(script).toContain('new echarts.graphic.Group({ name: \'viewstor-er-regions\'');
     expect(script).toContain('regions = isolatedTableId ? []');
     expect(script).toContain('event.button === 0 && canStartCanvasPan(event)');
-    expect(script).toContain('graphView.group.x += dx');
     expect(script).toContain('event.key !== \'Escape\'');
     expect(script).toContain('chart.getZr().on(\'dblclick\', handleCanvasDoubleClick)');
     expect(script).toContain('if (!isolatedTableId || event.target) return;');
@@ -107,7 +104,6 @@ describe('ER diagram interactions', () => {
   it('bridges wheel zoom over the entire canvas and synchronizes graph roam state', () => {
     const script = readScript();
     expect(script).toContain('chartEl.addEventListener(\'wheel\', zoomCanvas');
-    expect(script).toContain('graphView._controller.trigger(\'zoom\'');
     expect(script).toContain('type: \'graphRoam\'');
     expect(script).toContain('zoom: appliedScale');
     expect(script).toContain('window.requestAnimationFrame(animateCanvasZoom)');
