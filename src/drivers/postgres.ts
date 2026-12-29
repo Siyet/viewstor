@@ -56,6 +56,8 @@ export class PostgresDriver implements DatabaseDriver {
     try {
       await this.client.connect();
     } catch (err) {
+      // A client-side authentication error can leave the socket open until the server times out.
+      void this.client?.end().catch(() => {});
       this.client = undefined;
       this.tunnel?.close();
       this.tunnel = undefined;
