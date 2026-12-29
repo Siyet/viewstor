@@ -1,110 +1,125 @@
-import * as path from 'path';
-import * as fs from 'fs';
-import * as childProcess from 'child_process';
-import { DatabaseType } from '../types/connection';
-import { AdapterSpec, getAdapterSpec, getAllAdapterSpecs, getPackageInstallArg } from './adapterRegistry';
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { existsSync, statSync, readFileSync, promises as fs } from 'node:fs';
+import * as path from 'node:path';
+import { promisify } from 'node:util';
+import type { DatabaseType } from '../types/connection';
+import { adapters, isAdapterType, type AdapterType } from './adapterRegistry';
 
-export interface AdapterInfo {
-  type: DatabaseType;
-  spec: AdapterSpec;
-  installed: boolean;
+const load = createRequire(__filename);
+const jobs = new Map<AdapterType, Promise<void>>();
+let root: string | undefined;
+
+// Development and test hosts use the packages installed by npm ci.
+export function setAdapterDir(dir: string | undefined): void {
+  root = dir;
 }
 
-let adapterDir: string | undefined;
-
-export function setAdapterDir(dir: string): void {
-  adapterDir = dir;
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const pkgJson = path.join(dir, 'package.json');
-  if (!fs.existsSync(pkgJson)) {
-    fs.writeFileSync(pkgJson, JSON.stringify({ name: 'viewstor-adapters', private: true }, null, 2), 'utf8');
-  }
+function directory(type: AdapterType): string {
+  if (!root) throw new Error('Adapters are managed by npm in development.');
+  return path.join(root, type + '-' + adapters[type].version);
 }
 
-export function getAdapterDir(): string | undefined {
-  return adapterDir;
+function packageDir(type: AdapterType, dir = directory(type)): string {
+  return path.join(dir, 'node_modules', adapters[type].packageName);
 }
 
-export function getAdapterModulePath(packageName: string): string | undefined {
-  if (!adapterDir) return undefined;
-  const modulePath = path.join(adapterDir, 'node_modules', packageName);
-  if (fs.existsSync(modulePath)) return modulePath;
-  return undefined;
-}
-
-export function isAdapterInstalled(type: DatabaseType): boolean {
-  const spec = getAdapterSpec(type);
-  if (getAdapterModulePath(spec.packageName)) return true;
-  // Development/test fallback: check if the package is in node_modules
+function isComplete(type: AdapterType, dir: string): boolean {
+  const location = packageDir(type, dir);
   try {
-    require.resolve(spec.packageName);
-    return true;
+    const metadata = JSON.parse(readFileSync(path.join(location, 'package.json'), 'utf8'));
+    const spec = adapters[type];
+    if (metadata.name !== spec.packageName || metadata.version !== spec.version) return false;
+    // Resolving the package directory caches partial manifests across repairs.
+    const entry = path.join(location, metadata.main || 'index.js');
+    if (!existsSync(entry) || !statSync(load.resolve(entry)).size) return false;
+    return type !== 'sqlite' || statSync(path.join(location, 'prebuilds', process.platform + '-' + process.arch + '.node')).size > 0;
   } catch {
     return false;
   }
 }
 
-export function listAdapters(): AdapterInfo[] {
-  return getAllAdapterSpecs().map(([type, spec]) => ({
-    type,
-    spec,
-    installed: isAdapterInstalled(type),
-  }));
+export function isAdapterInstalled(type: DatabaseType): boolean {
+  return !isAdapterType(type) || !root || isComplete(type, directory(type));
 }
 
-export async function installAdapter(
-  type: DatabaseType,
-  onProgress?: (message: string) => void,
-): Promise<void> {
-  if (!adapterDir) throw new Error('Adapter directory not configured');
-  const installArg = getPackageInstallArg(type);
-  onProgress?.(`Installing ${installArg}...`);
+type Modules = {
+  postgresql: typeof import('pg');
+  redis: typeof import('ioredis').default;
+  clickhouse: typeof import('@clickhouse/client');
+  sqlite: typeof import('better-sqlite3');
+};
 
-  await new Promise<void>((resolve, reject) => {
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const child = childProcess.execFile(
-      npmCmd,
-      ['install', '--prefix', adapterDir!, installArg, '--save'],
-      { timeout: 120_000 },
-      (error, _stdout, stderr) => {
-        if (error) {
-          reject(new Error(`Failed to install ${installArg}: ${stderr || error.message}`));
-        } else {
-          onProgress?.(`${installArg} installed successfully`);
-          resolve();
-        }
-      },
-    );
-    child.stdout?.on('data', (data: string) => onProgress?.(data.toString().trim()));
-  });
+export function requireAdapter<T extends AdapterType>(type: T): Modules[T] {
+  if (!isAdapterInstalled(type)) throw new Error('Missing database adapter: ' + type);
+  return load(root ? packageDir(type) : adapters[type].packageName);
 }
 
-export async function uninstallAdapter(type: DatabaseType): Promise<void> {
-  if (!adapterDir) throw new Error('Adapter directory not configured');
-  const spec = getAdapterSpec(type);
-
-  await new Promise<void>((resolve, reject) => {
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    childProcess.execFile(
-      npmCmd,
-      ['uninstall', '--prefix', adapterDir!, spec.packageName],
-      { timeout: 60_000 },
-      (error, _stdout, stderr) => {
-        if (error) {
-          reject(new Error(`Failed to uninstall ${spec.packageName}: ${stderr || error.message}`));
-        } else {
-          resolve();
-        }
-      },
-    );
-  });
+interface InstallOptions {
+  signal?: AbortSignal;
+  proxy?: string;
+  strictSSL?: boolean;
 }
 
-export function requireAdapter(packageName: string): unknown {
-  const modulePath = getAdapterModulePath(packageName);
-  if (modulePath) return require(modulePath);
-  // Development fallback — packages in node_modules
-  return require(packageName);
+async function download(type: AdapterType, options: InstallOptions): Promise<void> {
+  const target = directory(type);
+  options.signal?.throwIfAborted();
+  const { packageName, version } = adapters[type];
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  const staging = await fs.mkdtemp(target + '-');
+  try {
+    const env = { ...process.env };
+    if (options.proxy) env.npm_config_proxy = env.npm_config_https_proxy = options.proxy;
+    if (options.strictSSL !== undefined) env.npm_config_strict_ssl = String(options.strictSSL);
+    // Only fixed registry entries reach the command line. npm.cmd needs a shell on Windows.
+    try {
+      await promisify(execFile)('npm', [
+        'install', '--prefix', '.', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline',
+        packageName + '@' + version,
+      ], {
+        cwd: staging, env, timeout: 120_000, signal: options.signal, shell: process.platform === 'win32',
+      });
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      const code = (error as NodeJS.ErrnoException).code;
+      throw new Error(code === 'ENOENT' ? 'npm was not found on PATH.' : 'npm failed to install ' + packageName + ' (' + code + ').');
+    }
+    options.signal?.throwIfAborted();
+    if (!isComplete(type, staging)) throw new Error('Incomplete adapter or missing platform prebuild: ' + packageName);
+    if (isComplete(type, target)) return;
+    // Keep partial downloads out of the resolver. Another host can finish the same install first.
+    // Only a previously incomplete installation needs replacing.
+    if (existsSync(target) && !isComplete(type, target)) {
+      await fs.rm(target, { recursive: true, force: true });
+    }
+    try {
+      await fs.rename(staging, target);
+    } catch (error) {
+      if (!isComplete(type, target)) throw error;
+    }
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
+export async function installAdapter(type: DatabaseType, options: InstallOptions = {}): Promise<void> {
+  if (!isAdapterType(type) || isAdapterInstalled(type)) return;
+  const running = jobs.get(type);
+  if (running) {
+    await running;
+    options.signal?.throwIfAborted();
+    return;
+  }
+  const job = download(type, options);
+  jobs.set(type, job);
+  try {
+    await job;
+  } finally {
+    jobs.delete(type);
+  }
+}
+
+export async function uninstallAdapter(type: AdapterType): Promise<void> {
+  if (jobs.has(type)) throw new Error('Installation is still in progress.');
+  await fs.rm(directory(type), { recursive: true, force: true });
 }

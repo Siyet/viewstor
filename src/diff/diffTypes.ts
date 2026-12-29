@@ -12,7 +12,21 @@ export interface DiffSource {
 
 export interface DiffOptions {
   keyColumns: string[];
+  /**
+   * Columns included in the row-level comparison. When omitted, the diff keeps
+   * the legacy behaviour and compares the union of both result sets.
+   */
+  compareColumns?: string[];
+  /** Explicit left/right column pairs selected for row-level comparison. */
+  columnMappings?: DiffColumnMapping[];
   rowLimit: number;
+}
+
+export interface DiffColumnMapping {
+  /** Label rendered in Row Diff; differing names use `left ↔ right`. */
+  label: string;
+  left?: string;
+  right?: string;
 }
 
 export interface RowDiffResult {
@@ -104,6 +118,83 @@ export interface StatsDiffItem {
   status: 'same' | 'differs' | 'leftOnly' | 'rightOnly' | 'missing';
 }
 
+export interface StatsDiffSummary {
+  /**
+   * True when the two sides are connections of different DB types (e.g. PG ↔ ClickHouse).
+   * In that mode `computeStatsDiff` emits only shared metrics declared semantically
+   * comparable; driver-specific or incompatible metrics are dropped from `items` and
+   * counted via `leftHiddenCount` / `rightHiddenCount` so the UI can render an info
+   * banner about the hidden rows.
+   */
+  crossType: boolean;
+  /** Number of left-side metrics hidden because they are absent or incompatible (cross-type only). */
+  leftHiddenCount: number;
+  /** Number of right-side metrics hidden because they are absent or incompatible (cross-type only). */
+  rightHiddenCount: number;
+}
+
 export interface StatsDiffResult {
   items: StatsDiffItem[];
+  summary: StatsDiffSummary;
+}
+
+// --- N-way (multi-source) diff types ---
+
+export interface NWayDiffOptions extends DiffOptions {
+  /** Index of the reference source (default 0). All other sources are compared against it. */
+  referenceIndex?: number;
+}
+
+export interface NWayMatchedRow {
+  key: string;
+  /** One entry per source. null when the source does not contain this key. */
+  values: (Record<string, unknown> | null)[];
+  /** Columns that differ from the reference in at least one other source. */
+  changedColumns: string[];
+}
+
+export interface NWayRowDiffResult {
+  sourceCount: number;
+  allColumns: string[];
+  matched: NWayMatchedRow[];
+  /** Unmatched reference rows, or rows from each other source absent from the reference. */
+  sourceOnly: Record<string, unknown>[][];
+  truncated: boolean;
+  /** For three or more sources, added counts distinct keys absent from the reference. Numeric and text additions are distinct when the reference key is numeric. Partial matches count as changed. */
+  summary: RowDiffResult['summary'];
+}
+
+export interface NWayColumnCompare {
+  name: string;
+  /** Data type per source (empty string when column is absent). */
+  types: string[];
+  nullables: boolean[];
+  isPKs: boolean[];
+  comments: (string | undefined)[];
+  /** Whether each source contains this column. */
+  present: boolean[];
+  hasDifferences: boolean;
+}
+
+export interface NWaySchemaDiffResult {
+  sourceCount: number;
+  columns: NWayColumnCompare[];
+}
+
+export interface NWayStatsDiffItem {
+  key: string;
+  label: string;
+  unit?: 'bytes' | 'count' | 'percent' | 'date' | 'text';
+  badWhen?: 'higher' | 'lower';
+  /** One value per source, null when the source does not report this metric. */
+  values: (number | string | null)[];
+  /** Whether each source contains this key. */
+  present: boolean[];
+  hasDifferences: boolean;
+}
+
+export interface NWayStatsDiffResult {
+  sourceCount: number;
+  items: NWayStatsDiffItem[];
+  hiddenCounts: number[];
 }

@@ -185,6 +185,16 @@ body {
   border-top: 1px solid var(--vscode-panel-border);
 }
 
+#popupOverlay .popup {
+  box-sizing: border-box;
+  width: min(720px, calc(100% - 24px));
+}
+
+#popupOverlay .popup-footer {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
 /* ---- Help tooltip icon ---- */
 .help-icon {
   display: inline-flex;

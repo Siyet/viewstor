@@ -1,32 +1,13 @@
-import { DatabaseType } from '../types/connection';
+// Pin the same releases as package-lock.json. SQL Server and Kafka still ship with Viewstor.
+export const adapters = {
+  postgresql: { packageName: 'pg', version: '8.20.0' },
+  redis: { packageName: 'ioredis', version: '5.10.1' },
+  clickhouse: { packageName: '@clickhouse/client', version: '0.2.10' },
+  sqlite: { packageName: 'better-sqlite3', version: '13.2.0' },
+} as const;
 
-export interface AdapterSpec {
-  packageName: string;
-  version: string;
-  approxSizeMB: number;
-  isNative: boolean;
-}
+export type AdapterType = keyof typeof adapters;
 
-const registry: Record<DatabaseType, AdapterSpec> = {
-  postgresql: { packageName: 'pg', version: '^8.11.0', approxSizeMB: 2, isNative: false },
-  redis: { packageName: 'ioredis', version: '^5.3.0', approxSizeMB: 3, isNative: false },
-  clickhouse: { packageName: '@clickhouse/client', version: '^0.2.0', approxSizeMB: 2, isNative: false },
-  sqlite: { packageName: 'better-sqlite3', version: '^12.8.0', approxSizeMB: 8, isNative: true },
-};
-
-export function getAdapterSpec(type: DatabaseType): AdapterSpec {
-  return registry[type];
-}
-
-export function getAllAdapterSpecs(): [DatabaseType, AdapterSpec][] {
-  return Object.entries(registry) as [DatabaseType, AdapterSpec][];
-}
-
-export function getPackageName(type: DatabaseType): string {
-  return registry[type].packageName;
-}
-
-export function getPackageInstallArg(type: DatabaseType): string {
-  const spec = registry[type];
-  return `${spec.packageName}@${spec.version}`;
+export function isAdapterType(value: unknown): value is AdapterType {
+  return typeof value === 'string' && Object.hasOwn(adapters, value);
 }

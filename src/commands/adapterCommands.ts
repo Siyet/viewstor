@@ -1,81 +1,76 @@
 import * as vscode from 'vscode';
-import { listAdapters, installAdapter, uninstallAdapter, isAdapterInstalled } from '../adapters/adapterManager';
-import { getAdapterSpec } from '../adapters/adapterRegistry';
-import { DatabaseType } from '../types/connection';
+import * as path from 'node:path';
+import type { ConnectionManager } from '../connections/connectionManager';
+import type { ConnectionConfig, DatabaseType } from '../types/connection';
+import { adapters, isAdapterType, type AdapterType } from '../adapters/adapterRegistry';
+import { installAdapter, uninstallAdapter, isAdapterInstalled, setAdapterDir } from '../adapters/adapterManager';
+import { wrapError } from '../utils/errors';
 
-export function registerAdapterCommands(context: vscode.ExtensionContext) {
-  context.subscriptions.push(
-    vscode.commands.registerCommand('viewstor.manageAdapters', manageAdapters),
-  );
-}
-
-async function manageAdapters() {
-  const adapters = listAdapters();
-  const items: vscode.QuickPickItem[] = adapters.map(a => ({
-    label: `${a.installed ? '$(check)' : '$(cloud-download)'} ${a.type}`,
-    description: `${a.spec.packageName}@${a.spec.version}`,
-    detail: a.installed
-      ? 'Installed — select to uninstall'
-      : `Not installed (~${a.spec.approxSizeMB} MB) — select to install`,
-  }));
-
-  const picked = await vscode.window.showQuickPick(items, {
-    title: 'Viewstor: Manage Database Adapters',
-    placeHolder: 'Select an adapter to install or uninstall',
-  });
-  if (!picked) return;
-
-  const idx = items.indexOf(picked);
-  const adapter = adapters[idx];
-  const type = adapter.type;
-
-  if (adapter.installed) {
-    const confirm = await vscode.window.showWarningMessage(
-      vscode.l10n.t('Uninstall the {0} adapter ({1})?', type, adapter.spec.packageName),
-      { modal: true },
-      vscode.l10n.t('Uninstall'),
-    );
-    if (confirm) {
-      await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: `Uninstalling ${type} adapter...` },
-        async () => {
-          await uninstallAdapter(type);
-          vscode.window.showInformationMessage(vscode.l10n.t('{0} adapter uninstalled', type));
-        },
-      );
+export function registerAdapterCommands(context: vscode.ExtensionContext, manager: ConnectionManager) {
+  const production = context.extensionMode === vscode.ExtensionMode.Production;
+  if (production) setAdapterDir(path.join(context.globalStorageUri.fsPath, 'adapters'));
+  context.subscriptions.push(vscode.commands.registerCommand('viewstor.manageAdapters', async () => {
+    if (!production) return vscode.window.showInformationMessage(vscode.l10n.t('Development adapters are managed by npm.'));
+    const types = Object.keys(adapters) as AdapterType[];
+    const choices = types.map(type => ({
+      type,
+      label: (isAdapterInstalled(type) ? '$(check) ' : '$(cloud-download) ') + type,
+      description: adapters[type].packageName + '@' + adapters[type].version,
+    }));
+    const picked = await vscode.window.showQuickPick([
+      { label: vscode.l10n.t('Install all missing adapters'), type: 'all' as const },
+      ...choices,
+    ], { title: vscode.l10n.t('Manage Database Adapters') });
+    if (!picked) return;
+    if (picked.type === 'all') {
+      for (const type of types) if (!await installAdapterWithProgress(type)) return;
+      return;
     }
-  } else {
-    await installAdapterWithProgress(type);
-  }
+    const type = picked.type;
+    if (!isAdapterInstalled(type)) return installAdapterWithProgress(type);
+    const remove = vscode.l10n.t('Uninstall');
+    if (await vscode.window.showWarningMessage(vscode.l10n.t('Uninstall the {0} adapter?', type), { modal: true }, remove) !== remove) return;
+    if (manager.isAdapterInUse(type)) {
+      return vscode.window.showWarningMessage(vscode.l10n.t('Disconnect {0} connections before uninstalling.', type));
+    }
+    try {
+      await uninstallAdapter(type);
+    } catch (error) {
+      void vscode.window.showErrorMessage(wrapError(error));
+    }
+  }));
 }
 
 export async function installAdapterWithProgress(type: DatabaseType): Promise<boolean> {
+  if (!isAdapterType(type) || isAdapterInstalled(type)) return true;
+  const http = vscode.workspace.getConfiguration('http');
+  const controller = new AbortController();
   try {
-    await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Installing ${type} adapter...`, cancellable: false },
-      async (progress) => {
-        await installAdapter(type, msg => progress.report({ message: msg }));
-      },
-    );
-    vscode.window.showInformationMessage(vscode.l10n.t('{0} adapter installed successfully', type));
+    await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification,
+      title: vscode.l10n.t('Installing {0} adapter…', type),
+      cancellable: true,
+    }, async (_, token) => {
+      const cancel = token.onCancellationRequested(() => controller.abort());
+      try {
+        await installAdapter(type, {
+          signal: controller.signal, proxy: http.get<string>('proxy'), strictSSL: http.get<boolean>('proxyStrictSSL'),
+        });
+      } finally {
+        cancel.dispose();
+      }
+    });
     return true;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    vscode.window.showErrorMessage(vscode.l10n.t('Failed to install {0} adapter: {1}', type, message));
+  } catch (error) {
+    if (!controller.signal.aborted) void vscode.window.showErrorMessage(wrapError(error));
     return false;
   }
 }
 
-export async function ensureAdapterInstalled(type: DatabaseType): Promise<boolean> {
-  if (isAdapterInstalled(type)) return true;
-
+export async function ensureAdapterInstalled(manager: ConnectionManager, config: ConnectionConfig): Promise<void> {
+  const state = manager.get(config.id);
   const install = vscode.l10n.t('Install');
-  const result = await vscode.window.showWarningMessage(
-    vscode.l10n.t('The {0} database adapter is not installed. Install it now (~{1} MB)?', type, String(getAdapterSpec(type).approxSizeMB)),
-    install,
-    vscode.l10n.t('Cancel'),
-  );
-  if (result !== install) return false;
-
-  return installAdapterWithProgress(type);
+  const choice = await vscode.window.showInformationMessage(vscode.l10n.t('Install the {0} adapter?', config.type), install);
+  if (choice !== install || !await installAdapterWithProgress(config.type)) throw new vscode.CancellationError();
+  if (state?.config !== config || manager.get(config.id) !== state) throw new Error('Connection changed while installing adapter.');
 }
