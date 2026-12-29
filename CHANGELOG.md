@@ -4,6 +4,8 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-29
+
 ### Security
 
 - Updated Apache ECharts and semver to address two security advisories.
