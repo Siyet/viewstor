@@ -43,6 +43,7 @@ import { MssqlDriver } from '../drivers/mssql';
 import { QdrantDriver } from '../drivers/qdrant';
 import { MongoDriver } from '../drivers/mongodb';
 import { Neo4jDriver } from '../drivers/neo4j';
+import { MysqlDriver } from '../drivers/mysql';
 import { createDriver } from '../drivers';
 import type { DatabaseDriver } from '../types/driver';
 
@@ -73,7 +74,7 @@ const OPTIONAL_METHODS: (keyof DatabaseDriver)[] = [
 
 interface DriverSpec {
   name: string;
-  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant' | 'mongodb' | 'neo4j';
+  type: 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant' | 'mongodb' | 'neo4j' | 'mysql';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   DriverClass: new (...args: any[]) => DatabaseDriver;
   expectedOptional: (keyof DatabaseDriver)[];
@@ -168,6 +169,23 @@ const DRIVER_SPECS: DriverSpec[] = [
     ],
   },
   {
+    name: 'MysqlDriver',
+    type: 'mysql',
+    DriverClass: MysqlDriver,
+    expectedOptional: [
+      'cancelQuery',
+      'getQueryPlan',
+      'exportQuery',
+      'getDDL',
+      'getCompletions',
+      'getIndexedColumns',
+      'getTableRowCount',
+      'getEstimatedRowCount',
+      'getTableObjects',
+      'getTableStatistics',
+    ],
+  },
+  {
     name: 'Neo4jDriver',
     type: 'neo4j',
     DriverClass: Neo4jDriver,
@@ -209,7 +227,7 @@ describe('DatabaseDriver contract', () => {
     }
 
     it('throws on unsupported database type', () => {
-      expect(() => createDriver('mysql' as never)).toThrow('Unsupported database type: mysql');
+      expect(() => createDriver('oracle' as never)).toThrow('Unsupported database type: oracle');
     });
 
     it('throws on empty string', () => {

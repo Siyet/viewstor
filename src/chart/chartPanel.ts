@@ -305,7 +305,7 @@ export class ChartPanelManager {
           let exportAxis = axis;
           const aggregationMode = pickChartQueryType(msg.config) === 'aggregation';
           if (!msg.serverMode && !exportQuery && tableName) {
-            exportQuery = buildFullDataQuery(tableName, schema, []);
+            exportQuery = buildFullDataQuery(tableName, schema, [], databaseType);
           }
           if (!exportQuery) {
             vscode.window.showWarningMessage(vscode.l10n.t('A source query or table is needed to export this chart.'));
@@ -519,7 +519,7 @@ export class ChartPanelManager {
       let sqlForTimeSeries: string | undefined;
       if (msg.queryType === 'fullData') {
         // Keep all columns available to the chart sidebar after switching to Full Data.
-        sql = buildFullDataQuery(state.opts.tableName || '', state.opts.schema, []);
+        sql = buildFullDataQuery(state.opts.tableName || '', state.opts.schema, [], state.opts.databaseType);
       } else {
         // Server-side aggregation
         const axis = msg.config.axis;

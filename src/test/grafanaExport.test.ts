@@ -185,9 +185,14 @@ describe('buildGrafanaDashboard — datasource', () => {
     expect(result!.dashboard.panels[0].targets[0].datasource).toBeUndefined();
   });
 
+  it('uses the built-in MySQL datasource', () => {
+    const dashboard = buildGrafanaDashboard({ chartType: 'line', aggregation: { function: 'none' }, databaseType: 'mysql' });
+    expect(dashboard?.dashboard.panels[0].targets[0].datasource?.type).toBe('mysql');
+  });
+
   it('handles unknown database type gracefully', () => {
     const config: ChartConfig = {
-      chartType: 'line', aggregation: { function: 'none' }, databaseType: 'mysql',
+      chartType: 'line', aggregation: { function: 'none' }, databaseType: 'unknown',
     };
     const result = buildGrafanaDashboard(config);
     // Unknown type with no UID → datasource still created with empty type string

@@ -9,6 +9,7 @@ import { MssqlDriver } from './mssql';
 import { QdrantDriver } from './qdrant';
 import { MongoDriver } from './mongodb';
 import { Neo4jDriver } from './neo4j';
+import { MysqlDriver } from './mysql';
 
 export function createDriver(type: DatabaseType): DatabaseDriver {
   switch (type) {
@@ -30,6 +31,8 @@ export function createDriver(type: DatabaseType): DatabaseDriver {
       return new MongoDriver();
     case 'neo4j':
       return new Neo4jDriver();
+    case 'mysql':
+      return new MysqlDriver();
     default:
       throw new Error(`Unsupported database type: ${type}`);
   }

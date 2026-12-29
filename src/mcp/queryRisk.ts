@@ -370,7 +370,7 @@ export function classifyAgentQuery(type: ConnectionConfig['type'], query: string
   }
 
   const token = /^\s*([A-Z]+)/i.exec(query)?.[1].toUpperCase();
-  if ((!token || READ_VERBS.has(token) || token === 'VALUES' || token === 'TABLE') && isReadOnlyQuery(query)) {
+  if ((!token || READ_VERBS.has(token) || token === 'VALUES' || token === 'TABLE') && isReadOnlyQuery(query, type)) {
     const verb = token ?? query.slice(firstSqlTokenOffset(query)).match(/^[A-Z]+/i)?.[0].toUpperCase();
     return verb ? { kind: 'read', verb } : { kind: 'unknown' };
   }

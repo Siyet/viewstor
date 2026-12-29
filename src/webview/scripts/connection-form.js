@@ -2,7 +2,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
 
-  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333, mongodb: 27017, neo4j: 7687 };
+  const defaultPorts = { postgresql: 5432, redis: 6379, clickhouse: 8123, sqlite: 0, kafka: 9092, mssql: 1433, qdrant: 6333, mongodb: 27017, neo4j: 7687, mysql: 3306 };
 
   // VS Code custom elements expose `value` / `checked` properties just like
   // native form controls and emit `change` / `input` events. Wrappers below
@@ -73,6 +73,7 @@
     $('qdrantApiKeyField').classList.toggle('hidden', !isQdrant);
     $('mongoAuthDbField').classList.toggle('hidden', dbType.value !== 'mongodb');
     $('neoSettings').classList.toggle('hidden', dbType.value !== 'neo4j');
+    $('mysqlSettings').classList.toggle('hidden', dbType.value !== 'mysql');
     authFields.style.display = showAuth ? 'block' : 'none';
     dbFields.style.display = showDbChips ? 'block' : 'none';
     if (hostPortRow) hostPortRow.style.display = isSqlite ? 'none' : '';
@@ -82,7 +83,7 @@
     if (kafkaHint) kafkaHint.classList.toggle('hidden', !isKafka);
     $('kafkaSaslGroup').classList.toggle('hidden', !isKafka);
     if (sslGroup) sslGroup.style.display = isSqlite ? 'none' : '';
-    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb' || dbType.value === 'neo4j') ? 'none' : '';
+    if (proxyGroup) proxyGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb' || dbType.value === 'neo4j' || dbType.value === 'mysql') ? 'none' : '';
     const hiddenSchemasGroup = $('hiddenSchemasGroup');
     if (hiddenSchemasGroup) hiddenSchemasGroup.style.display = (isSqlite || isKafka || isQdrant || dbType.value === 'mongodb' || dbType.value === 'neo4j') ? 'none' : '';
     updateProxyVisibility();
@@ -294,6 +295,8 @@
       mongoAuthDb: valueOf($('mongoAuthDb')).trim(),
       neoAuth: $('neoAuth').value,
       neoProtocol: $('neoProtocol').value,
+      mysqlPublicKey: valueOf($('mysqlPublicKey')).trim(),
+      mysqlCharset: $('mysqlCharset').value,
       saslMechanism: isKafka ? $('saslMechanism').value : '',
       ssl: ssl.checked ? 'true' : 'false',
       color: colorPicker.getValue(),
@@ -303,7 +306,7 @@
       safeMode: $('safeMode').value,
       agentAccess: $('agentAccess').value,
       agentWriteApproval: $('agentWriteApproval').value,
-      proxyType: isKafka || isQdrant || dbType.value === 'mongodb' || dbType.value === 'neo4j' ? 'none' : proxyType.value,
+      proxyType: isKafka || isQdrant || dbType.value === 'mongodb' || dbType.value === 'neo4j' || dbType.value === 'mysql' ? 'none' : proxyType.value,
       sshHost: valueOf($('sshHost')).trim(),
       sshPort: valueOf($('sshPort')),
       sshUsername: valueOf($('sshUsername')).trim(),
@@ -397,6 +400,8 @@
           $('mongoAuthDb').value = c.options?.authSource || 'admin';
           $('neoAuth').value = c.options?.authType || 'basic';
           $('neoProtocol').value = c.options?.protocol || 'bolt';
+          $('mysqlPublicKey').value = c.options?.serverPublicKey || '';
+          $('mysqlCharset').value = c.options?.charset || 'utf8mb4';
           connName.value = c.name || '';
           host.value = c.host || 'localhost';
           port.value = String(c.port || defaultPorts[c.type || 'postgresql']);

@@ -61,6 +61,7 @@ const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
   qdrant: 'Qdrant',
   mongodb: 'MongoDB',
   neo4j: 'Neo4j',
+  mysql: 'MySQL / MariaDB',
   redis: 'Redis',
 };
 

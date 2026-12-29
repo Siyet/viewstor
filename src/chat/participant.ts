@@ -266,6 +266,7 @@ function buildSystemPrompt(dbType: string, database: string | undefined, schemaC
     readonly ? 'This connection is READ-ONLY. Only generate SELECT/EXPLAIN queries.' : '',
     'Answer questions about the schema, write SQL queries, explain relationships, and suggest optimizations.',
     'Always use the exact table and column names from the schema below.',
+    ...(dbType === 'mysql' ? ['Use MySQL syntax and quote identifiers with backticks.'] : []),
     'Format SQL in code blocks with ```sql syntax.',
     '',
     schemaContext || 'No schema loaded.',
@@ -278,7 +279,8 @@ function buildChartPrompt(dbType: string, database: string | undefined, schemaCo
     'Your job is to generate a SQL query that returns data ready for chart visualization.',
     '',
     'RULES:',
-    '- For "how many X per period" questions, use GROUP BY with date_trunc() (PostgreSQL) or toStartOf*() (ClickHouse) and COUNT(*).',
+    dbType === 'mysql' ? '- Use MySQL backtick identifiers, DATE_FORMAT for time buckets and COUNT(*) for counts.'
+      : '- For "how many X per period" questions, use GROUP BY with date_trunc() (PostgreSQL) or toStartOf*() (ClickHouse) and COUNT(*).',
     '- Always include a time/category column for the X axis and numeric columns (COUNT, SUM, AVG, etc.) for the Y axis.',
     '- ORDER BY the time/category column.',
     '- Do NOT use LIMIT unless the user explicitly asks for it.',

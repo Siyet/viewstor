@@ -2,6 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { parseDBeaver, parseDataGrip, parsePgAdmin, parseImportFile } from '../services/importService';
 
 describe('ImportService', () => {
+  it('recognises MySQL and MariaDB connections from both importers', () => {
+    const mysql = parseDBeaver(JSON.stringify({ connections: {
+      sales: { provider: 'mysql', name: 'Sales', configuration: { host: 'db.local', database: 'sales' } },
+    } }));
+    expect(mysql.connections[0]).toMatchObject({ type: 'mysql', port: 3306, database: 'sales' });
+    const maria = parseDataGrip('<data-source source="LOCAL" name="Test" uuid="m">' +
+      '<driver-ref>mariadb</driver-ref><jdbc-url>jdbc:mariadb://db.local:3307/orders</jdbc-url></data-source>');
+    expect(maria.connections[0]).toMatchObject({ type: 'mysql', port: 3307, database: 'orders' });
+  });
   describe('parseDBeaver', () => {
     it('should parse PostgreSQL connections', () => {
       const input = JSON.stringify({
@@ -58,10 +67,10 @@ describe('ImportService', () => {
     it('should skip unsupported providers with warning', () => {
       const input = JSON.stringify({
         connections: {
-          'mysql-1': {
-            provider: 'mysql',
-            name: 'MySQL DB',
-            configuration: { host: 'localhost', port: '3306' },
+          'oracle-1': {
+            provider: 'oracle',
+            name: 'Oracle DB',
+            configuration: { host: 'localhost', port: '1521' },
           },
         },
       });
@@ -186,9 +195,9 @@ describe('ImportService', () => {
     it('should skip unsupported drivers', () => {
       const xml = `<application>
   <component name="dataSourceStorage">
-    <data-source source="LOCAL" name="MySQL" uuid="x">
-      <driver-ref>mysql.8</driver-ref>
-      <jdbc-url>jdbc:mysql://localhost:3306/test</jdbc-url>
+    <data-source source="LOCAL" name="Oracle" uuid="x">
+      <driver-ref>oracle.thin</driver-ref>
+      <jdbc-url>jdbc:oracle:thin:@localhost:1521/test</jdbc-url>
     </data-source>
   </component>
 </application>`;

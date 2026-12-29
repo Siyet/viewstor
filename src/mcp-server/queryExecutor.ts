@@ -1,7 +1,7 @@
 import { buildEChartsOption, suggestChartConfig } from '../chart/chartDataTransform';
 import { anonymizeRows, scrubErrorMessage, type AnonymizationPolicy } from '../mcp/anonymizer';
 import { formatExecuteQuery } from '../mcp/mcpFormatters';
-import { buildAggregationQuery, type ChartConfig, type EChartsChartType } from '../types/chart';
+import { buildAggregationQuery, buildFullDataQuery, type ChartConfig, type EChartsChartType } from '../types/chart';
 import type { QueryResult } from '../types/query';
 import { classifyAgentQuery, isRedisDatabaseSelection, resolveAgentWriteApproval, type QueryRisk } from '../mcp/queryRisk';
 import type { ConnectionStore } from './connectionStore';
@@ -136,9 +136,7 @@ export async function handleBuildChart(store: ConnectionStore, args: BuildChartI
   } else if (query) {
     effectiveQuery = query;
   } else if (tableName) {
-    effectiveQuery = schema
-      ? `SELECT * FROM "${schema}"."${tableName}" LIMIT 1000`
-      : `SELECT * FROM "${tableName}" LIMIT 1000`;
+    effectiveQuery = buildFullDataQuery(tableName, schema, [], conn?.type) + ' LIMIT 1000';
   } else {
     return errorResponse('Provide either "query" or "tableName" parameter');
   }

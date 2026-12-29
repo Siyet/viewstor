@@ -84,6 +84,7 @@ const DB_TYPE_TO_GRAFANA_DS: Record<string, { type: string; name: string }> = {
   postgresql: { type: 'grafana-postgresql-datasource', name: 'PostgreSQL' },
   clickhouse: { type: 'grafana-clickhouse-datasource', name: 'ClickHouse' },
   sqlite: { type: 'frser-sqlite-datasource', name: 'SQLite' },
+  mysql: { type: 'mysql', name: 'MySQL' },
   mssql: { type: 'mssql', name: 'Microsoft SQL Server' },
 };
 
@@ -199,8 +200,10 @@ export function buildGrafanaTimeSeriesQuery(
   aggregation: AggregationConfig,
   databaseType: string | undefined,
 ): string {
-  const x = quoteIdentifier(axis.xColumn);
+  const q = (name: string) => quoteIdentifier(name, databaseType);
+  const x = q(axis.xColumn);
   let time = x;
+  if (databaseType === 'mysql' && aggregation.timeBucketPreset) time = `CAST(${x} AS DATETIME)`;
   if (databaseType === 'sqlite') {
     const period = aggregation.timeBucketPreset;
     const date = period === 'year' ? `${x} || '-01-01'`
@@ -216,10 +219,12 @@ export function buildGrafanaTimeSeriesQuery(
   let timeValueAlias = 'time_value';
   while (columns.has(timeValueAlias)) timeValueAlias += '_';
   const valueColumns = [...columns].map((column) => column === 'time'
-    ? `${quoteIdentifier(column)} AS ${quoteIdentifier(timeValueAlias)}`
-    : quoteIdentifier(column));
-  const projection = [`${time} AS "time"`, ...valueColumns].join(', ');
-  return `SELECT ${projection} FROM (\n${query}\n) AS "chart_data" ORDER BY "time"`;
+    ? `${q(column)} AS ${q(timeValueAlias)}`
+    : q(column));
+  const alias = databaseType === 'mysql' ? q('time') : '"time"';
+  const source = databaseType === 'mysql' ? q('chart_data') : '"chart_data"';
+  const projection = [`${time} AS ${alias}`, ...valueColumns].join(', ');
+  return `SELECT ${projection} FROM (\n${query}\n) AS ${source} ORDER BY ${alias}`;
 }
 
 /** Wrap a new dashboard for POST /api/dashboards/db. */

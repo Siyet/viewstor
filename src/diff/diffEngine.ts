@@ -12,7 +12,7 @@ import {
  * Pure function — unit-tested, no driver/vscode dependency.
  */
 export function buildDefaultDiffQuery(tableName: string, schema: string | undefined, rowLimit: number, databaseType?: string): string {
-  const table = quoteTable(tableName, schema);
+  const table = quoteTable(tableName, schema, databaseType);
   if (databaseType === 'mssql') {
     return `SELECT TOP(${rowLimit}) * FROM ${table}`;
   }

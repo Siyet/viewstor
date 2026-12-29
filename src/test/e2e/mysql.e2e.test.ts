@@ -1,0 +1,128 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import { buildUpdateSql, buildInsertRowSql, buildDeleteSql } from '../../utils/queryHelpers';
+import { buildGrafanaTimeSeriesQuery } from '../../chart/grafanaExport';
+import { MysqlDriver } from '../../drivers/mysql';
+import { buildAggregationQuery, buildFullDataQuery } from '../../types/chart';
+import type { ConnectionConfig } from '../../types/connection';
+
+describe.each(['mysql:8.4', 'mariadb:11.4'])('MySQL driver with %s', image => {
+  let container: StartedTestContainer;
+  const driver = new MysqlDriver();
+  const reader = new MysqlDriver();
+  const database = 'fixture';
+  beforeAll(async () => {
+    container = await new GenericContainer(image)
+      .withEnvironment({ MYSQL_ROOT_PASSWORD: 'test-db-root', MYSQL_DATABASE: database, MYSQL_USER: 'fixture', MYSQL_PASSWORD: 'test-db-user' })
+      .withExposedPorts(3306).withWaitStrategy(Wait.forLogMessage(/port: 3306/i)).start();
+    const config: ConnectionConfig = { id: 'mysql', type: 'mysql', name: 'mysql',
+      host: container.getHost(), port: container.getMappedPort(3306), database,
+      username: 'fixture', password: 'test-db-user' };
+    if (image.startsWith('mysql:')) {
+      const key = await container.exec(['cat', '/var/lib/mysql/public_key.pem']);
+      expect(key.exitCode).toBe(0);
+      config.options = { serverPublicKey: key.output };
+    }
+    await driver.connect(config);
+    await reader.connect({ ...config, readonly: true });
+    const ddl = await driver.execute('CREATE TABLE events (id BIGINT PRIMARY KEY, ts DATETIME, value INT, status ENUM(\'x,y\',\'z\'\'z\'), INDEX idx_value (value))');
+    expect(ddl.error).toBeUndefined();
+    const insert = await driver.execute('INSERT INTO events VALUES (9007199254740992, \'2020-05-02 14:01:20\', 2, 1), (9007199254740993, \'2020-05-02 14:03:01\', 3, 2)');
+    expect(insert.affectedRows).toBe(2);
+  }, 120000);
+
+  afterAll(async () => {
+    await Promise.all([driver.disconnect(), reader.disconnect()]);
+    await container?.stop();
+  });
+
+  it('preserves two adjacent BIGINT values and quoted enum members', async () => {
+    const page = await reader.getTableData('events', database, 2, 0, [{ column: 'id', direction: 'desc' }]);
+    expect(page.error).toBeUndefined();
+    expect(page.rows.map(r => r.id)).toEqual(['9007199254740993', '9007199254740992']);
+    expect(page.columns.find(c => c.name === 'status')?.enumValues).toEqual(['x,y', 'z\'z']);
+  });
+
+  it('browses schema, reads indexes and distinguishes an actual table scan', async () => {
+    expect((await driver.getSchema()).map(t => t.name)).toContain('events');
+    expect(await driver.getDDL('events', 'table', database)).toContain('idx_value');
+    expect((await driver.getTableObjects('events', database)).indexes.map(i => i.name)).toContain('idx_value');
+    expect((await driver.getTableInfo('events', database)).columns[0].isPrimaryKey).toBe(true);
+    expect((await driver.getTableStatistics('events', database)).map(s => s.key)).toContain('last_modified');
+    expect(await driver.getQueryPlan('SELECT * FROM events')).toMatch(/^ALL\t/);
+    expect(await driver.getQueryPlan('SELECT * FROM events WHERE id = 9007199254740992')).not.toMatch(/^ALL\t/);
+  });
+
+  it('executes chart queries and rejects edits on a read-only connection', async () => {
+    const chart = buildAggregationQuery('events', database, 'ts', ['value'], 'sum', undefined,
+      { function: 'sum', timeBucketPreset: 'hour' }, 'mysql');
+    const result = await reader.execute(chart);
+    expect(result.error).toBeUndefined();
+    expect(Number(result.rows[0].value)).toBe(5);
+    expect((await reader.execute('DELETE FROM events')).error).toBeTruthy();
+    expect((await reader.execute(buildFullDataQuery('events', database, [], 'mysql'))).rowCount).toBe(2);
+  });
+
+  it('quotes edits and preserves exact numeric keys in generated SQL', async () => {
+    const table = 'Order Items';
+    const created = await driver.execute('CREATE TABLE `Order Items` (`a,b` BIGINT PRIMARY KEY, `select` VARCHAR(80), INDEX ix (`a,b`, `select`))');
+    expect(created.error).toBeUndefined();
+    const types = { 'a,b': 'bigint', select: 'varchar' };
+    for (const id of ['9007199254740992', '9007199254740993']) {
+      const sql = buildInsertRowSql(table, database, { 'a,b': id, select: 'old' }, types, 'mysql');
+      expect((await driver.execute(sql)).affectedRows).toBe(1);
+    }
+    const objects = await driver.getTableObjects(table, database);
+    expect(objects.indexes[0].columns).toEqual(['a,b', 'select']);
+    expect(objects.constraints[0].columns).toEqual(['a,b']);
+    expect(await driver.getDDL('ix', 'index', database)).toContain('Order Items');
+    const pk = { 'a,b': '9007199254740993' };
+    const text = 'one;two\\three\'four';
+    const edit = buildUpdateSql(table, database, ['a,b'], {
+      changes: { select: text }, columnTypes: types, pkValues: pk, pkTypes: types,
+    }, 'mysql');
+    expect((await driver.execute(edit)).affectedRows).toBe(1);
+    const rows = await reader.getTableData(table, database, 10, 0, [{ column: 'a,b', direction: 'asc' }]);
+    expect(rows.rows.map(r => r.select)).toEqual(['old', text]);
+    expect((await driver.execute(buildDeleteSql(table, database, ['a,b'], pk, types, 'mysql'))).affectedRows).toBe(1);
+    expect((await reader.getTableData(table, database)).rows[0]['a,b']).toBe('9007199254740992');
+  });
+
+  it('rejects transaction control on a pool and permits read literals', async () => {
+    for (const sql of ['START TRANSACTION', 'BEGIN', 'ROLLBACK', 'COMMIT', 'SET autocommit=0', 'SET @@SESSION.autocommit=0']) {
+      expect((await driver.execute(sql)).error).toMatch(/pooled/);
+    }
+    expect((await reader.execute('SELECT \'into\' AS word')).rows).toEqual([{ word: 'into' }]);
+    const sql = buildGrafanaTimeSeriesQuery('SELECT ts, value FROM events', { xColumn: 'ts', yColumns: ['value'] }, { function: 'none' }, 'mysql');
+    expect((await reader.execute(sql)).rowCount).toBe(2);
+  });
+
+  it('bounds streamed results and drains extra result sets before reuse', async () => {
+    const large = await driver.execute('SELECT 1 AS n FROM information_schema.columns a CROSS JOIN information_schema.columns b LIMIT 5000');
+    expect(large.rows).toHaveLength(1000);
+    expect(large.truncated).toBe(true);
+    const create = await driver.execute('CREATE PROCEDURE batch() BEGIN SELECT 42 AS answer; SELECT 43 AS other; END');
+    expect(create.error).toBeUndefined();
+    const batch = await driver.execute('CALL batch()');
+    expect(batch.rows.map(row => Number(row.answer))).toEqual([42]);
+    expect(batch.truncated).toBe(true);
+    expect(Number((await driver.execute('SELECT 1 AS n')).rows[0].n)).toBe(1);
+  });
+
+  it('exports the selected window and preserves the requested order', async () => {
+    const result = await reader.exportQuery('SELECT id FROM events ORDER BY id LIMIT 1, 1', 100000);
+    expect(result.rows).toEqual([{ id: '9007199254740993' }]);
+    const capped = await reader.exportQuery('SELECT id FROM events ORDER BY id', 1);
+    expect(capped.truncated).toBe(true);
+    expect(capped.rows).toEqual([{ id: '9007199254740992' }]);
+  });
+
+  it('cancels the running statement and keeps the pool usable', async () => {
+    const pending = driver.execute('SELECT SLEEP(10)');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await driver.cancelQuery();
+    const result = await pending;
+    expect(result.executionTimeMs).toBeLessThan(9000);
+    expect(await driver.ping()).toBe(true);
+  }, 15000);
+});

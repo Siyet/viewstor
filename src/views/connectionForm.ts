@@ -155,6 +155,9 @@ export class ConnectionFormPanel {
       } else if (config.type === 'mongodb') {
         const res = await driver.execute('db._admin.listDatabases()');
         databases = res.rows.map(row => String(row.name));
+      } else if (config.type === 'mysql') {
+        const res = await driver.execute('SHOW DATABASES');
+        databases = res.rows.map(row => String(row.Database));
       } else if (config.type === 'mssql') {
         const res = await driver.execute('SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name');
         databases = res.rows.map((r: Record<string, unknown>) => String(r.name));
@@ -180,7 +183,8 @@ export class ConnectionFormPanel {
       database: kafka ? undefined : data.database || undefined,
       databases: !kafka && data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
       options: data.type === 'mongodb' ? { authSource: data.mongoAuthDb || 'admin', replicaSet: data.mongoReplicaSet }
-        : data.type === 'neo4j' ? { protocol: data.neoProtocol, authType: data.neoAuth } : kafka ? { saslMechanism: mechanism } : undefined,
+        : data.type === 'neo4j' ? { protocol: data.neoProtocol, authType: data.neoAuth }
+        : data.type === 'mysql' ? { charset: data.mysqlCharset || 'utf8mb4', serverPublicKey: data.mysqlPublicKey } : kafka ? { saslMechanism: mechanism } : undefined,
       ssl: data.ssl === 'true',
       color: data.color || undefined,
       readonly: data.readonly === 'true' ? true : undefined,
@@ -275,6 +279,7 @@ export class ConnectionFormPanel {
         <vscode-option value="qdrant"${c?.type === 'qdrant' ? ' selected' : ''}>Qdrant</vscode-option>
         <vscode-option value="mongodb"${c?.type === 'mongodb' ? ' selected' : ''}>MongoDB</vscode-option>
         <vscode-option value="neo4j"${c?.type === 'neo4j' ? ' selected' : ''}>Neo4j</vscode-option>
+        <vscode-option value="mysql"${c?.type === 'mysql' ? ' selected' : ''}>MySQL / MariaDB</vscode-option>
         <vscode-option value="mssql"${c?.type === 'mssql' ? ' selected' : ''}>SQL Server</vscode-option>
       </vscode-single-select>
     </div>
@@ -359,6 +364,15 @@ export class ConnectionFormPanel {
         <vscode-option value="basic">Basic</vscode-option>
         <vscode-option value="bearer"${c?.options?.authType === 'bearer' ? ' selected' : ''}>Bearer token in Password</vscode-option>
         <vscode-option value="kerberos"${c?.options?.authType === 'kerberos' ? ' selected' : ''}>Kerberos ticket in Password</vscode-option>
+    </div>
+
+    <div id="mysqlSettings" class="form-group hidden">
+      <label for="mysqlPublicKey">Server public key (optional PEM)</label>
+      <vscode-textarea id="mysqlPublicKey" rows="3" value="${esc(c?.options?.serverPublicKey || '')}"></vscode-textarea>
+      <label for="mysqlCharset">Character set</label>
+      <vscode-single-select id="mysqlCharset">
+        <vscode-option value="utf8mb4">utf8mb4</vscode-option>
+        <vscode-option value="latin1"${c?.options?.charset === 'latin1' ? ' selected' : ''}>latin1</vscode-option>
       </vscode-single-select>
     </div>
 

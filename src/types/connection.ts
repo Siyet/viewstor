@@ -1,4 +1,4 @@
-export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant' | 'mongodb' | 'neo4j';
+export type DatabaseType = 'postgresql' | 'redis' | 'clickhouse' | 'sqlite' | 'kafka' | 'mssql' | 'qdrant' | 'mongodb' | 'neo4j' | 'mysql';
 export type AgentWriteApproval = 'always' | 'ddl-and-admin' | 'never';
 
 export type KafkaSaslMechanism = 'plain' | 'scram-sha-256' | 'scram-sha-512';
@@ -125,4 +125,5 @@ export const DEFAULT_PORTS: Record<DatabaseType, number> = {
   qdrant: 6333,
   mongodb: 27017,
   neo4j: 7687,
+  mysql: 3306,
 };

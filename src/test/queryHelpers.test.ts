@@ -23,6 +23,12 @@ describe('splitCustomQueryLimit', () => {
     expect(result.userOffset).toBe(100);
   });
 
+  it('keeps the offset and count in MySQL order', () => {
+    expect(splitCustomQueryLimit('SELECT * FROM users LIMIT 20, 100')).toEqual({
+      baseQuery: 'SELECT * FROM users', userOffset: 20, userLimit: 100,
+    });
+  });
+
   it('is case-insensitive', () => {
     const result = splitCustomQueryLimit('select * from users limit 10');
     expect(result.baseQuery).toBe('select * from users');

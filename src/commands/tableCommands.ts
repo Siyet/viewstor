@@ -8,6 +8,15 @@ import { dbg } from '../utils/debug';
 export function registerTableCommands(context: vscode.ExtensionContext, ctx: CommandContext) {
   const { connectionManager, resultPanelManager, tempFileManager } = ctx;
 
+  async function writableDriver(connectionId: string, databaseName?: string) {
+    const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+    if (connectionManager.isConnectionReadonly(connectionId)) {
+      logAndShowError(vscode.l10n.t('Connection is read-only.'));
+      return;
+    }
+    return driver;
+  }
+
   context.subscriptions.push(
     vscode.commands.registerCommand('viewstor.showTableData', async (item?: import('../views/connectionTree').ConnectionTreeItem) => {
       if (!item?.connectionId || !item.schemaObject) return;
@@ -115,7 +124,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
     vscode.commands.registerCommand('viewstor._saveEdits', async (connectionId: string, tableName: string, schema: string | undefined, pkColumns: string[], edits: RowEdit[], databaseName?: string, explicitPanelKey?: string) => {
       dbg('saveEdits', 'connectionId:', connectionId, 'table:', tableName, 'schema:', schema, 'pkColumns:', pkColumns, 'edits:', edits.length, 'db:', databaseName, 'panelKey:', explicitPanelKey);
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      const driver = await writableDriver(connectionId, databaseName);
       if (!driver) { dbg('saveEdits', 'no driver found'); return; }
 
       const state = connectionManager.get(connectionId);
@@ -147,7 +156,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
     }),
 
     vscode.commands.registerCommand('viewstor._insertRow', async (connectionId: string, tableName: string, schema: string | undefined, _row: Record<string, unknown>, databaseName?: string, explicitPanelKey?: string) => {
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      const driver = await writableDriver(connectionId, databaseName);
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
@@ -176,7 +185,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
     vscode.commands.registerCommand('viewstor._insertRows', async (connectionId: string, tableName: string, schema: string | undefined, rows: Array<{ values: Record<string, unknown>; columnTypes: Record<string, string> }>, databaseName?: string, explicitPanelKey?: string) => {
       dbg('insertRows', 'table:', tableName, 'rowCount:', rows.length);
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      const driver = await writableDriver(connectionId, databaseName);
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
@@ -195,7 +204,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         for (const sql of statements) {
           const result = await driver.execute(sql.replace(/;+\s*$/, ''));
           if (result.error) errors.push(result.error);
-          else if (result.rows.length > 0) insertedRows.push(...result.rows);
+          else if (state?.config.type !== 'mysql' && result.rows.length > 0) insertedRows.push(...result.rows);
         }
         if (errors.length > 0) {
           logAndShowError(vscode.l10n.t('Insert errors: {0}', errors.join('; ')));
@@ -211,7 +220,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
     vscode.commands.registerCommand('viewstor._saveAll', async (connectionId: string, tableName: string, schema: string | undefined, pkColumns: string[], inserts: Array<{ values: Record<string, unknown>; columnTypes: Record<string, string> }>, edits: RowEdit[], databaseName?: string, explicitPanelKey?: string) => {
       dbg('saveAll', 'table:', tableName, 'inserts:', inserts.length, 'edits:', edits.length);
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      const driver = await writableDriver(connectionId, databaseName);
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
@@ -235,7 +244,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         for (const sql of insertStatements) {
           const result = await driver.execute(sql.replace(/;+\s*$/, ''));
           if (result.error) errors.push(result.error);
-          else if (result.rows.length > 0) insertedRows.push(...result.rows);
+          else if (state?.config.type !== 'mysql' && result.rows.length > 0) insertedRows.push(...result.rows);
         }
         if (errors.length > 0) {
           logAndShowError(vscode.l10n.t('Insert errors: {0}', errors.join('; ')));
@@ -258,7 +267,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
     }),
 
     vscode.commands.registerCommand('viewstor._deleteRows', async (connectionId: string, tableName: string, schema: string | undefined, pkColumns: string[], rows: Record<string, unknown>[], databaseName?: string, pkTypes?: Record<string, string>, explicitPanelKey?: string) => {
-      const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
+      const driver = await writableDriver(connectionId, databaseName);
       if (!driver) return;
 
       const state = connectionManager.get(connectionId);
@@ -282,7 +291,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         const cleaned = query.trim().replace(/;+\s*$/, '');
 
         // Block anything that mutates data — the table view SQL is for exploration, not DDL/DML
-        if (agentInitiated ? !origin || classifyAgentQuery(origin.config.type, cleaned).kind !== 'read' : !isReadOnlyQuery(cleaned)) {
+        if (agentInitiated ? !origin || classifyAgentQuery(origin.config.type, cleaned).kind !== 'read' : !isReadOnlyQuery(cleaned, state?.config.type)) {
           logAndShowError(vscode.l10n.t('Only read-only queries (SELECT / WITH / EXPLAIN / SHOW / VALUES) are allowed in the table SQL bar.'));
           resultPanelManager.postMessage(panelKey, { type: 'hideLoading' });
           return;
@@ -296,12 +305,11 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
         // Disable auto-pagination when the user pinned an explicit OFFSET — combining their
         // starting point with our page offset would silently shift the window.
-        const singlePage = state?.config.type === 'mssql';
-        const userControlsWindow =
-          singlePage || userOffset !== undefined ||
-          (userLimit !== undefined && userLimit <= pageSize);
+        const mysql = state?.config.type === 'mysql';
+        const userControlsWindow = userOffset !== undefined || (userLimit !== undefined && userLimit <= pageSize);
+        const singlePage = state?.config.type === 'mssql' || (mysql && userControlsWindow);
 
-        if (userControlsWindow) {
+        if (singlePage || userControlsWindow) {
           paginatedQuery = cleaned;
         } else {
           const offset = page * pageSize;
@@ -372,7 +380,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           executionTimeMs: result.executionTimeMs,
           currentPage: singlePage ? 0 : page,
           totalPages: singlePage ? 1 : Math.max(1, Math.ceil(totalCount / pageSize)),
-          ...(singlePage ? { singlePage, truncated: Boolean(result.truncated), customExportQuery: cleaned } : {}),
+          ...(singlePage || mysql ? { singlePage, truncated: Boolean(result.truncated), customExportQuery: cleaned } : {}),
           isEstimatedCount,
         }, paginatedQuery);
       } catch (err) {

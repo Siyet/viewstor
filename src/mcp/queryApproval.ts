@@ -80,6 +80,7 @@ export async function authorizeAgentQuery(
       qdrant: 'Qdrant',
       mongodb: 'test',
       neo4j: 'neo4j',
+      mysql: '',
       postgresql: process.env.PGDATABASE || config.username || process.env.PGUSER || fallback,
     }[config.type];
     const target = redisDatabase || database || config.database || configuredDefault || vscode.l10n.t('Connection default');

@@ -1,7 +1,7 @@
 import { Neo4jDriver } from '../drivers/neo4j';
 import * as vscode from 'vscode';
 import { CommandContext, clearQueryDecorations, showQueryResult, logQueryToOutput, logAndShowError, generateId, incrementQueryResultCounter, getOutputChannel, getRequiredDriver, wrapError } from './shared';
-import { enhanceColumnError, getStatementAtOffset, firstSqlTokenOffset, parseTablesFromQuery, splitStatements } from '../utils/queryHelpers';
+import { enhanceColumnError, getStatementAtOffset, firstSqlTokenOffset, parseTablesFromQuery, splitCustomQueryLimit, splitStatements } from '../utils/queryHelpers';
 import { dbg } from '../utils/debug';
 import { agentResultWithheld, authorizeAgentQuery, connectAgentDriver, connectionChanged } from '../mcp/queryApproval';
 import { classifyAgentQuery } from '../mcp/queryRisk';
@@ -21,13 +21,18 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
   tempFileManager.setOnSqlExecuted(async (sqlCtx, sql) => {
     const driver = await getRequiredDriver(connectionManager, sqlCtx.connectionId, sqlCtx.databaseName);
     if (!driver) return;
-    const statements = sql.split(';').map(s => s.trim()).filter(Boolean);
+    const statements = splitStatements(sql).map(s => s.text.replace(/;$/, ''));
+    const mysql = connectionManager.get(sqlCtx.connectionId)?.config.type === 'mysql';
     const errors: string[] = [];
     const insertedRows: Record<string, unknown>[] = [];
     for (const stmt of statements) {
+      if (connectionManager.isConnectionReadonly(sqlCtx.connectionId)) {
+        logAndShowError(vscode.l10n.t('Connection is read-only.'));
+        return;
+      }
       const result = await driver.execute(stmt);
       if (result.error) errors.push(result.error);
-      else if (sqlCtx.context === 'insertRow' && result.rows.length > 0) {
+      else if (!mysql && sqlCtx.context === 'insertRow' && result.rows.length > 0) {
         insertedRows.push(...result.rows);
       }
     }
@@ -196,28 +201,30 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     try {
       // Safe mode: EXPLAIN check for full table scans
       const dbType = state?.config.type;
-      const isSafeModeDB = dbType === 'postgresql' || dbType === 'sqlite' || dbType === 'clickhouse' || dbType === 'mssql';
+      const isSafeModeDB = dbType === 'postgresql' || dbType === 'sqlite' || dbType === 'clickhouse' || dbType === 'mssql' || dbType === 'mysql';
       if (safeMode !== 'off' && isSafeModeDB && finalQuery.trim().toUpperCase().startsWith('SELECT') && (!approval || approval.classification.kind === 'read')) {
         try {
           const explainCmd = dbType === 'sqlite' ? 'EXPLAIN QUERY PLAN ' : 'EXPLAIN ';
-          const plan = dbType === 'mssql'
+          const plan = dbType === 'mssql' || dbType === 'mysql'
             ? await driver.getQueryPlan!(finalQuery)
             : (await driver.execute(explainCmd + finalQuery)).rows.map(r => Object.values(r).join(' ')).join('\n');
           if (approval && !approval.unchanged()) return connectionChanged(approval.classification);
           const limitMatch = dbType === 'mssql'
             ? finalQuery.match(/^\s*SELECT\s+(?:(?:DISTINCT|ALL)\s+)?TOP\s*\(?(\d+)\)?(?:\s|$)(?!\s+PERCENT\b)/i)
             : finalQuery.match(/\bLIMIT\s+(\d+)/i);
-          const limitValue = limitMatch ? parseInt(limitMatch[1], 10) : Infinity;
-          const hasFullScan = dbType === 'postgresql' ? plan.includes('Seq Scan')
+          const limitValue = dbType === 'mysql' ? (splitCustomQueryLimit(finalQuery).userLimit ?? Infinity) : limitMatch ? parseInt(limitMatch[1], 10) : Infinity;
+          const mysqlScan = dbType === 'mysql' ? plan.match(/^ALL\t([^\t]+)/m) : null;
+          const hasFullScan = dbType === 'mysql' ? !!mysqlScan
+            : dbType === 'postgresql' ? plan.includes('Seq Scan')
             : dbType === 'sqlite' ? plan.includes('SCAN TABLE')
             : dbType === 'clickhouse' ? plan.includes('Full') : /\|--(?:Table|(?:Clustered )?Index) Scan\b/i.test(plan);
-          const scanMatch = dbType === 'postgresql' ? plan.match(/Seq Scan on (\w+)/)
+          const scanMatch = dbType === 'mysql' ? mysqlScan : dbType === 'postgresql' ? plan.match(/Seq Scan on (\w+)/)
             : dbType === 'sqlite' ? plan.match(/SCAN TABLE (\w+)/)
             : null;
           dbg('safeMode', 'fullScan:', hasFullScan, 'limit:', limitValue, 'mode:', safeMode, 'db:', dbType);
           if (hasFullScan && limitValue > 1000) {
             const tableName = scanMatch ? scanMatch[1] : 'unknown';
-            const scanLabel = dbType === 'sqlite' ? 'SCAN TABLE' : dbType === 'clickhouse' || dbType === 'mssql' ? 'Full Scan' : 'Seq Scan';
+            const scanLabel = dbType === 'sqlite' ? 'SCAN TABLE' : dbType === 'clickhouse' || dbType === 'mssql' || dbType === 'mysql' ? 'Full Scan' : 'Seq Scan';
             const message = vscode.l10n.t('{0} on "{1}" — may be slow on large tables.', scanLabel, tableName);
 
             if (safeMode === 'block') {
@@ -253,8 +260,10 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
             }
           }
         } catch (error) {
-          if (dbType === 'mssql') {
-            const message = vscode.l10n.t('Could not check the SQL Server execution plan: {0}', wrapError(error));
+          if (dbType === 'mssql' || dbType === 'mysql') {
+            const message = dbType === 'mysql'
+              ? vscode.l10n.t('Could not check the MySQL execution plan: {0}', wrapError(error))
+              : vscode.l10n.t('Could not check the SQL Server execution plan: {0}', wrapError(error));
             if (safeMode === 'block') {
               if (agentRun) return { error: scrubErrorMessage(message, connectionManager.getAnonymizationPolicy(connectionId)) };
               logAndShowError(message);
@@ -279,6 +288,10 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
           if (driver instanceof Neo4jDriver && connectionManager.isConnectionReadonly(connectionId)) {
             return driver.execute(finalQuery, true);
           }
+          if (type === 'mysql' && connectionManager.isConnectionReadonly(connectionId)
+            && classifyAgentQuery(type, finalQuery).kind !== 'read') {
+            throw new Error(vscode.l10n.t('Only read queries are allowed on this connection.'));
+          }
           return driver.execute(finalQuery);
         },
       );
@@ -300,7 +313,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
         const hasResultSet = result.columns.length > 0;
         if (hasResultSet) {
           const color = connectionManager.getConnectionColor(connectionId);
-          const readonly = Boolean(agentRun) || connectionManager.isConnectionReadonly(connectionId);
+          const readonly = type === 'mysql' || Boolean(agentRun) || connectionManager.isConnectionReadonly(connectionId);
           const counter = incrementQueryResultCounter();
 
           let queryTableName: string | undefined;
@@ -321,7 +334,9 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
             } catch { /* table info unavailable — skip */ }
           }
 
-          const queryLimitMatch = finalQuery.match(/\bLIMIT\s+(\d+)/i);
+          // MySQL query results occupy one in-memory page. In LIMIT offset,count
+          // the first number is not the size of that page.
+          const queryLimitMatch = type === 'mysql' ? null : finalQuery.match(/\bLIMIT\s+(\d+)/i);
           const queryPageSize = queryLimitMatch
             ? Math.min(parseInt(queryLimitMatch[1], 10), 1000)
             : Math.min(result.rowCount, 1000);
@@ -386,7 +401,11 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       const driver = await getRequiredDriver(connectionManager, connectionId, databaseName);
       if (!driver) return;
 
-      const statements = sql.split(';').map(s => s.trim()).filter(Boolean);
+      if (connectionManager.isConnectionReadonly(connectionId)) {
+        logAndShowError(vscode.l10n.t('Connection is read-only.'));
+        return;
+      }
+      const statements = splitStatements(sql).map(s => s.text.replace(/;$/, ''));
       const errors: string[] = [];
       for (const stmt of statements) {
         const result = await driver.execute(stmt);

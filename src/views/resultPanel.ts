@@ -201,6 +201,7 @@ export class ResultPanelManager {
     else this.sourceQueries.delete(panelKey);
     const tfm = this._tempFileManager;
     const disposable = panel.webview.onDidReceiveMessage((msg) => {
+      const canEdit = !ctx.readonly && !isKafka && !(ctx.databaseType === 'mysql' && this.sourceQueries.has(panelKey));
       switch (msg.type) {
         case 'missingColumns':
           void vscode.window.showWarningMessage('Required columns not filled: ' + msg.columns.join(', '));
@@ -267,12 +268,12 @@ export class ResultPanelManager {
           }
           break;
         case 'saveEdits':
-          if (isKafka) break;
+          if (!canEdit) break;
           vscode.commands.executeCommand('viewstor._saveEdits',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.edits, ctx.databaseName, panelKey);
           break;
         case 'saveAll':
-          if (isKafka) break;
+          if (!canEdit) break;
           vscode.commands.executeCommand('viewstor._saveAll',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
           break;
@@ -299,19 +300,19 @@ export class ResultPanelManager {
           }
           break;
         case 'insertRow':
-          if (isTableMode) {
+          if (isTableMode && canEdit) {
             vscode.commands.executeCommand('viewstor._insertRow',
               ctx.connectionId, ctx.tableName, ctx.schema, msg.row, ctx.databaseName, panelKey);
           }
           break;
         case 'insertRows':
-          if (isTableMode) {
+          if (isTableMode && canEdit) {
             vscode.commands.executeCommand('viewstor._insertRows',
               ctx.connectionId, ctx.tableName, ctx.schema, msg.rows, ctx.databaseName, panelKey);
           }
           break;
         case 'deleteRows':
-          if (isTableMode) {
+          if (isTableMode && canEdit) {
             vscode.commands.executeCommand('viewstor._deleteRows',
               ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.rows, ctx.databaseName, msg.pkTypes, panelKey);
           }
@@ -439,7 +440,7 @@ export function buildResultHtml(result: QueryResult, opts?: ShowOptions & { colu
   const isKafka = opts?.databaseType === 'kafka';
   const isTableMode = !!(opts?.connectionId && opts?.tableName) && !isKafka;
   const browseQuery = isTableMode
-    ? `SELECT * FROM ${opts?.schema ? quoteIdentifier(opts.schema) + '.' : ''}${quoteIdentifier(opts?.tableName || '')}`
+    ? `SELECT * FROM ${opts?.schema ? quoteIdentifier(opts.schema, opts.databaseType) + '.' : ''}${quoteIdentifier(opts?.tableName || '', opts?.databaseType)}`
     : '';
   const defaultQuery = opts?.query || browseQuery;
 
@@ -577,8 +578,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   let pageRows = ${safeJsonForScript(result.rows)};
   const pkColumns = ${safeJsonForScript(opts?.pkColumns || [])};
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
-  const IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant' || opts?.databaseType === 'mongodb' || opts?.databaseType === 'neo4j'};
+  let IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant' || opts?.databaseType === 'mongodb' || opts?.databaseType === 'neo4j'};
   const IS_KAFKA = ${isKafka};
+  const IS_MYSQL = ${opts?.databaseType === 'mysql'};
   const IS_MSSQL = ${opts?.databaseType === 'mssql'};
   const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
   let singlePage = false;
@@ -820,7 +822,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     document.getElementById('footerRowCount').textContent =
       prefix + TOTAL_ROW_COUNT + (wasTruncated ? '+' : '') + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
     document.getElementById('pageSize').disabled = singlePage;
-    document.getElementById('refreshCount').disabled = singlePage;
+    document.getElementById('refreshCount').disabled = singlePage || (IS_MYSQL && !!customExportQuery);
     document.getElementById('prevPage').disabled = currentPage === 0;
     document.getElementById('nextPage').disabled = currentPage >= totalPages - 1;
     document.getElementById('footerPrev').disabled = currentPage === 0;
@@ -1086,6 +1088,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   async function handleSortClick(colIdx, shiftKey) {
     if (!await confirmNavigation()) return;
     const colName = columns[colIdx].name;
+    const previousSort = IS_MYSQL ? sortColumns.map(s => ({ ...s })) : sortColumns;
     const existing = sortColumns.findIndex(s => s.column === colName);
     if (shiftKey) {
       if (existing >= 0) {
@@ -1100,17 +1103,20 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
 
     // If custom query is active, apply sort to it instead of the default table query
-    var customQ = activeCustomQuery();
+    var customQ = displayedQuery();
     if (customQ) {
       var sorted = applySortToQuery(customQ, sortColumns);
+      if (IS_MYSQL) sortColumns = previousSort;
       if (IS_MSSQL && !sortColumns.length && sorted === customQ) {
         sortColumns = parseOrderByFromQuery(customQ);
         renderHeader();
         return;
       }
       showLoading();
-      queryInput.value = sorted;
-      updateQueryHighlight();
+      if (!IS_MYSQL || queryInput.value.trim().replace(/;+$/, '') === customQ) {
+        queryInput.value = sorted;
+        updateQueryHighlight();
+      }
       vscode.postMessage({ type: 'runCustomQuery', query: sorted, pageSize: pageSize });
     } else {
       showLoading();
@@ -1120,6 +1126,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   var SQL_RESERVED_SET = new Set(['select','from','where','and','or','not','in','is','null','as','on','join','left','right','inner','outer','full','cross','order','by','group','having','limit','offset','insert','into','values','update','set','delete','create','alter','drop','table','index','view','distinct','between','like','ilike','exists','case','when','then','else','end','union','all','asc','desc','with','default','cascade','primary','key','references','foreign','constraint','returning','explain','analyze','true','false','boolean','integer','text','varchar','numeric','serial','bigserial','timestamp','timestamptz','date','time','interval','json','jsonb','uuid','array','bigint','smallint','real','double','precision','char','decimal','float','check','unique','grant','revoke','role','user','type','enum','schema','database','sequence','trigger','function','procedure','begin','commit','rollback','abort','do','for','if','loop','return','raise','exception']);
   function quoteId(name) {
+    if (IS_MYSQL) {
+      const quote = String.fromCharCode(96);
+      return quote + name.replaceAll(quote, quote + quote) + quote;
+    }
     if (/^[a-z_][a-z0-9_]*$/.test(name) && !SQL_RESERVED_SET.has(name)) return name;
     return '"' + name.replace(/"/g, '""') + '"';
   }
@@ -1498,14 +1508,15 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   });
 
   // --- Add / Delete Rows ---
-  if (!IS_READONLY && IS_TABLE_MODE) {
-    document.getElementById('addRowBtn').classList.remove('hidden');
-    document.getElementById('footerAddRowBtn').classList.remove('hidden');
+  function updateRowActions() {
+    for (const id of ['addRowBtn', 'footerAddRowBtn']) {
+      document.getElementById(id).classList.toggle('hidden', IS_READONLY || !IS_TABLE_MODE);
+    }
+    for (const id of ['deleteRowBtn', 'footerDeleteRowBtn']) {
+      document.getElementById(id).classList.toggle('hidden', IS_READONLY || !IS_TABLE_MODE || !pkColumns.length);
+    }
   }
-  if (!IS_READONLY && IS_TABLE_MODE && pkColumns.length > 0) {
-    document.getElementById('deleteRowBtn').classList.remove('hidden');
-    document.getElementById('footerDeleteRowBtn').classList.remove('hidden');
-  }
+  updateRowActions();
 
   document.getElementById('addRowBtn').addEventListener('click', () => {
     var newRow = {};
@@ -1552,8 +1563,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   // --- Export Popup ---
   function showExportPopup() {
-    document.getElementById('exportInfo').textContent = IS_TABLE_MODE
-      ? 'Exports all ' + TOTAL_ROW_COUNT + ' rows (not just the current page).'
+    document.getElementById('exportInfo').textContent = IS_MYSQL && IS_TABLE_MODE
+      ? 'Exports up to 100,000 rows from ' + (customExportQuery ? 'the last successful query.' : 'the table.')
+      : IS_TABLE_MODE ? 'Exports all ' + TOTAL_ROW_COUNT + ' rows (not just the current page).'
       : 'Exports ' + pageRows.length + ' rows from the current result.';
     document.getElementById('exportPopup').classList.remove('hidden');
     document.getElementById('overlay').classList.remove('hidden');
@@ -1606,7 +1618,11 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   // --- Pagination (server-side for table mode) ---
   function activeCustomQuery() {
     var q = queryInput ? queryInput.value.trim() : '';
-    return !q || (IS_MSSQL && q === BROWSE_QUERY) ? undefined : q;
+    return !q || ((IS_MSSQL || IS_MYSQL) && q === BROWSE_QUERY) ? undefined : q;
+  }
+  // Pagination and sorting operate on displayed data, leaving unrun SQL alone.
+  function displayedQuery() {
+    return IS_MYSQL ? customExportQuery || undefined : activeCustomQuery();
   }
   async function goPage(delta) {
     const np = currentPage + delta;
@@ -1614,7 +1630,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     if (!await confirmNavigation()) return;
     if (IS_TABLE_MODE) {
       showLoading();
-      vscode.postMessage({ type: 'changePage', page: np, pageSize, orderBy: sortColumns, customQuery: activeCustomQuery() });
+      vscode.postMessage({ type: 'changePage', page: np, pageSize, orderBy: sortColumns, customQuery: displayedQuery() });
     }
   }
   document.getElementById('prevPage').addEventListener('click', () => goPage(-1));
@@ -1630,7 +1646,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     pageSize = Number(e.target.value);
     if (IS_TABLE_MODE) {
       showLoading();
-      vscode.postMessage({ type: 'changePageSize', pageSize, orderBy: sortColumns, customQuery: activeCustomQuery() });
+      vscode.postMessage({ type: 'changePageSize', pageSize, orderBy: sortColumns, customQuery: displayedQuery() });
     }
   });
 
@@ -1694,7 +1710,11 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     if (!queryInput) return;
     var q = queryInput.value.trim();
     if (!q) return;
-    if (IS_MSSQL && !activeCustomQuery()) {
+    if ((IS_MSSQL || IS_MYSQL) && !activeCustomQuery()) {
+      if (IS_MYSQL && customExportQuery) {
+        sortColumns = [];
+        currentPage = 0;
+      }
       showLoading();
       vscode.postMessage({ type: 'changePage', page: currentPage, pageSize, orderBy: sortColumns });
       return;
@@ -1702,11 +1722,11 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     // Parse LIMIT from query to remember for export
     var limitMatch = q.toUpperCase().indexOf('LIMIT') >= 0 ? q.match(/limit[^0-9]*([0-9]+)/i) : null;
     var userLimit = limitMatch ? parseInt(limitMatch[1], 10) : 0;
-    if (userLimit > pageSize) {
+    if (!IS_MYSQL && userLimit > pageSize) {
       customExportQuery = q;
     }
     // Mirror ORDER BY from user's SQL into header sort icons
-    sortColumns = parseOrderByFromQuery(q);
+    if (!IS_MYSQL) sortColumns = parseOrderByFromQuery(q);
     showLoading();
     vscode.postMessage({ type: 'runCustomQuery', query: q, pageSize: pageSize });
   }
@@ -1752,10 +1772,16 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       }
     }
     if (msg.type === 'updateData') {
+      if (IS_MYSQL) {
+        // Only apply aliases from a query that actually produced the displayed rows.
+        if (msg.customExportQuery) sortColumns = parseOrderByFromQuery(msg.customExportQuery);
+        IS_READONLY = ${!!opts?.readonly} || Boolean(msg.customExportQuery);
+        updateRowActions();
+      }
       columns = msg.columns;
       pageRows = msg.rows;
       TOTAL_ROW_COUNT = msg.rowCount;
-      if (IS_MSSQL) {
+      if (IS_MSSQL || IS_MYSQL) {
         singlePage = Boolean(msg.singlePage);
         wasTruncated = Boolean(msg.truncated);
         customExportQuery = msg.customExportQuery || '';
@@ -1847,7 +1873,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   // If initial query already has ORDER BY (e.g. via MCP customQuery), sync sort icons
-  if (queryInput && queryInput.value.trim() && sortColumns.length === 0) {
+  if (!IS_MYSQL && queryInput && queryInput.value.trim() && sortColumns.length === 0) {
     sortColumns = parseOrderByFromQuery(queryInput.value.trim());
   }
   renderHeader();

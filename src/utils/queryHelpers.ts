@@ -174,12 +174,13 @@ function maskLiteralsAndComments(sql: string): { masked: string; functionScan: s
  * are masked first so identifiers like `"delete_log"` or `'INSERT'` don't trip the
  * write-verb regex. Only the side-effect function scan uses the second masked form.
  */
-export function isReadOnlyQuery(sql: string): boolean {
+export function isReadOnlyQuery(sql: string, dbType?: string): boolean {
   // Without any quote or comment marker the original text is already unmasked.
   const { masked, functionScan, hasAmbiguousEscape } = /['"`$]|--|\/\*/.test(sql)
     ? maskLiteralsAndComments(sql)
     : { masked: sql, functionScan: sql, hasAmbiguousEscape: false };
   if (hasAmbiguousEscape) return false;
+  if (dbType === 'mysql' && (/\bINTO\b/i.test(masked) || /\/\*!/.test(sql))) return false;
   // Split on ; outside of (already masked) strings/comments
   const parts = masked.split(';').map(p => p.trim()).filter(p => p.length > 0);
   if (parts.length === 0) return false;
@@ -221,6 +222,8 @@ export function splitCustomQueryLimit(sql: string): {
   userLimit: number | undefined;
   userOffset: number | undefined;
 } {
+  const mysql = sql.match(/\s+LIMIT\s+(\d+)\s*,\s*(\d+)\s*$/i);
+  if (mysql) return { baseQuery: sql.slice(0, mysql.index), userLimit: Number(mysql[2]), userOffset: Number(mysql[1]) };
   const match = sql.match(/\s+LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*$/i);
   if (!match) return { baseQuery: sql, userLimit: undefined, userOffset: undefined };
   return {
@@ -261,7 +264,8 @@ const SQL_RESERVED = new Set([
 ]);
 
 /** Quote an identifier only if it needs quoting (reserved word, special chars, or uppercase) */
-export function quoteIdentifier(name: string): string {
+export function quoteIdentifier(name: string, dbType?: string): string {
+  if (dbType === 'mysql') return '`' + name.replace(/`/g, '``') + '`';
   if (/^[a-z_][a-z0-9_]*$/.test(name) && !SQL_RESERVED.has(name)) {
     return name;
   }
@@ -269,8 +273,8 @@ export function quoteIdentifier(name: string): string {
 }
 
 /** Quote a table name with optional schema */
-export function quoteTable(tableName: string, schema?: string): string {
-  return schema ? `${quoteIdentifier(schema)}.${quoteIdentifier(tableName)}` : quoteIdentifier(tableName);
+export function quoteTable(tableName: string, schema?: string, dbType?: string): string {
+  return schema ? `${quoteIdentifier(schema, dbType)}.${quoteIdentifier(tableName, dbType)}` : quoteIdentifier(tableName, dbType);
 }
 
 /** Escape a value for SQL: NULL → NULL, otherwise single-quoted with escaped quotes */
@@ -299,6 +303,18 @@ function pgArrayLiteral(arr: unknown[]): string {
 /** Escape a value for SQL, respecting column type */
 export function sqlValue(val: unknown, dataType?: string, dbType?: string): string {
   if (val === null || val === undefined) return 'NULL';
+  if (dbType === 'mysql') {
+    if (typeof val === 'boolean') return val ? '1' : '0';
+    if (typeof val === 'number' && Number.isInteger(val) && !Number.isSafeInteger(val)) throw new Error('Unsafe integer');
+    const text = typeof val === 'object' ? JSON.stringify(val) : String(val);
+    // Keep BIGINT text exact. MySQL can compare a quoted integer as a double.
+    if (dataType && /\b(?:bigint|int|integer|decimal|newdecimal)\b/i.test(dataType) && /^-?\d+(?:\.\d+)?$/.test(text)) {
+      return text;
+    }
+    // A hex literal is independent of NO_BACKSLASH_ESCAPES.
+    if (/[\\\0]/.test(text)) return `CONVERT(X'${Buffer.from(text).toString('hex')}' USING utf8mb4)`;
+    return `'${text.replace(/'/g, '\'\'')}'`;
+  }
   if (dbType === 'mssql') {
     if (typeof val === 'boolean') return val ? '1' : '0';
     if (typeof val === 'string') return 'N\'' + val.replace(/'/g, '\'\'') + '\'';
@@ -343,14 +359,14 @@ export function buildUpdateSql(
   const setClauses = Object.entries(edit.changes)
     .map(([col, val]) => {
       const colType = edit.columnTypes?.[col];
-      const cast = dbType !== 'mssql' && colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
-      return `${quoteIdentifier(col)} = ${sqlValue(val, colType, dbType)}${cast}`;
+      const cast = dbType !== 'mssql' && dbType !== 'mysql' && colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
+      return `${quoteIdentifier(col, dbType)} = ${sqlValue(val, colType, dbType)}${cast}`;
     })
     .join(', ');
   const whereClauses = pkColumns
-    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(edit.pkValues[pk], edit.pkTypes?.[pk], dbType)}`)
+    .map(pk => `${quoteIdentifier(pk, dbType)} = ${sqlValue(edit.pkValues[pk], edit.pkTypes?.[pk], dbType)}`)
     .join(' AND ');
-  return `UPDATE ${quoteTable(tableName, schema)} SET ${setClauses} WHERE ${whereClauses}`;
+  return `UPDATE ${quoteTable(tableName, schema, dbType)} SET ${setClauses} WHERE ${whereClauses}`;
 }
 
 /** Build DELETE statement from PK values */
@@ -363,9 +379,9 @@ export function buildDeleteSql(
   dbType?: string,
 ): string {
   const whereClauses = pkColumns
-    .map(pk => `${quoteIdentifier(pk)} = ${sqlValue(pkValues[pk], pkTypes?.[pk], dbType)}`)
+    .map(pk => `${quoteIdentifier(pk, dbType)} = ${sqlValue(pkValues[pk], pkTypes?.[pk], dbType)}`)
     .join(' AND ');
-  return `DELETE FROM ${quoteTable(tableName, schema)} WHERE ${whereClauses}`;
+  return `DELETE FROM ${quoteTable(tableName, schema, dbType)} WHERE ${whereClauses}`;
 }
 
 /** Build INSERT with DEFAULT values */
@@ -375,9 +391,10 @@ export function buildInsertDefaultSql(
   columnNames: string[],
   dbType?: string,
 ): string {
-  const table = quoteTable(tableName, schema);
+  const table = quoteTable(tableName, schema, dbType);
+  if (dbType === 'mysql') return `INSERT INTO ${table} () VALUES ()`;
   if (dbType === 'mssql') return `INSERT INTO ${table} DEFAULT VALUES`;
-  const cols = columnNames.map(c => quoteIdentifier(c)).join(', ');
+  const cols = columnNames.map(c => quoteIdentifier(c, dbType)).join(', ');
   const vals = columnNames.map(() => 'DEFAULT').join(', ');
   return `INSERT INTO ${table} (${cols}) VALUES (${vals}) RETURNING *`;
 }
@@ -390,7 +407,7 @@ export function buildInsertRowSql(
   columnTypes: Record<string, string>,
   dbType?: string,
 ): string {
-  const table = quoteTable(tableName, schema);
+  const table = quoteTable(tableName, schema, dbType);
   const colNames = Object.keys(values).filter(col => dbType !== 'mssql' || values[col] !== '__DEFAULT__');
   if (dbType === 'mssql' && colNames.length === 0) return `INSERT INTO ${table} DEFAULT VALUES`;
   const sqlValues = colNames.map(col => {
@@ -398,8 +415,8 @@ export function buildInsertRowSql(
     if (val === '__DEFAULT__') return 'DEFAULT';
     return sqlValue(val, columnTypes[col], dbType);
   });
-  const cols = colNames.map(c => quoteIdentifier(c)).join(', ');
-  const returning = dbType === 'mssql' ? '' : ' RETURNING *';
+  const cols = colNames.map(c => quoteIdentifier(c, dbType)).join(', ');
+  const returning = dbType === 'mssql' || dbType === 'mysql' ? '' : ' RETURNING *';
   return `INSERT INTO ${table} (${cols}) VALUES (${sqlValues.join(', ')})${returning}`;
 }
 

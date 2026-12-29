@@ -191,6 +191,20 @@ export function pickChartQueryType(config: Pick<ChartConfig, 'aggregation'>): 'a
   return (hasFunction || hasBucket) ? 'aggregation' : 'fullData';
 }
 
+const TIME_BUCKET_MYSQL: Record<Exclude<TimeBucketPreset, 'custom'>, string> = {
+  second: '%Y-%m-%d %H:%i:%S',
+  minute: '%Y-%m-%d %H:%i:00',
+  hour: '%Y-%m-%d %H:00:00',
+  day: '%Y-%m-%d',
+  month: '%Y-%m-01',
+  year: '%Y-01-01',
+};
+
+function chartIdentifier(name: string, databaseType?: string): string {
+  const quote = databaseType === 'mysql' ? '`' : '"';
+  return quote + name.replaceAll(quote, quote + quote) + quote;
+}
+
 /**
  * Build a server-side aggregation SQL query.
  * Used when chart needs COUNT/SUM/AVG with GROUP BY + time bucketing — executed on DB, not in frontend.
@@ -208,12 +222,13 @@ export function buildAggregationQuery(
   sourceQuery?: string,
   options?: { asDerivedTable?: boolean },
 ): string {
-  const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
+  const q = (name: string) => chartIdentifier(name, databaseType);
+  const table = schema ? `${q(schema)}.${q(tableName)}` : q(tableName);
   // ClickHouse can resolve an unqualified input name to the SELECT alias.
   const qualifyTimeSource = databaseType === 'clickhouse' && !!timeBucket.timeBucketPreset;
   const source = sourceQuery ? `(\n${sourceQuery}\n)` : table;
-  const from = sourceQuery || qualifyTimeSource ? `${source} AS "chart_source"` : source;
-  const xRef = qualifyTimeSource ? `"chart_source"."${xColumn}"` : `"${xColumn}"`;
+  const from = sourceQuery || qualifyTimeSource ? `${source} AS ${q('chart_source')}` : source;
+  const xRef = qualifyTimeSource ? `"chart_source".${q(xColumn)}` : q(xColumn);
 
   // Build X expression with time bucketing
   let xExpr = xRef;
@@ -224,6 +239,9 @@ export function buildAggregationQuery(
     } else if (databaseType === 'sqlite') {
       const fmt = TIME_BUCKET_SQLITE[timeBucket.timeBucketPreset];
       xExpr = `strftime('${fmt}', ${sqliteTimeInput(xRef)})`;
+    } else if (databaseType === 'mysql') {
+      const fmt = TIME_BUCKET_MYSQL[timeBucket.timeBucketPreset];
+      xExpr = `DATE_FORMAT(${xRef}, '${fmt}')`;
     } else if (databaseType === 'mssql') {
       const part = TIME_BUCKET_MSSQL[timeBucket.timeBucketPreset];
       xExpr = `DATETRUNC(${part}, "${xColumn}")`;
@@ -239,6 +257,9 @@ export function buildAggregationQuery(
       xExpr = `toStartOfInterval(${xRef}, INTERVAL ${interval})`;
     } else if (databaseType === 'sqlite') {
       xExpr = buildSqliteCustomBucket(xRef, timeBucket.timeBucket);
+    } else if (databaseType === 'mysql') {
+      const seconds = parseCustomBucketSeconds(timeBucket.timeBucket);
+      xExpr = `FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(${xRef}) / ${seconds}) * ${seconds})`;
     } else if (databaseType === 'mssql') {
       xExpr = buildMssqlCustomBucket(xColumn, timeBucket.timeBucket);
     } else {
@@ -251,15 +272,15 @@ export function buildAggregationQuery(
   // Aliases preserve original column names so the chart axis mapping stays valid.
   // COUNT produces a single column regardless of how many yColumns are specified
   const yExprs = aggFunction === 'count'
-    ? ['COUNT(*) AS "count"']
+    ? [`COUNT(*) AS ${q('count')}`]
     : yColumns.map(col => {
-      if (aggFunction === 'none') return `"${col}"`;
-      return `${aggFunction.toUpperCase()}("${col}") AS "${col}"`;
+      if (aggFunction === 'none') return q(col);
+      return `${aggFunction.toUpperCase()}(${q(col)}) AS ${q(col)}`;
     });
 
-  const selectParts = [`${xExpr} AS "${xColumn}"`];
+  const selectParts = [`${xExpr} AS ${q(xColumn)}`];
   yExprs.forEach((expr) => selectParts.push(expr));
-  if (groupByColumn) selectParts.push(`"${groupByColumn}"`);
+  if (groupByColumn) selectParts.push(q(groupByColumn));
 
   const topClause = (limit && databaseType === 'mssql') ? `TOP(${limit}) ` : '';
   let sql = `SELECT ${topClause}${selectParts.join(', ')} FROM ${from}`;
@@ -267,7 +288,7 @@ export function buildAggregationQuery(
   // GROUP BY when aggregating
   if (aggFunction !== 'none') {
     const groupParts = [`${xExpr}`];
-    if (groupByColumn) groupParts.push(`"${groupByColumn}"`);
+    if (groupByColumn) groupParts.push(q(groupByColumn));
     sql += ` GROUP BY ${groupParts.join(', ')}`;
   }
 
@@ -289,9 +310,11 @@ export function buildFullDataQuery(
   tableName: string,
   schema: string | undefined,
   columns: string[],
+  databaseType?: string,
 ): string {
-  const table = schema ? `"${schema}"."${tableName}"` : `"${tableName}"`;
-  const cols = columns.length > 0 ? columns.map(c => `"${c}"`).join(', ') : '*';
+  const q = (name: string) => chartIdentifier(name, databaseType);
+  const table = schema ? `${q(schema)}.${q(tableName)}` : q(tableName);
+  const cols = columns.length > 0 ? columns.map(q).join(', ') : '*';
   return `SELECT ${cols} FROM ${table}`;
 }
 

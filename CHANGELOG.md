@@ -9,6 +9,7 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 - Browse Qdrant collections, search vectors and manage points over REST.
 - Browse MongoDB collections and run document queries.
 - Browse Neo4j node labels and run Cypher queries.
+- Browse MySQL and MariaDB databases and run SQL queries.
 
 ### Changed
 - Result and Diff now share the copy menu, formatters and selection borders. Press Escape in a Diff table to clear the selection ([#94](https://github.com/Siyet/viewstor/issues/94)).
