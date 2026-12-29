@@ -14,6 +14,7 @@ import {
 import http from 'node:http';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -146,13 +147,14 @@ async function hostSmoke({ project, env, expectedVersion, pluginId }) {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  function request(method, params) {
+  const requestTimeout = 45_000;
+  function request(method, params, timeout = requestTimeout) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`${method} timed out\n${stderr}`));
-      }, 45_000);
+      }, timeout);
       pending.set(id, { resolve, reject, timer, method });
       send({ id, method, params });
     });
@@ -197,16 +199,22 @@ async function hostSmoke({ project, env, expectedVersion, pluginId }) {
     send({ method: 'initialized', params: {} });
     const thread = await request('thread/start', { cwd: project, ephemeral: true });
     assert.equal(typeof thread.thread?.id, 'string');
-    const status = await request('mcpServerStatus/list', {
-      threadId: thread.thread.id,
-      detail: 'toolsAndAuthOnly',
-    });
-    assert.equal(status.nextCursor, null);
-    const servers = status.data.filter(server => server.name === 'viewstor');
-    assert.equal(servers.length, 1, `Expected one Viewstor server, got ${JSON.stringify(status.data)}`);
-    const [server] = servers;
+    const deadline = performance.now() + requestTimeout;
+    let server;
+    do {
+      const status = await request('mcpServerStatus/list', {
+        threadId: thread.thread.id,
+        detail: 'toolsAndAuthOnly',
+      }, deadline - performance.now());
+      assert.equal(status.nextCursor, null);
+      const servers = status.data.filter(entry => entry.name === 'viewstor');
+      assert.equal(servers.length, 1, `Expected one Viewstor server, got ${JSON.stringify(status.data)}`);
+      server = servers[0];
+      assert.equal(server.toolsError, null, JSON.stringify(server));
+      if (server.runtimeStatus !== 'starting' || deadline - performance.now() <= 100) break;
+      await delay(100);
+    } while (!closeState.closed && performance.now() < deadline);
     assert.equal(server.runtimeStatus, 'connected', JSON.stringify(server));
-    assert.equal(server.toolsError, null, JSON.stringify(server));
     assert.deepEqual(server.tools, {});
     assert.equal(server.serverInfo?.name, 'viewstor');
     assert.equal(server.serverInfo?.version, expectedVersion);
