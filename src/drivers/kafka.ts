@@ -20,8 +20,8 @@ import { SchemaObject, TableInfo } from '../types/schema';
  * Query language is a small command DSL — see parseKafkaCommand:
  *   LIST TOPICS
  *   LIST GROUPS
- *   DESCRIBE <topic>
- *   CONSUME <topic> [N] [from-beginning]
+ *   DESCRIBE <topic> [CONFIG]
+ *   CONSUME <topic> [from-beginning|latest] [LIMIT N]
  *   PRODUCE <topic> <key> <value...>
  *
  * Readonly connections reject PRODUCE.
@@ -128,6 +128,19 @@ export class KafkaDriver implements DatabaseDriver {
             ],
             rows,
             rowCount: rows.length,
+            executionTimeMs: Date.now() - start,
+          };
+        }
+        case 'describe-config': {
+          const settings = await this.topicSettings(cmd.topic);
+          return {
+            columns: [
+              { name: 'partitions', dataType: 'integer' },
+              { name: 'retentionMs', dataType: 'bigint' },
+              { name: 'cleanupPolicy', dataType: 'string' },
+            ],
+            rows: [settings],
+            rowCount: 1,
             executionTimeMs: Date.now() - start,
           };
         }
@@ -238,13 +251,38 @@ export class KafkaDriver implements DatabaseDriver {
     return [cluster];
   }
 
-  async getTableInfo(name: string): Promise<TableInfo> {
+  private async topicSettings(name: string) {
+    const { admin } = this.getConnection();
+    const { ConfigResourceTypes } = await import('kafkajs');
+    const { topics } = await admin.fetchTopicMetadata({ topics: [name] });
+    const topic = topics.find(t => t.name === name);
+    if (!topic) throw new Error(`Topic not found: ${name}`);
+
+    const { resources } = await admin.describeConfigs({
+      resources: [{ type: ConfigResourceTypes.TOPIC, name, configNames: ['retention.ms', 'cleanup.policy'] }],
+      includeSynonyms: false,
+    }).catch(error => {
+      // DESCRIBE_CONFIGS is a separate permission from topic metadata.
+      if (error?.type === 'TOPIC_AUTHORIZATION_FAILED') return { resources: [] };
+      throw error;
+    });
+    const entries = resources.find(r => r.resourceName === name)?.configEntries;
+    const value = (key: string) => entries?.find(c => c.configName === key && !c.isSensitive)?.configValue ?? null;
+    return {
+      partitions: topic.partitions.length,
+      retentionMs: value('retention.ms'),
+      cleanupPolicy: value('cleanup.policy'),
+    };
+  }
+
+  async getTableInfo(name: string, _schema?: string, options?: { columnsOnly?: boolean }): Promise<TableInfo> {
     // For a topic, expose synthetic "columns" that describe the message shape.
     // rowCount is intentionally omitted — a topic has no meaningful row count
     // (computing it would require summing latest-minus-earliest offsets per
     // partition) and returning partition count is misleading.
     return {
       name,
+      kafka: options?.columnsOnly ? undefined : await this.topicSettings(name),
       columns: [
         { name: 'offset', dataType: 'bigint', nullable: false, isPrimaryKey: false },
         { name: 'partition', dataType: 'integer', nullable: false, isPrimaryKey: false },
@@ -389,7 +427,7 @@ const CONSUME_COLUMNS: QueryColumn[] = [
 export type KafkaCommand =
   | { kind: 'list-topics' }
   | { kind: 'list-groups' }
-  | { kind: 'describe'; topic: string }
+  | { kind: 'describe' | 'describe-config'; topic: string }
   | { kind: 'consume'; topic: string; limit: number; fromBeginning: boolean }
   | { kind: 'produce'; topic: string; key: string | null; value: string };
 
@@ -415,6 +453,7 @@ export function parseKafkaCommand(input: string): KafkaCommand | null {
 
   if (verb === 'DESCRIBE' || verb === 'DESC') {
     const topic = tokens[1];
+    if (topic && tokens.length === 3 && tokens[2].toUpperCase() === 'CONFIG') return { kind: 'describe-config', topic };
     if (!topic || tokens.length !== 2) throw new Error('DESCRIBE requires a topic name');
     return { kind: 'describe', topic };
   }
@@ -422,22 +461,23 @@ export function parseKafkaCommand(input: string): KafkaCommand | null {
   if (verb === 'CONSUME') {
     const topic = tokens[1];
     if (!topic) throw new Error('CONSUME requires a topic name');
-    let limit = 100;
-    let fromBeginning = false;
+    let limit: number | undefined;
+    let fromBeginning: boolean | undefined;
     for (let i = 2; i < tokens.length; i++) {
       const tok = tokens[i].toLowerCase();
-      if (tok === 'from-beginning' || tok === 'from_beginning' || tok === 'beginning') {
-        fromBeginning = true;
-      } else if (tok === 'latest') {
-        fromBeginning = false;
-      } else if (/^\d+$/.test(tok)) {
-        limit = Number(tok);
+      if (tok === 'from-beginning' || tok === 'from_beginning' || tok === 'beginning' || tok === 'latest') {
+        if (fromBeginning !== undefined) throw new Error('CONSUME accepts only one starting position');
+        fromBeginning = tok !== 'latest';
+      } else if (tok === 'limit' || /^\d+$/.test(tok)) {
+        if (limit !== undefined) throw new Error('CONSUME accepts only one message limit');
+        const count = tok === 'limit' ? tokens[++i] : tok;
+        limit = /^\d+$/.test(count) ? Number(count) : NaN;
         if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('CONSUME requires a positive message limit');
       } else {
         throw new Error(`Unknown CONSUME option: ${tokens[i]}`);
       }
     }
-    return { kind: 'consume', topic, limit, fromBeginning };
+    return { kind: 'consume', topic, limit: limit ?? 100, fromBeginning: fromBeginning ?? false };
   }
 
   if (verb === 'PRODUCE') {

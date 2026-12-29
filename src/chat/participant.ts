@@ -68,7 +68,7 @@ export function registerChatParticipant(
         return;
       }
       try {
-        const info = await driver.getTableInfo(tableName);
+        const info = await driver.getTableInfo(tableName, undefined, { columnsOnly: true });
         if (!permitted()) return;
         let md = `### ${tableName}\n\n`;
         md += '| Column | Type | Nullable | PK | Default |\n|---|---|---|---|---|\n';

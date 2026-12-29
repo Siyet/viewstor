@@ -228,7 +228,11 @@ Enter bootstrap brokers as a comma-separated list of hostnames or IPv4 addresses
 
 Expand the Kafka connection to browse topics, partitions, and consumer groups. Opening a topic shows a read-only snapshot of recent retained offsets from its partitions, capped at 1,000 messages. Offset gaps can yield fewer messages. JSON messages can be opened in a separate editor. Non-UTF-8 keys and values display as Base64.
 
-Use `LIST TOPICS`, `LIST GROUPS`, `DESCRIBE <topic>`, `CONSUME <topic> [N] [from-beginning]`, and `PRODUCE <topic> [key] <value>` in a query tab or through MCP. `CONSUME` defaults to listening for new messages. Use `from-beginning` to sample retained history. Quote text with spaces or pass a JSON object or array as one value. Publish to an existing topic. The usual agent write approval applies to `PRODUCE`.
+In a query tab or through MCP, use `LIST TOPICS`, `LIST GROUPS` or `DESCRIBE <topic>` to inspect the cluster. `DESCRIBE <topic> CONFIG` shows the partition count, retention in milliseconds and cleanup policy. The same settings appear under `kafka` in MCP table information. Without permission to describe topic configurations, retention and cleanup policy appear as `null`.
+
+`CONSUME orders FROM-BEGINNING LIMIT 10` samples up to ten retained messages. Use `LATEST` or omit the starting position to listen for new messages. The positional form `CONSUME orders 10 from-beginning` also works.
+
+Use `PRODUCE <topic> [key] <value>` to publish to an existing topic. Quote text with spaces or pass a JSON object or array as one value. The usual agent write approval applies to `PRODUCE`.
 
 ### AI Agent Integration (MCP)
 

@@ -49,7 +49,23 @@ describe('parseKafkaCommand', () => {
     });
   });
 
-  it('rejects unknown CONSUME options', () => {
+  it('accepts explicit LIMIT with either starting position', () => {
+    expect(parseKafkaCommand('CONSUME orders FROM-BEGINNING LIMIT 5;')).toEqual({
+      kind: 'consume', topic: 'orders', limit: 5, fromBeginning: true,
+    });
+    expect(parseKafkaCommand('consume orders latest limit 2')).toEqual({
+      kind: 'consume', topic: 'orders', limit: 2, fromBeginning: false,
+    });
+  });
+
+  it.each(['LIMIT', 'LIMIT 0', 'LIMIT -1', 'LIMIT 1.1', 'LIMIT 1e2', 'LIMIT 9007199254740992', '1 LIMIT 2', 'LIMIT 5 6'])(
+    'rejects invalid limits in CONSUME orders %s', suffix => {
+      expect(() => parseKafkaCommand(`CONSUME orders ${suffix}`)).toThrow(/limit/);
+    },
+  );
+
+  it('rejects conflicting and unknown CONSUME options', () => {
+    expect(() => parseKafkaCommand('CONSUME orders latest from-beginning LIMIT 1')).toThrow(/starting position/);
     expect(() => parseKafkaCommand('CONSUME orders wat')).toThrow(/Unknown CONSUME option/);
   });
 
