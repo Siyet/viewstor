@@ -17,6 +17,19 @@ jobs:
         with:
           node-version: 22.14.0
           cache: npm
+      - run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repo, RUNNER_TEMP } = process.env
+          const version = require('./package.json').version
+          const sections = fs.readFileSync('CHANGELOG.md', 'utf8').split(/^## \[(\d+\.\d+\.\d+)\].*$/m)
+          const [, current, notes, previous] = sections
+          if (tag !== 'v' + version || current !== version || !notes?.trim() || !previous) {
+            throw new Error('Check the release tag, package version and changelog')
+          }
+          const compare = `https://github.com/${repo}/compare/v${previous}...${tag}`
+          fs.writeFileSync(`${RUNNER_TEMP}/release.md`, `${notes.trim()}\n\n[Full changelog](${compare})\n`)
+          NODE
       - run: npm ci
       - run: npm run build
       - run: npm test
@@ -52,4 +65,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: '*.vsix'
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release.md
