@@ -1,6 +1,11 @@
 import { ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo } from '../types/schema';
 import { quoteTable } from '../utils/queryHelpers';
-import { DiffOptions, DiffSource, MatchedRow, RowDiffResult, SchemaDiffResult, ColumnDiffInfo, ColumnCompare, ObjectDiffItem, ObjectsDiffResult, StatsDiffItem, StatsDiffResult, StatsDiffSummary } from './diffTypes';
+import {
+  DiffOptions, DiffSource, MatchedRow, RowDiffResult, SchemaDiffResult, ColumnDiffInfo, ColumnCompare,
+  ObjectDiffItem, ObjectsDiffResult, StatsDiffItem, StatsDiffResult, StatsDiffSummary,
+  NWayDiffOptions, NWayMatchedRow, NWayRowDiffResult, NWayColumnCompare,
+  NWaySchemaDiffResult, NWayStatsDiffItem, NWayStatsDiffResult,
+} from './diffTypes';
 
 /**
  * Generate the default diff query for a given table.
@@ -95,6 +100,18 @@ function canonicalBooleanCell(
 function canonicalNumericCell(value: unknown): string | undefined {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint') return undefined;
   if (typeof value === 'number' && !Number.isFinite(value)) return undefined;
+
+  // Normalize integer keys without parsing a decimal string for every row.
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    if (value === 0) return '0';
+    let digits = value;
+    let exponent = 0;
+    while (digits % 10 === 0) {
+      digits /= 10;
+      exponent++;
+    }
+    return digits + 'e' + exponent;
+  }
 
   const text = String(value).trim();
   const match = text.match(/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/);
@@ -803,4 +820,218 @@ export function exportDiffAsJson(result: RowDiffResult): string {
     added: result.rightOnly,
     removed: result.leftOnly,
   }, null, 2);
+}
+
+function checkSourceCount(count: number) {
+  if (count < 2 || count > 5) throw new RangeError('Expected 2 to 5 sources');
+}
+
+export function computeNWayRowDiff(sources: DiffSource[], options: NWayDiffOptions): NWayRowDiffResult {
+  const n = sources.length;
+  checkSourceCount(n);
+  const { keyColumns, rowLimit, referenceIndex = 0, compareColumns } = options;
+  if (!Number.isInteger(referenceIndex) || referenceIndex < 0 || referenceIndex >= n) {
+    throw new RangeError(`referenceIndex ${referenceIndex} out of bounds`);
+  }
+
+  if (!Number.isSafeInteger(rowLimit) || rowLimit < 0) throw new RangeError('Invalid rowLimit');
+  if (!keyColumns.length) throw new Error('Select at least one key column');
+
+  // Keep two-table projection, ordering and duplicate-key handling identical to the panel.
+  if (n === 2) {
+    const { allColumns, matched, leftOnly, rightOnly, truncated, summary } = computeRowDiff(sources[0], sources[1], options);
+    return {
+      sourceCount: n, allColumns, truncated,
+      matched: matched.map(({ key, left, right, changedColumns }) => ({ key, values: [left, right], changedColumns })),
+      sourceOnly: [leftOnly, rightOnly],
+      summary: referenceIndex === 0 ? summary : { ...summary, added: summary.removed, removed: summary.added },
+    };
+  }
+
+  if (options.columnMappings) throw new Error('Left/right mappings require exactly two sources');
+  const types = sources.map(source => new Map(source.columns.map(c => [c.name, c.dataType])));
+  const available = new Set(sources.flatMap(source => source.columns.map(c => c.name)));
+  const allColumns = compareColumns
+    ? [...new Set([...keyColumns, ...compareColumns])].filter(col => available.has(col))
+    : [...available];
+  const nonKeys = allColumns.filter(col => !keyColumns.includes(col));
+  const reference = types[referenceIndex];
+  type Row = Record<string, unknown>;
+  // Plain database rows can be read directly unless a column shadows Object.prototype.
+  let checkOwn = nonKeys.some(col => col in Object.prototype);
+  function project(row: Row): Row {
+    if (compareColumns) {
+      return Object.fromEntries(allColumns.map(col => [col, Object.hasOwn(row, col) ? row[col] : undefined]));
+    }
+    if (!checkOwn) {
+      const proto = Object.getPrototypeOf(row);
+      checkOwn = proto !== null && proto !== Object.prototype;
+    }
+    return row;
+  }
+  // A text key in a third table must not disable numeric matching between
+  // the reference and a numeric peer. Encode tuples so NULL and embedded
+  // separators remain distinct from ordinary text.
+  const numeric = types.map((type, i) => keyColumns.map(col => {
+    if (!type.has(col)) throw new Error(`Missing key column in source ${i + 1}`);
+    return isNumericColumnType(reference.get(col)) && isNumericColumnType(type.get(col));
+  }));
+  type Key = string | number | null;
+  function keyPart(row: Row, i: number, col: string, k: number): Key {
+    const value = row[col];
+    if (value === undefined || !Object.hasOwn(row, col)) throw new Error(`Missing key value in source ${i + 1}`);
+    if (value === null) return null;
+    if (!numeric[i][k]) return stringifyCell(value);
+    if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+    const canonical = canonicalNumericCell(value);
+    if (canonical === undefined) return stringifyCell(value);
+    // Use integer map keys only if conversion preserves the exact decimal.
+    const integer = Number(canonical);
+    return Number.isSafeInteger(integer) && canonicalNumericCell(integer) === canonical ? integer : canonical;
+  }
+  function keyOf(row: Row, i: number) {
+    if (keyColumns.length === 1) return keyPart(row, i, keyColumns[0], 0);
+    return JSON.stringify(keyColumns.map((col, k) => keyPart(row, i, col, k)));
+  }
+
+  const refRows = new Map<Key, NWayMatchedRow['values']>();
+  const sourceOnly: Row[][] = sources.map(() => []);
+  const refSource = sources[referenceIndex];
+  for (let r = 0; r < refSource.rows.length && r < rowLimit; r++) {
+    const row = refSource.rows[r];
+    const key = keyOf(row, referenceIndex);
+    if (refRows.has(key)) throw new Error(`Duplicate key in source ${referenceIndex + 1}. Choose a unique key.`);
+    const values: NWayMatchedRow['values'] = Array(n).fill(null);
+    values[referenceIndex] = project(row);
+    refRows.set(key, values);
+  }
+
+  const addedKeys = new Set<Key>();
+  const mixed = numeric.some(flags => flags.some((v, k) => v !== numeric[referenceIndex][k]));
+  sources.forEach((source, i) => {
+    if (i === referenceIndex) return;
+    let lookup = refRows;
+    if (numeric[i].some((v, k) => v !== numeric[referenceIndex][k])) {
+      lookup = new Map();
+      for (const values of refRows.values()) lookup.set(keyOf(values[referenceIndex]!, i), values);
+    }
+    const additions = new Set<Key>();
+    for (let r = 0; r < source.rows.length && r < rowLimit; r++) {
+      const row = source.rows[r];
+      const key = keyOf(row, i);
+      const values = lookup.get(key);
+      if (values ? values[i] : additions.has(key)) throw new Error(`Duplicate key in source ${i + 1}. Choose a unique key.`);
+      if (values) values[i] = project(row);
+      else {
+        sourceOnly[i].push(project(row));
+        additions.add(key);
+        // Without a reference row, keep numeric and literal keys in separate groups.
+        addedKeys.add(mixed ? JSON.stringify(keyColumns.map((col, k) =>
+          row[col] === null ? null : [numeric[i][k], keyPart(row, i, col, k)])) : key);
+      }
+    }
+  });
+
+  const matched: NWayMatchedRow[] = [];
+  let unchanged = 0;
+  for (const [key, values] of refRows) {
+    const ref = values[referenceIndex]!;
+    if (values.indexOf(null) !== -1 && values.every((v, i) => !v || i === referenceIndex)) {
+      sourceOnly[referenceIndex].push(ref);
+      continue;
+    }
+    const changedColumns: string[] = [];
+    for (let j = 0; j < nonKeys.length; j++) {
+      const col = nonKeys[j];
+      const left = !checkOwn || Object.hasOwn(ref, col) ? ref[col] : undefined;
+      for (let i = 0; i < n; i++) {
+        const peer = values[i];
+        if (i === referenceIndex || !peer) continue;
+        const right = !checkOwn || Object.hasOwn(peer, col) ? peer[col] : undefined;
+        if (left === right || (left == null && right == null)) continue;
+        if (left == null || right == null || !cellsEqual(left, right, reference.get(col), types[i].get(col))) {
+          changedColumns.push(col);
+          break;
+        }
+      }
+    }
+    const label = key === null ? '\0' : typeof key === 'string' && key.startsWith('\0') ? '\0' + key : String(key);
+    matched.push({ key: label, values, changedColumns });
+    if (!changedColumns.length && !values.includes(null)) unchanged++;
+  }
+
+  const summary = {
+    total: refRows.size + addedKeys.size, unchanged, changed: matched.length - unchanged,
+    added: addedKeys.size, removed: sourceOnly[referenceIndex].length,
+  };
+  return {
+    sourceCount: n, allColumns, matched, sourceOnly, summary,
+    truncated: sources.some(source => source.rows.length > rowLimit),
+  };
+}
+
+export function computeNWaySchemaDiff(columnSets: ColumnInfo[][]): NWaySchemaDiffResult {
+  checkSourceCount(columnSets.length);
+  const maps = columnSets.map(cols => new Map(cols.map(col => [col.name, col])));
+  const names = new Set(columnSets.flatMap(cols => cols.map(col => col.name)));
+  const columns: NWayColumnCompare[] = [];
+  for (const name of names) {
+    const entries = maps.map(map => map.get(name));
+    const first = entries[0];
+    const hasDifferences = entries.some(entry => !entry || !first ||
+      entry.dataType !== first.dataType || entry.nullable !== first.nullable ||
+      !!entry.isPrimaryKey !== !!first.isPrimaryKey || (entry.comment || '') !== (first.comment || ''));
+    columns.push({
+      name, hasDifferences,
+      present: entries.map(Boolean),
+      types: entries.map(c => c?.dataType ?? ''),
+      nullables: entries.map(c => c?.nullable ?? false),
+      isPKs: entries.map(c => !!c?.isPrimaryKey),
+      comments: entries.map(c => c?.comment),
+    });
+  }
+  return { sourceCount: maps.length, columns };
+}
+
+export function computeNWayStatsDiff(
+  statSets: (TableStatistic[] | undefined)[],
+  options?: Parameters<typeof computeStatsDiff>[2],
+): NWayStatsDiffResult {
+  checkSourceCount(statSets.length);
+  const maps = statSets.map(uniqueStats);
+  const keys = new Set(maps.flatMap(map => [...map.keys()]));
+  const metrics = options?.comparableMetrics ?? DEFAULT_CROSS_TYPE_METRICS;
+  const items: NWayStatsDiffItem[] = [];
+  const hiddenCounts = maps.map(() => 0);
+  for (const key of keys) {
+    const entries = maps.map(map => map.get(key));
+    const first = entries.find(entry => entry !== undefined)!;
+    const metric = options?.crossType ? metrics.get(key) : first;
+    if (!metric || entries.some(entry => entry ? entry.unit !== metric.unit : options?.crossType)) {
+      entries.forEach((entry, i) => { if (entry) hiddenCounts[i]++; });
+      continue;
+    }
+    items.push({
+      key, label: metric.label, unit: metric.unit,
+      badWhen: !options?.crossType && entries.every(e => !e || e.badWhen === first.badWhen) ? first.badWhen : undefined,
+      values: entries.map(e => e?.value ?? null),
+      present: entries.map(Boolean),
+      hasDifferences: entries.some(e => !e || (e.value === null) !== (first.value === null)
+        || String(e.value) !== String(first.value)),
+    });
+  }
+  return { sourceCount: maps.length, items, hiddenCounts };
+}
+
+export function nwayToLegacyRowDiff(nway: NWayRowDiffResult): RowDiffResult {
+  if (nway.sourceCount !== 2) throw new Error('nwayToLegacyRowDiff requires exactly 2 sources');
+  const [leftOnly, rightOnly] = nway.sourceOnly;
+  return {
+    allColumns: nway.allColumns,
+    matched: nway.matched.map(({ key, values, changedColumns }) => ({
+      key, left: values[0]!, right: values[1]!, changedColumns,
+    })),
+    leftOnly, rightOnly, truncated: nway.truncated,
+    summary: { ...nway.summary, added: rightOnly.length, removed: leftOnly.length },
+  };
 }

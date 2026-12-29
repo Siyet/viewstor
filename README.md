@@ -320,6 +320,8 @@ The SQL Server E2E suite uses a disposable local SQL Server 2022 instance. Set `
 
 ## Development
 
+The functions `computeNWayRowDiff`, `computeNWaySchemaDiff` and `computeNWayStatsDiff` in `src/diff/diffEngine.ts` accept two to five sources. The Data Diff panel still compares two tables. For three or more tables, choose a unique shared key and set `referenceIndex` to select the reference table (default 0). For mixed database types, pass `{ crossType: true }` to compare only metrics with compatible definitions and units across all sources.
+
 ### Prerequisites
 
 - Node.js ^22.14.0 or >=23.6.0 (N-API 10)

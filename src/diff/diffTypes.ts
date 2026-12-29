@@ -137,3 +137,64 @@ export interface StatsDiffResult {
   items: StatsDiffItem[];
   summary: StatsDiffSummary;
 }
+
+// --- N-way (multi-source) diff types ---
+
+export interface NWayDiffOptions extends DiffOptions {
+  /** Index of the reference source (default 0). All other sources are compared against it. */
+  referenceIndex?: number;
+}
+
+export interface NWayMatchedRow {
+  key: string;
+  /** One entry per source. null when the source does not contain this key. */
+  values: (Record<string, unknown> | null)[];
+  /** Columns that differ from the reference in at least one other source. */
+  changedColumns: string[];
+}
+
+export interface NWayRowDiffResult {
+  sourceCount: number;
+  allColumns: string[];
+  matched: NWayMatchedRow[];
+  /** Unmatched reference rows, or rows from each other source absent from the reference. */
+  sourceOnly: Record<string, unknown>[][];
+  truncated: boolean;
+  /** For three or more sources, added counts distinct keys absent from the reference. Numeric and text additions are distinct when the reference key is numeric. Partial matches count as changed. */
+  summary: RowDiffResult['summary'];
+}
+
+export interface NWayColumnCompare {
+  name: string;
+  /** Data type per source (empty string when column is absent). */
+  types: string[];
+  nullables: boolean[];
+  isPKs: boolean[];
+  comments: (string | undefined)[];
+  /** Whether each source contains this column. */
+  present: boolean[];
+  hasDifferences: boolean;
+}
+
+export interface NWaySchemaDiffResult {
+  sourceCount: number;
+  columns: NWayColumnCompare[];
+}
+
+export interface NWayStatsDiffItem {
+  key: string;
+  label: string;
+  unit?: 'bytes' | 'count' | 'percent' | 'date' | 'text';
+  badWhen?: 'higher' | 'lower';
+  /** One value per source, null when the source does not report this metric. */
+  values: (number | string | null)[];
+  /** Whether each source contains this key. */
+  present: boolean[];
+  hasDifferences: boolean;
+}
+
+export interface NWayStatsDiffResult {
+  sourceCount: number;
+  items: NWayStatsDiffItem[];
+  hiddenCounts: number[];
+}
