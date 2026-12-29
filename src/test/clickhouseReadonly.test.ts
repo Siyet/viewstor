@@ -6,6 +6,7 @@ const { createClientMock, client } = vi.hoisted(() => {
       json: async () => ({ meta: [], data: [], rows: 0 }),
     })),
     command: vi.fn(async () => {}),
+    ping: vi.fn(),
     close: vi.fn(async () => {}),
   };
   return { createClientMock: vi.fn(() => client), client };
@@ -27,6 +28,13 @@ describe('ClickHouseDriver native readonly mode', () => {
     });
     return driver;
   }
+
+  it('reports the transport error returned by a failed ping', async () => {
+    const driver = await connect(true);
+    const error = new Error('connect ECONNREFUSED');
+    client.ping.mockResolvedValueOnce({ success: false, error });
+    await expect(driver.ping()).rejects.toBe(error);
+  });
 
   it('applies readonly=1 to queries', async () => {
     const driver = await connect(true);

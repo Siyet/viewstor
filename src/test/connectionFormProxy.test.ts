@@ -111,3 +111,29 @@ describe('ConnectionFormPanel.handleSave', () => {
     expect(update).toHaveBeenCalledWith(expect.objectContaining({ id: existing.id, agentCreated: true }));
   });
 });
+
+describe('ConnectionFormPanel.handleTest', () => {
+  it.each([
+    [new AggregateError([Object.assign(new Error(), { code: 'ECONNREFUSED' })]), 'Connection refused'],
+    [new Error('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND example.invalid') }), 'Host not found'],
+    [Object.assign(new Error('password authentication failed for user'), { code: '28P01' }), 'Authentication failed'],
+    [new Error('SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a string'), 'Authentication failed'],
+    [Object.assign(new Error('database "WRONGPASS" does not exist'), { code: '3D000' }), 'Database not found'],
+    [new Error('timeout expired'), 'timed out'],
+    [new Error('Timeout error.'), 'timed out'],
+    [new Error('Missing database adapter: postgresql'), 'Install'],
+    [Object.assign(new Error(), { code: 'SQLITE_CANTOPEN' }), 'file path'],
+    [new Error('The server does not support SSL connections'), 'TLS'],
+    [new Error('postgres://alice:secret@example.invalid/db'), 'driver settings'],
+  ] as const)('describes failure %# without forwarding raw driver messages', async (error, hint) => {
+    const postMessage = vi.fn();
+    const form = new ConnectionFormPanel({} as never, { testConnection: vi.fn().mockRejectedValue(error) } as never);
+    form['panel'] = { webview: { postMessage } } as never;
+    await form['handleTest']({ ...baseData, password: 'secret' }, 17);
+
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'testResult', testId: 17, status: 'failure', message: expect.stringContaining(hint),
+    });
+    expect(postMessage.mock.calls[0][0].message).not.toMatch(/secret|example\.invalid/);
+  });
+});
