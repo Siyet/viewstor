@@ -1,7 +1,7 @@
 import type { Client, QueryArrayResult } from 'pg';
 import { requireAdapter } from '../adapters/adapterManager';
 import { DatabaseDriver } from '../types/driver';
-import { ConnectionConfig } from '../types/connection';
+import { ConnectionConfig, DEFAULT_PORTS } from '../types/connection';
 import { QueryResult, QueryColumn, SortColumn, MAX_RESULT_ROWS } from '../types/query';
 import { CompletionItem } from '../types/driver';
 import { SchemaObject, TableInfo, ColumnInfo, TableObjects, TableStatistic, IndexInfo, ConstraintInfo, TriggerInfo, SequenceInfo, ForeignKeyInfo, DatabaseStatistics, DatabaseStatsOptions, TopTableEntry } from '../types/schema';
@@ -25,22 +25,22 @@ export class PostgresDriver implements DatabaseDriver {
   private tunnel: TunnelInfo | undefined;
 
   async connect(config: ConnectionConfig): Promise<void> {
-    if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
+    let port = Number(config.port ?? DEFAULT_PORTS.postgresql);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RangeError('Port must be an integer from 1 to 65535.');
     }
     const { Client, types } = requireAdapter('postgresql');
     types.setTypeParser(20, (value: string) => value);
     types.setTypeParser(1700, (value: string) => value);
     let host = config.host;
-    let port = config.port;
     let stream: unknown;
 
     if (config.proxy?.type === 'ssh') {
-      this.tunnel = await createSSHTunnel(config.proxy, config.host, config.port);
+      this.tunnel = await createSSHTunnel(config.proxy, config.host, port);
       host = this.tunnel.localHost;
       port = this.tunnel.localPort;
     } else if (config.proxy?.type === 'socks5') {
-      stream = await createSocks5Connection(config.proxy, config.host, config.port);
+      stream = await createSocks5Connection(config.proxy, config.host, port);
     }
 
     this.client = new Client({

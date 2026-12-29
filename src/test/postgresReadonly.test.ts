@@ -21,6 +21,14 @@ describe('PostgresDriver connections', () => {
     vi.clearAllMocks();
   });
 
+  it('uses the default port when a project file omits it', async () => {
+    const driver = new PostgresDriver();
+    const config = JSON.parse('{"id":"pg","name":"Test","type":"postgresql","host":"localhost"}');
+    await driver.connect(config);
+    expect(clientConstructor).toHaveBeenCalledWith(expect.objectContaining({ port: 5432 }));
+    await driver.disconnect();
+  });
+
   it.each([0, 1.5, 65536])('rejects port %s before starting the client timeout', async port => {
     await expect(new PostgresDriver().connect({
       id: 'pg', name: 'Test', type: 'postgresql', host: 'localhost', port,
