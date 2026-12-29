@@ -350,6 +350,8 @@ export function classifyAgentQuery(type: ConnectionConfig['type'], query: string
     }
     return { kind: 'unknown' };
   }
+  // Cypher cannot be classified by the SQL scanner. Agent execution requires approval.
+  if (type === 'neo4j') return { kind: 'unknown' };
   if (type === 'kafka') {
     try {
       const command = parseKafkaCommand(query);

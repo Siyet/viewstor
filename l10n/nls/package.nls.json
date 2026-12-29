@@ -1,5 +1,5 @@
 {
-  "extension.description": "Database management for VS Code. Browse schemas, run queries and inspect data across PostgreSQL, Redis, ClickHouse, SQLite, Kafka, SQL Server, Qdrant and MongoDB.",
+  "extension.description": "Database management for VS Code. Browse schemas, run queries and inspect data across PostgreSQL, Redis, ClickHouse, SQLite, Kafka, SQL Server, Qdrant, MongoDB and Neo4j.",
   "view.connections.name": "Connections",
   "view.queryHistory.name": "Query History",
   "command.addConnection": "Add Connection",

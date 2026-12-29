@@ -60,6 +60,7 @@ const DATABASE_TYPE_LABELS: Record<DatabaseType, string> = {
   mssql: 'SQL Server',
   qdrant: 'Qdrant',
   mongodb: 'MongoDB',
+  neo4j: 'Neo4j',
   redis: 'Redis',
 };
 

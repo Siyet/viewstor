@@ -179,7 +179,8 @@ export class ConnectionFormPanel {
       password: data.password || undefined,
       database: kafka ? undefined : data.database || undefined,
       databases: !kafka && data.databases ? data.databases.split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
-      options: data.type === 'mongodb' ? { authSource: data.mongoAuthDb || 'admin', replicaSet: data.mongoReplicaSet } : kafka ? { saslMechanism: mechanism } : undefined,
+      options: data.type === 'mongodb' ? { authSource: data.mongoAuthDb || 'admin', replicaSet: data.mongoReplicaSet }
+        : data.type === 'neo4j' ? { protocol: data.neoProtocol, authType: data.neoAuth } : kafka ? { saslMechanism: mechanism } : undefined,
       ssl: data.ssl === 'true',
       color: data.color || undefined,
       readonly: data.readonly === 'true' ? true : undefined,
@@ -273,6 +274,7 @@ export class ConnectionFormPanel {
         <vscode-option value="kafka"${c?.type === 'kafka' ? ' selected' : ''}>Apache Kafka</vscode-option>
         <vscode-option value="qdrant"${c?.type === 'qdrant' ? ' selected' : ''}>Qdrant</vscode-option>
         <vscode-option value="mongodb"${c?.type === 'mongodb' ? ' selected' : ''}>MongoDB</vscode-option>
+        <vscode-option value="neo4j"${c?.type === 'neo4j' ? ' selected' : ''}>Neo4j</vscode-option>
         <vscode-option value="mssql"${c?.type === 'mssql' ? ' selected' : ''}>SQL Server</vscode-option>
       </vscode-single-select>
     </div>
@@ -344,6 +346,20 @@ export class ConnectionFormPanel {
       <div class="field-hint">
         Database used to authenticate credentials (default: <code>admin</code>).
       </div>
+    </div>
+
+    <div id="neoSettings" class="form-group hidden">
+      <label for="neoProtocol">Protocol</label>
+      <vscode-single-select id="neoProtocol">
+        <vscode-option value="bolt">Bolt</vscode-option>
+        <vscode-option value="neo4j"${c?.options?.protocol === 'neo4j' ? ' selected' : ''}>Neo4j (routing)</vscode-option>
+      </vscode-single-select>
+      <label for="neoAuth">Authentication</label>
+      <vscode-single-select id="neoAuth">
+        <vscode-option value="basic">Basic</vscode-option>
+        <vscode-option value="bearer"${c?.options?.authType === 'bearer' ? ' selected' : ''}>Bearer token in Password</vscode-option>
+        <vscode-option value="kerberos"${c?.options?.authType === 'kerberos' ? ' selected' : ''}>Kerberos ticket in Password</vscode-option>
+      </vscode-single-select>
     </div>
 
     <div id="redisDbField" class="form-group hidden">

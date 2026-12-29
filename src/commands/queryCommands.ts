@@ -1,3 +1,4 @@
+import { Neo4jDriver } from '../drivers/neo4j';
 import * as vscode from 'vscode';
 import { CommandContext, clearQueryDecorations, showQueryResult, logQueryToOutput, logAndShowError, generateId, incrementQueryResultCounter, getOutputChannel, getRequiredDriver, wrapError } from './shared';
 import { enhanceColumnError, getStatementAtOffset, firstSqlTokenOffset, parseTablesFromQuery, splitStatements } from '../utils/queryHelpers';
@@ -93,7 +94,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
       : editor.document.getText();
 
     const editorType = connectionManager.get(connectionId)?.config.type;
-    const isCommand = editorType === 'kafka' || editorType === 'qdrant' || editorType === 'mongodb';
+    const isCommand = editorType === 'kafka' || editorType === 'qdrant' || editorType === 'mongodb' || editorType === 'neo4j';
     let query: string;
     let queryStartLine = 0;
     if (agentRun) {
@@ -146,7 +147,7 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
     {
       const trimmed = type === 'kafka' ? query.trim() : query.trim().replace(/;+\s*$/, '');
       const upper = trimmed.toUpperCase();
-      if (type !== 'qdrant' && type !== 'mongodb' && type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
+      if (!isCommand && type !== 'mssql' && upper.startsWith('SELECT') && !upper.includes('LIMIT')) {
         const autoLimit = Math.max(
           vscode.workspace.getConfiguration('viewstor').get<number>('defaultPageSize', 100),
           1000,
@@ -274,6 +275,9 @@ export function registerQueryCommands(context: vscode.ExtensionContext, ctx: Com
             if (connectionManager.isConnectionReadonly(connectionId)) {
               throw new Error(readonlyError);
             }
+          }
+          if (driver instanceof Neo4jDriver && connectionManager.isConnectionReadonly(connectionId)) {
+            return driver.execute(finalQuery, true);
           }
           return driver.execute(finalQuery);
         },

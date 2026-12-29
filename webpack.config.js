@@ -34,6 +34,7 @@ module.exports = (_env, argv) => {
       'better-sqlite3': 'commonjs better-sqlite3',
       mssql: 'commonjs mssql',
       'mongodb': 'commonjs mongodb',
+      'neo4j-driver': 'commonjs neo4j-driver',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
@@ -70,6 +71,7 @@ module.exports = (_env, argv) => {
       'better-sqlite3': 'commonjs better-sqlite3',
       mssql: 'commonjs mssql',
       'mongodb': 'commonjs mongodb',
+      'neo4j-driver': 'commonjs neo4j-driver',
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),

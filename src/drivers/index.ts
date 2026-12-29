@@ -8,6 +8,7 @@ import { KafkaDriver } from './kafka';
 import { MssqlDriver } from './mssql';
 import { QdrantDriver } from './qdrant';
 import { MongoDriver } from './mongodb';
+import { Neo4jDriver } from './neo4j';
 
 export function createDriver(type: DatabaseType): DatabaseDriver {
   switch (type) {
@@ -27,6 +28,8 @@ export function createDriver(type: DatabaseType): DatabaseDriver {
       return new QdrantDriver();
     case 'mongodb':
       return new MongoDriver();
+    case 'neo4j':
+      return new Neo4jDriver();
     default:
       throw new Error(`Unsupported database type: ${type}`);
   }

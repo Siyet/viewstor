@@ -149,6 +149,9 @@ export async function handleAddConnection(store: ConnectionStore, args: unknown)
     if (mode === 'restricted' && input.type === 'mongodb') {
       throw new Error('Adding MongoDB connections requires unrestricted mode.');
     }
+    if (mode === 'restricted' && input.type === 'neo4j') {
+      throw new Error('Adding Neo4j connections requires unrestricted mode.');
+    }
     if (mode === 'restricted' && input.type === 'mssql') {
       throw new Error('Adding SQL Server connections requires unrestricted mode.');
     }
