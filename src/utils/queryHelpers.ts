@@ -287,6 +287,14 @@ const NUMERIC_TYPES = new Set([
 
 const JSON_TYPES = new Set(['json', 'jsonb']);
 
+// SQLite gives JSON columns numeric affinity. Reject overflow and nonzero
+// underflow for standalone numbers, leaving numbers inside documents untouched.
+export function isUnsafeSqliteJsonNumber(value: unknown): boolean {
+  if (typeof value !== 'string' && typeof value !== 'number') return false;
+  const n = Number(value);
+  return Math.abs(n) > Number.MAX_SAFE_INTEGER || (n === 0 && /[1-9]/.test(String(value).split(/[eE]/)[0]));
+}
+
 /** Convert a JS array to PostgreSQL array literal: {1,2,"has spaces"} */
 function pgArrayLiteral(arr: unknown[]): string {
   const inner = arr.map(v => {

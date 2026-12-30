@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { isUnsafeSqliteJsonNumber } from '../utils/queryHelpers';
 import { QueryFileManager } from './queryFileManager';
 
 export interface JsonFileContext {
@@ -113,9 +114,7 @@ export class TempFileManager {
         vscode.window.showErrorMessage('Invalid JSON');
         return;
       }
-      // A standalone number in a SQLite JSON column is subject to numeric affinity.
-      if (jsonCtx.preserveText && typeof parsed === 'number' &&
-          (Math.abs(parsed) > Number.MAX_SAFE_INTEGER || (parsed === 0 && /[1-9]/.test(content.split(/[eE]/)[0])))) {
+      if (jsonCtx.preserveText && typeof parsed === 'number' && isUnsafeSqliteJsonNumber(content)) {
         vscode.window.showErrorMessage(vscode.l10n.t('This number is outside the supported range for a SQLite JSON cell.'));
         return;
       }
