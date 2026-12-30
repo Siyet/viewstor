@@ -27,6 +27,18 @@ interface MssqlColumn {
   identity_increment: number | string | null;
 }
 
+interface MssqlConstraint {
+  constraint_name: string;
+  type_desc: string;
+  columns: string | null;
+  ref_schema: string | null;
+  ref_table: string | null;
+  ref_columns: string | null;
+  on_delete: string | null;
+  on_update: string | null;
+  check_expr: string | null;
+}
+
 const primaryKeyJoin = `LEFT JOIN (
   SELECT ic.object_id, ic.column_id, ic.key_ordinal
   FROM sys.index_columns ic
@@ -119,7 +131,7 @@ export class MssqlDriver implements DatabaseDriver {
     const request = this.pool!.request();
     if (cancelable) this.currentRequest = request;
     try {
-      const result = await request.query(query);
+      const result = await request.query<Record<string, unknown>>(query);
       const executionTimeMs = Date.now() - start;
 
       if (!result.recordset) {
@@ -134,14 +146,14 @@ export class MssqlDriver implements DatabaseDriver {
       }
 
       const columns: QueryColumn[] = Object.entries(result.recordset.columns).map(
-        ([name, col]: [string, any]) => ({
+        ([name, col]) => ({
           name,
           dataType: mapMssqlType(col.type),
           nullable: col.nullable,
         })
       );
 
-      const rows = result.recordset as Record<string, unknown>[];
+      const rows = result.recordset;
       const truncated = rows.length > maxRows;
 
       return {
@@ -378,7 +390,7 @@ export class MssqlDriver implements DatabaseDriver {
     const result = await this.pool!.request()
       .input('schema', this.sql!.NVarChar, schemaName)
       .input('table', this.sql!.NVarChar, name)
-      .query(`
+      .query<{ name: string }>(`
         SELECT DISTINCT c.name
         FROM sys.index_columns ic
         JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
@@ -387,7 +399,7 @@ export class MssqlDriver implements DatabaseDriver {
         JOIN sys.schemas s ON t.schema_id = s.schema_id
         WHERE s.name = @schema AND t.name = @table AND i.is_primary_key = 0
       `);
-    return new Set(result.recordset.map((r: any) => r.name));
+    return new Set(result.recordset.map(r => r.name));
   }
 
   async getTableObjects(name: string, schema?: string): Promise<TableObjects> {
@@ -396,7 +408,7 @@ export class MssqlDriver implements DatabaseDriver {
     const indexResult = await this.pool!.request()
       .input('schema', this.sql!.NVarChar, schemaName)
       .input('table', this.sql!.NVarChar, name)
-      .query(`
+      .query<{ name: string; is_unique: boolean; type_desc: string; columns: string }>(`
         SELECT i.name, i.is_unique, i.type_desc,
                STRING_AGG(c.name, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
         FROM sys.indexes i
@@ -408,7 +420,7 @@ export class MssqlDriver implements DatabaseDriver {
           AND ic.is_included_column = 0
         GROUP BY i.name, i.is_unique, i.type_desc
       `);
-    const indexes: IndexInfo[] = indexResult.recordset.map((r: any) => ({
+    const indexes: IndexInfo[] = indexResult.recordset.map(r => ({
       name: r.name,
       columns: r.columns.split(','),
       unique: r.is_unique,
@@ -418,7 +430,7 @@ export class MssqlDriver implements DatabaseDriver {
     const constraintResult = await this.pool!.request()
       .input('schema', this.sql!.NVarChar, schemaName)
       .input('table', this.sql!.NVarChar, name)
-      .query(`
+      .query<MssqlConstraint>(`
         SELECT
           kc.name AS constraint_name,
           kc.type_desc,
@@ -468,8 +480,8 @@ export class MssqlDriver implements DatabaseDriver {
         WHERE s.name = @schema AND t.name = @table
       `);
 
-    const constraints: ConstraintInfo[] = constraintResult.recordset.map((r: any) => {
-      const typeDesc = r.type_desc as string;
+    const constraints: ConstraintInfo[] = constraintResult.recordset.map(r => {
+      const typeDesc = r.type_desc;
       let type: ConstraintInfo['type'];
       if (typeDesc.includes('PRIMARY')) type = 'PRIMARY KEY';
       else if (typeDesc.includes('UNIQUE')) type = 'UNIQUE';
@@ -491,7 +503,7 @@ export class MssqlDriver implements DatabaseDriver {
     const triggerResult = await this.pool!.request()
       .input('schema', this.sql!.NVarChar, schemaName)
       .input('table', this.sql!.NVarChar, name)
-      .query(`
+      .query<{ name: string; timing: string; events: string; definition: string | null }>(`
         SELECT tr.name,
                CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END AS timing,
                STUFF((
@@ -507,11 +519,11 @@ export class MssqlDriver implements DatabaseDriver {
         JOIN sys.schemas s ON t.schema_id = s.schema_id
         WHERE s.name = @schema AND t.name = @table
       `);
-    const triggers: TriggerInfo[] = triggerResult.recordset.map((r: any) => ({
+    const triggers: TriggerInfo[] = triggerResult.recordset.map(r => ({
       name: r.name,
       timing: r.timing,
       events: r.events,
-      definition: r.definition,
+      definition: r.definition ?? undefined,
     }));
 
     return { indexes, constraints, triggers, sequences: [] };
@@ -570,10 +582,12 @@ export class MssqlDriver implements DatabaseDriver {
   }
 }
 
-function mapMssqlType(type: any): string {
+function mapMssqlType(type: sql.IColumnMetadata[string]['type'] | undefined): string {
   if (!type) return 'unknown';
-  const name = type?.declaration?.replace(/\(.*\)/, '') || type?.name || '';
-  return name.toLowerCase() || 'unknown';
+  const declaration = 'declaration' in type && typeof type.declaration === 'string'
+    ? type.declaration.replace(/\(.*\)/, '') : '';
+  const name = 'name' in type && typeof type.name === 'string' ? type.name : '';
+  return (declaration || name).toLowerCase() || 'unknown';
 }
 
 function formatMssqlColumnType(

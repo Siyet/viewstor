@@ -70,15 +70,21 @@ describe.skipIf(!password)('SQL Server 2022 E2E', () => {
       expect.objectContaining({ name: 'stamp', dataType: 'datetime2' }),
     ]));
 
-    const empty = await run(`SELECT id, label FROM ${table} WHERE id = 0`);
-    expect(empty.columns.map(column => [column.name, column.dataType])).toEqual([['id', 'int'], ['label', 'nvarchar']]);
+    const empty = await run(`SELECT id, label, CAST(id AS sql_variant) AS v FROM ${table} WHERE id = 0`);
+    expect(empty.columns.map(column => [column.name, column.dataType])).toEqual([
+      ['id', 'int'], ['label', 'nvarchar'], ['v', 'sql_variant'],
+    ]);
     expect(empty.rows).toEqual([]);
     const page = await driver.getTableData('items', namespace, 1, 1, [{ column: 'id', direction: 'asc' }]);
     expect(page.error).toBeUndefined();
     expect(page.rows).toEqual([expect.objectContaining({ id: 9, label: 'Привет', code: 27 })]);
     expect(await driver.getEstimatedRowCount('items', namespace)).toBe(2);
 
+    expect(await driver.getIndexedColumns('items', namespace)).toContain('label');
     const objects = await driver.getTableObjects('items', namespace);
+    expect(objects.triggers).toMatchObject([{
+      name: 'track_insert', timing: 'AFTER', events: 'INSERT', definition: expect.stringContaining('SET NOCOUNT ON'),
+    }]);
     expect(objects.indexes.find(index => index.name === 'ix_label')?.columns).toEqual(['label']);
     expect(objects.constraints.find(constraint => constraint.name === 'fk_parent')).toMatchObject({
       type: 'FOREIGN KEY',

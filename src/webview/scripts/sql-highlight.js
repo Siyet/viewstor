@@ -134,13 +134,19 @@
     if (!src) return;
     function load() {
       for (const input of inputs) input.removeEventListener('focus', load);
-      const script = document.createElement('script');
-      script.src = src;
       const initial = inputs.map(input => input.value);
-      script.onload = () => {
-        if (window.ViewstorSqlEditor?.attach) ready(window.ViewstorSqlEditor, initial);
-      };
-      document.head.appendChild(script);
+      const view = document.createElement('script');
+      const script = document.createElement('script');
+      view.async = script.async = false;
+      script.src = src;
+      view.src = new URL('sql-editor-view.js', script.src).href;
+      let loaded = 0;
+      function onLoad() {
+        if (++loaded === 2 && window.ViewstorSqlEditor?.attach) ready(window.ViewstorSqlEditor, initial);
+      }
+      view.addEventListener('load', onLoad);
+      script.addEventListener('load', onLoad);
+      document.head.append(view, script);
     }
     for (const input of inputs) input.addEventListener('focus', load);
   }
