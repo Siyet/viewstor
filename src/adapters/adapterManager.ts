@@ -7,7 +7,14 @@ import type { DatabaseType } from '../types/connection';
 import { adapters, isAdapterType, type AdapterType } from './adapterRegistry';
 
 const load = createRequire(__filename);
-const jobs = new Map<AdapterType, Promise<void>>();
+
+interface InstallJob {
+  controller: AbortController;
+  promise: Promise<void>;
+  waiters: number;
+}
+
+const jobs = new Map<AdapterType, InstallJob>();
 let root: string | undefined;
 
 // Development and test hosts use the packages installed by npm ci.
@@ -68,6 +75,7 @@ async function download(type: AdapterType, options: InstallOptions): Promise<voi
   await fs.mkdir(path.dirname(target), { recursive: true });
   const staging = await fs.mkdtemp(target + '-');
   try {
+    options.signal?.throwIfAborted();
     const env = { ...process.env };
     if (options.proxy) env.npm_config_proxy = env.npm_config_https_proxy = options.proxy;
     if (options.strictSSL !== undefined) env.npm_config_strict_ssl = String(options.strictSSL);
@@ -91,6 +99,7 @@ async function download(type: AdapterType, options: InstallOptions): Promise<voi
     // Only a previously incomplete installation needs replacing.
     if (existsSync(target) && !isComplete(type, target)) {
       await fs.rm(target, { recursive: true, force: true });
+      options.signal?.throwIfAborted();
     }
     try {
       await fs.rename(staging, target);
@@ -102,21 +111,36 @@ async function download(type: AdapterType, options: InstallOptions): Promise<voi
   }
 }
 
+function waitForInstall(job: InstallJob, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      // Only the last caller stops npm and waits for staging cleanup.
+      if (--job.waiters === 0) job.controller.abort(signal.reason);
+      else reject(signal.reason);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    job.promise.then(() => {
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }, reject).finally(() => signal.removeEventListener('abort', cancel));
+  });
+}
+
 export async function installAdapter(type: DatabaseType, options: InstallOptions = {}): Promise<void> {
   if (!isAdapterType(type) || isAdapterInstalled(type)) return;
-  const running = jobs.get(type);
-  if (running) {
-    await running;
-    options.signal?.throwIfAborted();
-    return;
+  const { signal } = options;
+  signal?.throwIfAborted();
+  let job = jobs.get(type);
+  if (!job || job.controller.signal.aborted) {
+    const controller = new AbortController();
+    const promise = download(type, { ...options, signal: controller.signal }).finally(() => {
+      if (jobs.get(type)?.controller === controller) jobs.delete(type);
+    });
+    job = { controller, promise, waiters: 0 };
+    jobs.set(type, job);
   }
-  const job = download(type, options);
-  jobs.set(type, job);
-  try {
-    await job;
-  } finally {
-    jobs.delete(type);
-  }
+  job.waiters++;
+  return signal ? waitForInstall(job, signal) : job.promise;
 }
 
 export async function uninstallAdapter(type: AdapterType): Promise<void> {
