@@ -389,6 +389,43 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     expect(labels).toContain('orders');
   });
 
+  it('recreates vector columns and indexes outside the extension search path', async () => {
+    expect((await driver.execute('BEGIN')).error).toBeUndefined();
+    try {
+      const setup = await driver.execute(`
+        SET LOCAL search_path = public;
+        CREATE SCHEMA "vector.types";
+        CREATE EXTENSION vector WITH SCHEMA "vector.types";
+        CREATE TABLE embeddings (
+          fixed "vector.types".vector(3) NOT NULL, flexible "vector.types".vector,
+          label varchar(20), score numeric(8, 3)
+        );
+        CREATE INDEX by_l2 ON embeddings USING hnsw (fixed "vector.types".vector_l2_ops);
+        CREATE INDEX by_cosine ON embeddings USING ivfflat (fixed "vector.types".vector_cosine_ops) WITH (lists = 2);
+      `);
+      expect(setup.error).toBeUndefined();
+      const catalog = async () => {
+        const columns = await driver.execute(`
+          SELECT attname, atttypid, atttypmod, attnotnull FROM pg_attribute
+          WHERE attrelid = 'embeddings'::regclass AND attnum > 0 ORDER BY attnum
+        `);
+        const indexes = await driver.execute(`
+          SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'embeddings' ORDER BY indexname
+        `);
+        expect(columns.rows).toHaveLength(4);
+        expect(indexes.rows).toHaveLength(2);
+        return { columns: columns.rows, indexes: indexes.rows };
+      };
+      const original = await catalog();
+      const ddl = await driver.getDDL('embeddings', 'table');
+      expect((await driver.execute('DROP TABLE embeddings')).error).toBeUndefined();
+      expect((await driver.execute(ddl)).error).toBeUndefined();
+      expect(await catalog()).toEqual(original);
+    } finally {
+      expect((await driver.execute('ROLLBACK')).error).toBeUndefined();
+    }
+  });
+
   it('uses vector dimensions and visible completions from the current database session', async () => {
     const vectorLabels = async () => (await driver.getCompletions())
       .filter(item => item.kind === 'function' || item.kind === 'keyword')
