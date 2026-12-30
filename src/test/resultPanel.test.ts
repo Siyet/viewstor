@@ -570,7 +570,7 @@ describe('Result controls', () => {
     });
     const script = [
       html.slice(html.indexOf('  async function handleSortClick'), html.indexOf('  // --- Editing ---')),
-      html.slice(html.indexOf('  // --- Pagination'), html.indexOf("  document.getElementById('prevPage').addEventListener")),
+      html.slice(html.indexOf('  // --- Pagination'), html.indexOf('  document.getElementById(\'prevPage\').addEventListener')),
       html.slice(html.indexOf('  var queryInput ='), html.indexOf('  var queryRunBtn =')),
       '({ goPage, handleSortClick })',
     ].join('\n');
