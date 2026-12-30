@@ -563,6 +563,13 @@ describe('buildResultHtml — inline JS syntax', () => {
   });
 });
 
+function resultTypes(html: string): string {
+  return [
+    html.slice(html.indexOf('  const IS_KAFKA ='), html.indexOf('  const IS_MYSQL =')),
+    html.slice(html.indexOf('  var colInfoMap ='), html.indexOf('  const boolTypes')),
+  ].join('\n');
+}
+
 describe('Result controls', () => {
   it('updates search hits and Enter navigation after a cell edit', () => {
     const columns = [{ name: 'name', dataType: 'text' }];
@@ -574,12 +581,13 @@ describe('Result controls', () => {
       dataset: { row, col: 0 }, classList: { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() }, scrollIntoView: vi.fn(),
     }));
     const script = [
+      resultTypes(html),
       html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function cancelEdit(')),
       html.slice(html.indexOf('  // --- Search ---'), html.lastIndexOf('  renderHeader();')),
     ].join('\n');
     const edit = vm.runInNewContext(script + '\nfinishEdit', {
       columns, pageRows, originalRows: structuredClone(pageRows), pendingEdits: new Map(),
-      pkColumns: ['name'], pendingNewRows: new Map(), undoStack: [], jsonTypes: new Set(),
+      pkColumns: ['name'], pendingNewRows: new Map(), undoStack: [], columnInfo: [],
       updateSaveButtons: vi.fn(), formatCell: String,
       document: { getElementById: (id: string) => id === 'searchInput' ? input : count, querySelectorAll: () => cells },
     });
@@ -610,6 +618,7 @@ describe('Result controls', () => {
     const pageRows = [{ id: 7, name: null }];
     const html = buildResultHtml(makeResult(columns, pageRows));
     const script = [
+      resultTypes(html),
       html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function updateSaveButtons()')),
       html.slice(html.indexOf('  function cellKey('), html.indexOf('  function handleCellClick(')),
       html.slice(html.indexOf('  function hasLoadedKey('), html.indexOf('  function canDeleteSelection()')),
@@ -619,7 +628,7 @@ describe('Result controls', () => {
     const { finishEdit, performPaste, performUndo } = vm.runInNewContext(
       script + '\n({ finishEdit, performPaste, performUndo })', {
         columns, pageRows, originalRows: structuredClone(pageRows), pendingEdits, pkColumns: ['id'],
-        pendingNewRows: new Map(), undoStack: [], jsonTypes: new Set(), selectedCells: new Set(['0:1']),
+        pendingNewRows: new Map(), undoStack: [], columnInfo: [], selectedCells: new Set(['0:1']),
         searchTerm: '', updateSaveButtons: vi.fn(), renderPage: vi.fn(), formatCell: String,
       });
     finishEdit(cell, columns[1], 0, 'draft');
@@ -639,11 +648,44 @@ describe('Result controls', () => {
     expect(pendingEdits.size).toBe(0);
   });
 
+  it('keeps SQLite JSON editor saves as text and opens binary values without a save target', () => {
+    const col = { name: 'payload', dataType: 'JsOn' };
+    const pageRows: Record<string, unknown>[] = [{ id: 7, payload: '{}' }];
+    const html = buildResultHtml(makeResult([col], pageRows), { databaseType: 'sqlite' });
+    const script = [
+      resultTypes(html),
+      html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function cancelEdit(')),
+      html.slice(html.indexOf('  function hasLoadedKey('), html.indexOf('  function canDeleteSelection(')),
+      html.slice(html.indexOf('  // --- JSON: open in native'), html.indexOf('  // --- Export Popup')),
+      html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
+    ].join('\n');
+    const window = { addEventListener: vi.fn() };
+    const postMessage = vi.fn();
+    const cell = { classList: { remove: vi.fn(), toggle: vi.fn() } };
+    const pendingEdits = new Map();
+    const open = vm.runInNewContext(script + '\nopenJsonInTab', {
+      window, columns: [col], columnInfo: [], pageRows, originalRows: structuredClone(pageRows), crypto: webcrypto,
+      pkColumns: ['id'], pendingNewRows: new Map(), pendingSave: undefined, pendingEdits, undoStack: [],
+      document: { querySelector: () => cell }, vscode: { postMessage },
+      searchTerm: '', updateSaveButtons: vi.fn(), formatCell: String,
+    });
+    const receive = window.addEventListener.mock.calls[0][1];
+    open('{}', 0, col);
+    for (const value of ['true', 'null', null, [1, null], { a: 2 }]) {
+      receive({ data: { ...postMessage.mock.calls[0][0], type: 'applyJsonEdit', newValue: value } });
+      expect(pendingEdits.get('0').changes.payload).toBe(JSON.stringify(value));
+    }
+    pageRows[0].payload = { type: 'Buffer', data: [12] };
+    open('{"type":"Buffer","data":[12]}', 0, col);
+    expect(postMessage.mock.calls[1][0]).not.toHaveProperty('rowId');
+  });
+
   it('only applies JSON saves to the row that opened the editor', () => {
     const col = { name: 'payload', dataType: 'jsonb' };
     const pageRows: Record<string, unknown>[] = [{ id: 501, payload: {} }];
     const html = buildResultHtml(makeResult([col], pageRows), { connectionId: 'pg', tableName: 'items' });
     const script = [
+      resultTypes(html),
       html.slice(html.indexOf('  function hasLoadedKey('), html.indexOf('  function canDeleteSelection(')),
       html.slice(html.indexOf('  // --- JSON: open in native'), html.indexOf('  // --- Export Popup')),
       html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
@@ -654,7 +696,7 @@ describe('Result controls', () => {
     const cell = {};
     const open = vm.runInNewContext(script + '\nopenJsonInTab', {
       window, pageRows, originalRows: pageRows, pkColumns: ['id'], pendingNewRows: new Map(),
-      pendingSave: undefined, columns: [col], crypto: webcrypto, finishEdit,
+      columnInfo: [], pendingSave: undefined, columns: [col], crypto: webcrypto, finishEdit,
       document: { querySelector: () => cell }, vscode: { postMessage },
     });
     const receive = window.addEventListener.mock.calls[0][1];
@@ -753,6 +795,7 @@ describe('Result controls', () => {
     const columns = [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }];
     const html = buildResultHtml(makeResult(columns, []), { connectionId: 'pg', tableName: 'items' });
     const script = [
+      resultTypes(html),
       html.slice(html.indexOf('  function renderPage()'), html.indexOf('  function attachCellHandlers()')),
       html.slice(html.indexOf('  function performUndo()'), html.indexOf('  function performPaste(')),
       html.slice(html.indexOf('  function sendDeleteRows()'), html.indexOf('  document.getElementById(\'deleteRowBtn\').addEventListener')),
@@ -768,7 +811,7 @@ describe('Result controls', () => {
       undoStack: [{ type: 'edit', rowIdx: 0, colName: 'name', oldVal: 'first page' }],
       pendingEdits: new Map(), pendingNewRows: new Map(), pkColumns: ['id'],
       IS_TABLE_MODE: true, IS_MYSQL: false, IS_ESTIMATED_COUNT: false, IS_READONLY: false,
-      jsonTypes: new Set(), isComplexValue: () => false, formatCell: String,
+      columnInfo: [], isComplexValue: () => false, formatCell: String,
       _lastInsertedRows: [], pageSize: 100, currentPage: 0, widths: new Map(),
       dataTypeClass: vi.fn(), closeContextMenu: vi.fn(), renderHeader: vi.fn(),
       attachCellHandlers: vi.fn(), updateSaveButtons: vi.fn(), hideLoading: vi.fn(),

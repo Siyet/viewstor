@@ -597,6 +597,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
   let IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant' || opts?.databaseType === 'mongodb' || opts?.databaseType === 'neo4j'};
   const IS_KAFKA = ${isKafka};
+  const IS_SQLITE = ${opts?.databaseType === 'sqlite'};
   const IS_MYSQL = ${opts?.databaseType === 'mysql'};
   const IS_MSSQL = ${opts?.databaseType === 'mssql'};
   const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
@@ -670,7 +671,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   var colInfoMap = {};
   columnInfo.forEach(function(ci) { colInfoMap[ci.name] = ci; });
 
-  const jsonTypes = new Set(['json','jsonb','Object']);
+  function isJsonType(type) {
+    return IS_SQLITE ? /^jsonb?$/i.test(type) : type === 'json' || type === 'jsonb' || type === 'Object';
+  }
+
   const boolTypes = new Set(['boolean','Bool']);
 
   function escHtml(s) { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
@@ -694,7 +698,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       return escHtml(str.length > 60 ? str.substring(0, 60) + '...' : str);
     }
     const str = String(value);
-    if (jsonTypes.has(col.dataType)) {
+    if (isJsonType(col.dataType)) {
       const short = str.length > 60 ? str.substring(0, 60) + '...' : str;
       return escHtml(short);
     }
@@ -828,7 +832,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       const cells = columns.map((c, ci) => {
         const modified = newRow ? newRow.editedCols.has(c.name) : changes && Object.hasOwn(changes, c.name);
         const modClass = modified ? ' modified' : '';
-        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name], c));
+        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (isJsonType(c.dataType) || isComplexValue(row[c.name], c));
         const jsonClass = isComplex ? ' json-cell' : '';
         const editClass = editable && !isComplex ? ' editable' : '';
         const tc = classes[ci];
@@ -876,7 +880,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         const ci = Number(td.dataset.col);
         const col = columns[ci];
         const val = pageRows[ri][col.name];
-        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
+        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (isJsonType(col.dataType) || isComplexValue(val, col))) {
           const str = typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val);
           openJsonInTab(str, ri, col);
           return;
@@ -1286,7 +1290,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   function finishEdit(td, col, rowIdx, newVal) {
     td.classList.remove('editing');
     td.classList.remove('invalid-cell');
-    if (jsonTypes.has(col.dataType) && typeof newVal === 'string') { try { newVal = JSON.parse(newVal); } catch {} }
+    if (!IS_SQLITE && isJsonType(col.dataType) && typeof newVal === 'string') { try { newVal = JSON.parse(newVal); } catch {} }
     const { changed, modified } = applyCellValue(rowIdx, col, newVal);
     td.innerHTML = formatCell(newVal, col);
     td.classList.toggle('modified', modified);
@@ -1582,7 +1586,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   // The same index can point to another row by the time the editor saves.
   const jsonRowIds = new WeakMap();
   function openJsonInTab(jsonStr, rowIdx, col) {
-    if (pkColumns.length && !pendingNewRows.has(String(rowIdx)) && !hasLoadedKey(rowIdx)) {
+    // Opening a SQLite buffer as editable JSON would replace the binary data with text.
+    const binary = IS_SQLITE && typeof pageRows[rowIdx][col.name] === 'object';
+    if (binary || (pkColumns.length && !pendingNewRows.has(String(rowIdx)) && !hasLoadedKey(rowIdx))) {
       vscode.postMessage({ type: 'editJsonInTab', json: jsonStr });
       return;
     }
@@ -1793,7 +1799,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       if (colIdx >= 0) {
         var col = columns[colIdx];
         var td = document.querySelector('td[data-row="' + msg.rowIdx + '"][data-col="' + colIdx + '"]');
-        if (td) finishEdit(td, col, msg.rowIdx, msg.newValue);
+        const value = IS_SQLITE ? JSON.stringify(msg.newValue) : msg.newValue;
+        if (td) finishEdit(td, col, msg.rowIdx, value);
       }
     }
     if (msg.type === 'updateData') {
