@@ -130,6 +130,38 @@ describe.skipIf(!password)('SQL Server 2022 E2E', () => {
     })]);
   });
 
+  it('preserves same-named alias types from different schemas when recreating a table', async () => {
+    const other = `[${namespace}.other]`;
+    const first = `[${namespace}].[item]]code]`;
+    const second = `${other}.[item]]code]`;
+    const aliases = `[${namespace}].[aliases]`;
+    await run(`CREATE SCHEMA ${other}`);
+    try {
+      await run(`CREATE TYPE ${first} FROM nvarchar(20)`);
+      await run(`CREATE TYPE ${second} FROM decimal(8, 2)`);
+      await run(`CREATE TABLE ${aliases} (a ${first} NOT NULL, b ${second} NULL)`);
+      const info = await driver.getTableInfo('aliases', namespace);
+      expect(info.columns.map(column => column.dataType)).toEqual([first, second]);
+      const ddl = await driver.getDDL('aliases', 'table', namespace);
+      await run(`DROP TABLE ${aliases}`);
+      await run(ddl);
+      const result = await run(`
+        SELECT SCHEMA_NAME(t.schema_id) AS type_schema, t.name, c.is_nullable
+        FROM sys.columns c JOIN sys.types t ON c.user_type_id = t.user_type_id
+        WHERE c.object_id = OBJECT_ID('${aliases}') ORDER BY c.column_id
+      `);
+      expect(result.rows).toEqual([
+        { type_schema: namespace, name: 'item]code', is_nullable: false },
+        { type_schema: `${namespace}.other`, name: 'item]code', is_nullable: true },
+      ]);
+    } finally {
+      await run(`DROP TABLE IF EXISTS ${aliases}`);
+      await run(`DROP TYPE IF EXISTS ${first}`);
+      await run(`DROP TYPE IF EXISTS ${second}`);
+      await run(`DROP SCHEMA ${other}`);
+    }
+  });
+
   it('returns an estimated plan independently of regular SQL execution', async () => {
     const query = `SELECT label, code FROM ${table}`;
     const plan = await driver.getQueryPlan(query);

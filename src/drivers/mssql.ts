@@ -14,7 +14,7 @@ function mssqlQuote(name: string): string {
 
 interface MssqlColumn {
   name: string;
-  data_type: string;
+  data_type: string | null;
   max_length: number;
   precision: number;
   scale: number;
@@ -214,14 +214,18 @@ export class MssqlDriver implements DatabaseDriver {
       .input('schema', this.sql!.NVarChar, schema)
       .input('table', this.sql!.NVarChar, name)
       .query<MssqlColumn>(`
-        SELECT c.name, ty.name AS data_type, c.max_length, c.precision, c.scale,
+        SELECT c.name,
+               CASE WHEN ty.is_user_defined = 1
+                    THEN QUOTENAME(SCHEMA_NAME(ty.schema_id)) + '.' + QUOTENAME(ty.name)
+                    ELSE ty.name END AS data_type,
+               c.max_length, c.precision, c.scale,
                c.is_nullable, pk.key_ordinal AS pk_ordinal, dc.definition AS default_value,
                cc.definition AS computed_definition, cc.is_persisted,
                idc.seed_value AS identity_seed, idc.increment_value AS identity_increment
         FROM sys.columns c
         JOIN sys.objects o ON c.object_id = o.object_id
         JOIN sys.schemas s ON o.schema_id = s.schema_id
-        JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+        LEFT JOIN sys.types ty ON c.user_type_id = ty.user_type_id
         ${primaryKeyJoin}
         LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
         LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
@@ -237,7 +241,7 @@ export class MssqlDriver implements DatabaseDriver {
     const schemaName = schema || 'dbo';
     const columns: ColumnInfo[] = (await this.readTableColumns(name, schemaName)).map(row => ({
       name: row.name,
-      dataType: formatMssqlColumnType(row.data_type, row.max_length, row.precision, row.scale),
+      dataType: formatMssqlColumnType(row.data_type ?? 'unknown', row.max_length, row.precision, row.scale),
       nullable: row.is_nullable,
       isPrimaryKey: row.pk_ordinal !== null,
       defaultValue: row.default_value ?? undefined,
@@ -305,18 +309,22 @@ export class MssqlDriver implements DatabaseDriver {
 
     if (type === 'table') {
       const columns = await this.readTableColumns(name, schemaName);
-      if (columns.length === 0) return `-- DDL not found for table ${name}`;
-      const cols = columns.map(column => {
+      const cols: string[] = [];
+      for (const column of columns) {
+        // Type metadata may be hidden even when the column is visible.
+        if (!column.data_type) return `-- DDL not found for table ${name}`;
         const identifier = mssqlQuote(column.name);
         if (column.computed_definition) {
-          return `  ${identifier} AS ${column.computed_definition}${column.is_persisted ? ' PERSISTED' : ''}`;
+          cols.push(`  ${identifier} AS ${column.computed_definition}${column.is_persisted ? ' PERSISTED' : ''}`);
+          continue;
         }
         const type = formatMssqlColumnType(column.data_type, column.max_length, column.precision, column.scale);
         const identity = column.identity_seed === null ? '' : ` IDENTITY(${column.identity_seed}, ${column.identity_increment})`;
         const nullable = column.is_nullable ? ' NULL' : ' NOT NULL';
         const defaultValue = column.default_value === null ? '' : ` DEFAULT ${column.default_value}`;
-        return `  ${identifier} ${type}${identity}${nullable}${defaultValue}`;
-      });
+        cols.push(`  ${identifier} ${type}${identity}${nullable}${defaultValue}`);
+      }
+      if (!cols.length) return `-- DDL not found for table ${name}`;
       const pkCols = columns.filter(column => column.pk_ordinal !== null)
         .sort((left, right) => left.pk_ordinal! - right.pk_ordinal!)
         .map(column => mssqlQuote(column.name));
