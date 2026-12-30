@@ -44,7 +44,61 @@ vi.mock('vscode', () => ({
   },
 }));
 
-describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => {
+describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
+  it('keeps explicit SQL windows on one page and pages larger limits consistently', async () => {
+    const stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const driver = new PostgresDriver();
+    try {
+      const config = { ...stack.pg!, id: 'pg', type: 'postgresql' as const, name: 'PG' };
+      await driver.connect(config);
+      const state = { config, connected: true };
+      const connectionManager = {
+        get: () => state, getDriver: () => driver, getAgentAccessError: vi.fn(),
+        getConnectionColor: vi.fn(), isConnectionReadonly: () => true,
+      };
+      const postMessage = vi.fn();
+      const resultPanelManager = { show: vi.fn(), postMessage };
+      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      registerTableCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext,
+        { connectionManager, resultPanelManager } as unknown as CommandContext);
+
+      const sql = 'SELECT generate_series(1, 1500) AS id ORDER BY id';
+      const run = async (suffix: string, page = 0) => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._runCustomTableQuery',
+          'pg', 'customers', 'public', sql + suffix, 100, undefined, 'panel', page);
+        return postMessage.mock.calls[0][1];
+      };
+      expect(await run(' LIMIT 100')).toMatchObject({
+        rowCount: 100, totalPages: 1, singlePage: true, isEstimatedCount: false,
+      });
+      const offset = await run(' LIMIT 120 OFFSET 10');
+      expect(offset).toMatchObject({ rowCount: 120, totalPages: 1, singlePage: true });
+      expect(offset.rows.map((r: { id: number }) => r.id)).toEqual(Array.from({ length: 120 }, (_, i) => i + 11));
+      expect(await run(' LIMIT 1200 OFFSET 0')).toMatchObject({ rowCount: 1000, truncated: true, singlePage: true });
+
+      postMessage.mockClear();
+      await vscode.commands.executeCommand('viewstor._openTableDataFromMcp',
+        'pg', 'customers', 'public', undefined, sql + ' LIMIT 250', true);
+      const first = postMessage.mock.calls[0][1];
+      expect(first).toMatchObject({ rowCount: 250, currentPage: 0, totalPages: 3, singlePage: false });
+      expect(first.rows).toHaveLength(100);
+      const last = await run(' LIMIT 250', 2);
+      expect(last.rows).toHaveLength(50);
+      expect(last.rows[0]).toEqual({ id: 201 });
+      expect(await run(' LIMIT 350')).toMatchObject({ rowCount: 350, totalPages: 4 });
+
+      const execute = vi.spyOn(driver, 'execute').mockRejectedValueOnce(new Error('Count unavailable'));
+      const fallback = await run(' LIMIT 200', 1);
+      expect(execute.mock.calls[0][0]).toContain('COUNT(*)');
+      expect(fallback).toMatchObject({ rowCount: 200, totalPages: 2, isEstimatedCount: false });
+      expect(fallback.rows).toHaveLength(100);
+    } finally {
+      await driver.disconnect();
+      await stopTestStack(stack);
+    }
+  });
+
   it('keeps DDL, delayed page results and edits with the selected database', async () => {
     vi.stubGlobal('__DEV__', false);
     const stack = await startTestStack({ pg: true, ch: false, redis: false });

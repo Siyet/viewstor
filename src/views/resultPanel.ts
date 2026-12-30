@@ -1786,11 +1786,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       columns = msg.columns;
       pageRows = msg.rows;
       TOTAL_ROW_COUNT = msg.rowCount;
-      if (IS_MSSQL || IS_MYSQL) {
-        singlePage = Boolean(msg.singlePage);
-        wasTruncated = Boolean(msg.truncated);
-        customExportQuery = msg.customExportQuery || '';
-      }
+      singlePage = Boolean(msg.singlePage);
+      wasTruncated = Boolean(msg.truncated);
+      if (IS_MSSQL || IS_MYSQL) customExportQuery = msg.customExportQuery || '';
       if (msg.currentPage !== undefined) currentPage = msg.currentPage;
       if (msg.totalPages !== undefined) totalPages = msg.totalPages;
       if (msg.isEstimatedCount !== undefined) IS_ESTIMATED_COUNT = msg.isEstimatedCount;
