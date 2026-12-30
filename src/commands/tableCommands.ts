@@ -121,6 +121,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           rowCount: totalRowCount ?? result.rowCount,
           executionTimeMs: result.executionTimeMs,
           currentPage: page,
+          orderBy,
           totalPages: totalRowCount ? Math.max(1, Math.ceil(totalRowCount / pageSize)) : 1,
           isEstimatedCount,
         }, null);
@@ -295,7 +296,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       const state = connectionManager.get(connectionId);
       const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
       try {
-        const cleaned = query.trim().replace(/;+\s*$/, '');
+        const cleaned = query.trim().replace(/;+$/, '').trimEnd();
 
         // Block anything that mutates data — the table view SQL is for exploration, not DDL/DML
         if (agentInitiated ? !origin || classifyAgentQuery(origin.config.type, cleaned).kind !== 'read' : !isReadOnlyQuery(cleaned, state?.config.type)) {
@@ -386,7 +387,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           totalPages: singlePage ? 1 : Math.max(1, Math.ceil(totalCount / pageSize)),
           singlePage,
           truncated: Boolean(result.truncated),
-          ...(state?.config.type === 'mysql' || state?.config.type === 'mssql' ? { customExportQuery: cleaned } : {}),
+          customQuery: cleaned,
           isEstimatedCount,
         }, paginatedQuery);
       } catch (err) {
