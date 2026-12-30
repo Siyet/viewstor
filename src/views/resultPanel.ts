@@ -858,6 +858,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     document.getElementById('footerNext').disabled = currentPage >= totalPages - 1;
 
     attachCellHandlers();
+    if (searchTerm) highlightSearch();
   }
 
   function selectionChanged() {
@@ -1093,6 +1094,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey) {
       e.preventDefault();
+      e.stopPropagation(); // Keep VS Code from also undoing the last search input.
       performUndo();
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.shiftKey) {
@@ -1293,6 +1295,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       undoStack.push({ type: 'edit', rowIdx, colName: col.name, oldVal: prevVal });
     }
     pageRows[rowIdx][col.name] = newVal;
+    td.innerHTML = formatCell(newVal, col);
+    if (searchTerm && (newVal == null ? '' : newStr) !== (prevVal == null ? '' : prevStr)) highlightSearch();
 
     // Track edits for new rows separately
     if (pendingNewRows.has(rowIdx.toString())) {
@@ -1300,14 +1304,12 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       nr.values[col.name] = newVal;
       nr.editedCols.add(col.name);
       td.classList.add('modified');
-      td.innerHTML = formatCell(newVal, col);
       updateSaveButtons();
       return;
     }
 
-    const valStr = typeof newVal === 'object' && newVal !== null ? JSON.stringify(newVal) : String(newVal);
     const oldStr = typeof oldVal === 'object' && oldVal !== null ? JSON.stringify(oldVal) : String(oldVal);
-    if (valStr !== oldStr) {
+    if (newStr !== oldStr) {
       const pkValues = {};
       const pkTypes = {};
       pkColumns.forEach(pk => {
@@ -1324,7 +1326,6 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       if (edit) { delete edit.changes[col.name]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(rowIdx.toString()); }
       td.classList.remove('modified');
     }
-    td.innerHTML = formatCell(pageRows[rowIdx][col.name], col);
     updateSaveButtons();
   }
 
@@ -1896,7 +1897,6 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   searchInput.addEventListener('input', () => {
     searchTerm = searchInput.value.toLowerCase();
-    searchIdx = -1;
     highlightSearch();
   });
 
@@ -1914,6 +1914,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       td.classList.remove('search-focus');
     });
     searchHits = [];
+    searchIdx = -1;
     if (!searchTerm) { searchCount.textContent = ''; return; }
     document.querySelectorAll('#dataBody td[data-row]').forEach(td => {
       const ri = Number(td.dataset.row);
