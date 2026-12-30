@@ -597,6 +597,33 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
     }
   });
 
+  it('matches key columns to the correct table when constraint names repeat', async () => {
+    expect((await driver.execute('BEGIN')).error).toBeUndefined();
+    try {
+      const setup = await driver.execute(`
+        CREATE SCHEMA east;
+        CREATE SCHEMA west;
+        CREATE TABLE east.items (id int PRIMARY KEY, code int);
+        CREATE TABLE west.items (id int, code int, PRIMARY KEY (id, code));
+        CREATE TABLE east.links (item_id int CONSTRAINT items_pkey REFERENCES east.items(id));
+      `);
+      expect(setup.error).toBeUndefined();
+
+      const info = await driver.getTableInfo('items', 'east');
+      expect(info.columns).toMatchObject([
+        { name: 'id', isPrimaryKey: true }, { name: 'code', isPrimaryKey: false },
+      ]);
+      const east = (await driver.getSchema()).find(s => s.name === 'east');
+      const links = east?.children?.find(t => t.name === 'links');
+      expect(links?.children?.[0]).toMatchObject({ name: 'item_id', detail: 'integer' });
+      expect(await driver.getDDL('items', 'table', 'east')).toContain('PRIMARY KEY ("id")');
+      const objects = await driver.getTableObjects('items', 'east');
+      expect(objects.constraints.find(c => c.name === 'items_pkey')?.columns).toEqual(['id']);
+    } finally {
+      expect((await driver.execute('ROLLBACK')).error).toBeUndefined();
+    }
+  });
+
   it('getSchema does not duplicate tables when same name exists in multiple schemas', async () => {
     // Create a second schema with a table of the same name as in public
     await driver.execute('CREATE SCHEMA IF NOT EXISTS other_schema');
