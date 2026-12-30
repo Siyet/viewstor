@@ -4,6 +4,31 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-30
+
+### Before you upgrade
+
+PostgreSQL connections without an explicit port now use `5432`. If you relied on `PGPORT` for a different port, set it in the connection settings.
+
+### Added
+
+- **Kafka** — inspect retention and cleanup policy with `DESCRIBE orders CONFIG`. Use `CONSUME orders FROM-BEGINNING LIMIT 10` to read up to ten retained messages.
+- **Qdrant** — filter points by payload fields over REST, including nested fields. For example, `FILTER docs payload.author.name="Ada" payload.published=true limit=20`.
+
+### Changed
+
+- Connection tests now show localized hints for common errors. The connection form validates the port before testing or saving.
+- The setup guide now covers Qwen Code Companion in VS Code and the Qwen Code CLI separately.
+
+### Fixed
+
+- **Result grid** — paging, sorting, refreshing and exporting use the last successful query while you edit a draft. Fixed repeated pages with `LIMIT` and `OFFSET`.
+- **Row edits** — edits and deletes use the original keys. With SQL confirmation off, retrying a partial save skips successful inserts and updates. Changing pages clears stale selections and undo history.
+- **JSON** — saving an open JSON document after changing pages no longer updates another row. SQLite edits preserve large numbers and duplicate keys in JSON objects and arrays.
+- **PostgreSQL and SQL Server** — fixed mixed-up metadata and ER diagrams when names contain dots. PostgreSQL previews now stay separate across databases and schemas.
+- **MySQL and MariaDB** — fixed quoting in enum completions. MySQL now restores `utf8mb4` or `latin1` when a pool reset changes the selected character set.
+- **Adapter downloads** — cancelling one request keeps the download running for other callers.
+
 ## [0.7.1] — 2026-12-29
 
 ### Security
