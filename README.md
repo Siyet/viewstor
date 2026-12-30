@@ -262,7 +262,10 @@ Open Viewstor in VS Code to create the launcher at `~/.viewstor/mcp-server.js`. 
 
 In the Command Palette, run **Viewstor: Setup MCP Server** and select **Copy Config**. Merge the copied JSON into your client’s settings.
 
-For **Qwen Code**, use `~/.qwen/settings.json`. If `mcpServers` already exists, add only the `viewstor` entry to it. Run `qwen mcp list` and check that `viewstor` shows `Connected`.
+For **Qwen Code**, add the copied configuration to `~/.qwen/settings.json`. If `mcpServers` already exists, add only the `viewstor` entry. Installing both extensions in VS Code does not add this entry.
+
+- **Qwen Code Companion in VS Code** — After saving, run **Developer: Reload Window** from the Command Palette. Run **Qwen Code: Open** and ask the chat to find the Viewstor `list_connections` tool. The extension includes its own Qwen CLI.
+- **Qwen Code CLI** — Run `qwen mcp list` and check that `viewstor` shows `Connected`.
 
 For manual setup, replace `/home/alex` below with the absolute path to your home directory. Qwen Code passes `~` in `args` literally to Node.js.
 
