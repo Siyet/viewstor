@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { QueryFileManager } from './queryFileManager';
@@ -6,6 +7,7 @@ import { QueryFileManager } from './queryFileManager';
 export interface JsonFileContext {
   panelKey: string;
   rowIdx: number;
+  rowId: string;
   colName: string;
   colDataType: string;
 }
@@ -52,7 +54,7 @@ export class TempFileManager {
   }
 
   async openJsonEditor(jsonStr: string, ctx: JsonFileContext): Promise<void> {
-    const fileName = `viewstor-json-${Date.now()}.json`;
+    const fileName = `viewstor-json-${randomUUID()}.json`;
     const filePath = path.join(this.tmpDir, fileName);
     let pretty: string;
     try { pretty = JSON.stringify(JSON.parse(jsonStr), null, 2); } catch { pretty = jsonStr; }
@@ -110,6 +112,7 @@ export class TempFileManager {
       this.postMessage(jsonCtx.panelKey, {
         type: 'applyJsonEdit',
         rowIdx: jsonCtx.rowIdx,
+        rowId: jsonCtx.rowId,
         colName: jsonCtx.colName,
         colDataType: jsonCtx.colDataType,
         newValue: parsed,

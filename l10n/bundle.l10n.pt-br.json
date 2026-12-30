@@ -1,4 +1,5 @@
 {
+  "The result row changed. Your JSON edits were not applied to the grid.": "A linha do resultado mudou. As alterações no JSON não foram aplicadas à grade.",
   "Port must be an integer from 1 to 65535.": "A porta deve ser um número inteiro de 1 a 65535.",
   "Connection refused. Check the host and port.": "Conexão recusada. Verifique o host e a porta.",
   "Host not found. Check the host name.": "Host não encontrado. Verifique o nome do host.",
