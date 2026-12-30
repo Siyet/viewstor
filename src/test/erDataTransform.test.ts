@@ -146,8 +146,32 @@ describe('ER diagram data transform', () => {
     expect(result.namespaceKind).toBe('database');
   });
 
+  it('distinguishes dotted names when resolving relationships and filtering schemas', () => {
+    const objects: SchemaObject[] = [
+      { type: 'table', schema: 'sales', name: 'eu.orders', children: [{ type: 'column', name: 'id' }] },
+      { type: 'table', schema: 'sales.eu', name: 'orders', children: [{ type: 'column', name: 'id' }] },
+    ];
+    const keys = [{
+      name: 'fk', sourceSchema: 'sales', sourceTable: 'eu.orders', sourceColumns: ['id'],
+      targetSchema: 'sales.eu', targetTable: 'orders', targetColumns: ['id'],
+    }];
+    const data = buildErDiagramData(objects, keys);
+    const source = data.tables.find(table => table.schema === 'sales')!;
+    const target = data.tables.find(table => table.schema === 'sales.eu')!;
+    expect(source.id).not.toBe(target.id);
+    expect(source.columns[0].foreignKey).toBe(true);
+    expect(target.columns[0].foreignKey).toBe(false);
+    expect(data.foreignKeys).toMatchObject([{ source: source.id, target: target.id }]);
+
+    const scoped = buildErDiagramData(objects, keys, { schema: 'sales' });
+    expect(scoped.foreignKeys).toEqual([]);
+    expect(scoped.tables[0].columns[0].foreignKey).toBe(false);
+  });
+
   it('qualifies table ids only when a schema is present', () => {
     expect(erTableId('public', 'users')).toBe('public.users');
     expect(erTableId(undefined, 'users')).toBe('users');
+    expect(erTableId(undefined, 'public.users')).toBe('"public.users"');
+    expect(erTableId('a"b', 'c.d')).toBe('"a""b"."c.d"');
   });
 });

@@ -18,9 +18,14 @@ export interface ErTable {
   columns: ErColumn[];
 }
 
+interface ErLink extends Pick<ForeignKeyInfo, 'name' | 'sourceColumns' | 'targetColumns' | 'onDelete' | 'onUpdate'> {
+  source: string;
+  target: string;
+}
+
 export interface ErDiagramData {
   tables: ErTable[];
-  foreignKeys: ForeignKeyInfo[];
+  foreignKeys: ErLink[];
   /** Label used for grouped areas in engines with named namespaces. */
   namespaceKind?: 'schema' | 'database';
   /** True when the driver cannot expose FK metadata. */
@@ -33,8 +38,12 @@ export interface BuildErDiagramOptions {
   foreignKeysUnsupported?: boolean;
 }
 
+function identifier(name: string): string {
+  return /[."]/.test(name) ? `"${name.replace(/"/g, '""')}"` : name;
+}
+
 export function erTableId(schema: string | undefined, table: string): string {
-  return schema ? `${schema}.${table}` : table;
+  return schema ? `${identifier(schema)}.${identifier(table)}` : identifier(table);
 }
 
 /**
@@ -85,19 +94,17 @@ export function buildErDiagramData(
   visit(schemaObjects);
   tables.sort((left, right) => left.id.localeCompare(right.id));
 
-  const tableIds = new Set(tables.map(table => table.id));
-  const visibleForeignKeys = foreignKeys.filter(foreignKey => {
-    const source = erTableId(foreignKey.sourceSchema, foreignKey.sourceTable);
-    const target = erTableId(foreignKey.targetSchema, foreignKey.targetTable);
-    return tableIds.has(source) && tableIds.has(target);
-  });
-
   const tableById = new Map(tables.map(table => [table.id, table]));
-  for (const foreignKey of visibleForeignKeys) {
-    const source = tableById.get(erTableId(foreignKey.sourceSchema, foreignKey.sourceTable));
-    const sourceColumns = new Set(foreignKey.sourceColumns);
-    for (const column of source?.columns ?? []) {
-      if (sourceColumns.has(column.name)) column.foreignKey = true;
+  const visibleForeignKeys: ErLink[] = [];
+  for (const key of foreignKeys) {
+    const source = tableById.get(erTableId(key.sourceSchema, key.sourceTable));
+    const target = erTableId(key.targetSchema, key.targetTable);
+    if (!source || !tableById.has(target)) continue;
+
+    const { name, sourceColumns, targetColumns, onDelete, onUpdate } = key;
+    visibleForeignKeys.push({ name, source: source.id, target, sourceColumns, targetColumns, onDelete, onUpdate });
+    for (const column of source.columns) {
+      if (sourceColumns.includes(column.name)) column.foreignKey = true;
     }
   }
 
