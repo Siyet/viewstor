@@ -126,6 +126,30 @@ describe.skipIf(!password)('SQL Server 2022 E2E', () => {
     }
   });
 
+  it('preserves column names and order in composite indexes and constraints', async () => {
+    const tree = `[${namespace}].[tree]`;
+    try {
+      await run(`CREATE TABLE ${tree} (
+        [a,key] int NOT NULL, [z,"key] int NOT NULL, [parent,a] int, [parent,\\z] int, extra int,
+        CONSTRAINT pk_tree PRIMARY KEY ([z,"key], [a,key]),
+        CONSTRAINT uq_tree UNIQUE ([a,key], [z,"key]),
+        CONSTRAINT fk_tree FOREIGN KEY ([parent,\\z], [parent,a]) REFERENCES ${tree} ([z,"key], [a,key])
+      )`);
+      await run(`CREATE INDEX ix_tree ON ${tree} ([parent,a], [parent,\\z]) INCLUDE (extra)`);
+
+      const { indexes, constraints } = await driver.getTableObjects('tree', namespace);
+      expect(indexes.find(i => i.name === 'ix_tree')?.columns).toEqual(['parent,a', 'parent,\\z']);
+      expect(constraints.find(c => c.name === 'pk_tree')?.columns).toEqual(['z,"key', 'a,key']);
+      expect(constraints.find(c => c.name === 'uq_tree')?.columns).toEqual(['a,key', 'z,"key']);
+      expect(constraints.find(c => c.name === 'fk_tree')).toMatchObject({
+        columns: ['parent,\\z', 'parent,a'],
+        referencedColumns: ['z,"key', 'a,key'],
+      });
+    } finally {
+      await run(`DROP TABLE IF EXISTS ${tree}`);
+    }
+  });
+
   it('recreates identity, function defaults and persisted computed columns from DDL', async () => {
     const ddl = await driver.getDDL('items', 'table', namespace);
     await run(ddl.replace(table, copy));
