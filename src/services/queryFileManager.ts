@@ -70,6 +70,7 @@ export class QueryFileManager {
     await vscode.window.showTextDocument(uri, {
       viewColumn: vscode.ViewColumn.One,
       preview: false,
+      selection: initialContent ? undefined : new vscode.Range(1, 0, 1, 0),
     });
 
     this.updateContextKey(vscode.window.activeTextEditor);

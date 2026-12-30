@@ -224,6 +224,28 @@ suite('SQLite JSON editor', () => {
 // ============================================================
 
 suite('Unified Query Editor', () => {
+  test('a blank query accepts a MongoDB command below the connection header', async () => {
+    const ext = vscode.extensions.getExtension('Siyet.viewstor');
+    assert.ok(ext);
+    const { queryFileManager } = await ext.activate();
+    const uri = await queryFileManager.createTempQuery('mongo', 'inventory');
+    try {
+      const editor = vscode.window.activeTextEditor;
+      assert.ok(editor);
+      assert.strictEqual(editor.document.uri.toString(), uri.toString());
+      assert.ok(editor.selection.isEmpty);
+      const command = 'db.orders.find({})';
+      assert.ok(await editor.edit(edit => edit.replace(editor.selection, command)));
+      assert.strictEqual(editor.document.lineAt(0).text, '-- viewstor:connectionId=mongo&database=inventory');
+      assert.strictEqual(queryFileManager.getQueryText(editor.document), command);
+    } finally {
+      if (vscode.window.activeTextEditor?.document.uri.toString() === uri.toString()) {
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      }
+      cleanup(uri.fsPath);
+    }
+  });
+
   test('temp query file has metadata on first line', async () => {
     const filePath = createTempSqlFile(`uqe_meta_${Date.now()}.sql`,
       '-- viewstor:connectionId=test-conn&database=mydb\nSELECT 1;');
