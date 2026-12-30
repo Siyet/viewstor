@@ -62,7 +62,20 @@ describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
       registerTableCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext,
         { connectionManager, resultPanelManager } as unknown as CommandContext);
 
-      const sql = 'SELECT generate_series(1, 1500) AS id ORDER BY id';
+      expect((await driver.execute('CREATE TEMP TABLE items AS SELECT generate_series(1, 25) AS id')).error).toBeUndefined();
+      const sql = 'SELECT id FROM items ORDER BY id';
+      const open = async () => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._openTableDataFromMcp',
+          'pg', 'customers', 'public', undefined, sql + ' LIMIT 250', true);
+        return postMessage.mock.calls[0][1];
+      };
+      expect(await open()).toMatchObject({ rowCount: 25, totalPages: 1 });
+      expect((await driver.execute('INSERT INTO items SELECT generate_series(26, 1500)')).error).toBeUndefined();
+      const first = await open();
+      expect(first).toMatchObject({ rowCount: 250, currentPage: 0, totalPages: 3, singlePage: false });
+      expect(first.rows).toHaveLength(100);
+
       const run = async (suffix: string, page = 0) => {
         postMessage.mockClear();
         await vscode.commands.executeCommand('viewstor._runCustomTableQuery',
@@ -77,12 +90,6 @@ describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
       expect(offset.rows.map((r: { id: number }) => r.id)).toEqual(Array.from({ length: 120 }, (_, i) => i + 11));
       expect(await run(' LIMIT 1200 OFFSET 0')).toMatchObject({ rowCount: 1000, truncated: true, singlePage: true });
 
-      postMessage.mockClear();
-      await vscode.commands.executeCommand('viewstor._openTableDataFromMcp',
-        'pg', 'customers', 'public', undefined, sql + ' LIMIT 250', true);
-      const first = postMessage.mock.calls[0][1];
-      expect(first).toMatchObject({ rowCount: 250, currentPage: 0, totalPages: 3, singlePage: false });
-      expect(first.rows).toHaveLength(100);
       const last = await run(' LIMIT 250', 2);
       expect(last.rows).toHaveLength(50);
       expect(last.rows[0]).toEqual({ id: 201 });

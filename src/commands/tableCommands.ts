@@ -285,7 +285,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
       });
     }),
 
-    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, page: number = 0, agentInitiated = false) => {
+    vscode.commands.registerCommand('viewstor._runCustomTableQuery', async (connectionId: string, tableName: string, schema: string | undefined, query: string, pageSize: number, databaseName?: string, explicitPanelKey?: string, requestedPage?: number, agentInitiated = false) => {
       const origin = connectionManager.get(connectionId);
       const allowed = () => !agentInitiated || (connectionManager.get(connectionId) === origin &&
         !connectionManager.getAgentAccessError(connectionId, 'data-read'));
@@ -304,6 +304,9 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           return;
         }
 
+        // Only navigation supplies a page. A fresh run must recount even if the SQL is unchanged.
+        if (requestedPage === undefined) customQueryCountCache.delete(panelKey);
+        const page = requestedPage ?? 0;
         const { baseQuery, userLimit, userOffset } = splitCustomQueryLimit(cleaned);
 
         let paginatedQuery: string;
@@ -476,7 +479,7 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
           if (!allowed()) return;
           await vscode.commands.executeCommand(
             'viewstor._runCustomTableQuery',
-            connectionId, tableName, schema, customQuery, pageSize, databaseName, panelKey, 0, true,
+            connectionId, tableName, schema, customQuery, pageSize, databaseName, panelKey, undefined, true,
           );
         }
       } catch (err) {
