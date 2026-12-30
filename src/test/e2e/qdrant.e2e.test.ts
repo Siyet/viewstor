@@ -67,6 +67,26 @@ describe('Qdrant collections', () => {
     }
   });
 
+  it('stores and filters payload strings containing escaped quotes', async () => {
+    await client.createCollection('books', { vectors: { size: 2, distance: 'Dot' } });
+    await client.upsert('books', { wait: true, points: [
+      { id: 1, vector: [1, 0], payload: { title: 'Ada West \\ team' } },
+    ] });
+    const title = 'Ada "West" \\ team';
+    const value = JSON.stringify(title);
+    const saved = await driver.execute(`UPSERT books id=42 vector=[1,0] title=${value} active=true`);
+    expect(saved.error).toBeUndefined();
+    const match = await driver.execute(`FILTER books payload.title=${value} limit=1`);
+    expect(match.error).toBeUndefined();
+    expect(match.rows).toMatchObject([{ id: 42, title, active: true }]);
+
+    const malformed = String.raw`UPSERT books id=42 vector=[0,1] title="unfinished\"`;
+    expect((await driver.execute(malformed)).error).toBeTruthy();
+    const points = await client.retrieve('books', { ids: [42], with_payload: true, with_vector: true });
+    expect(points[0].payload).toEqual({ title, active: true });
+    expect(points[0].vector).toEqual([1, 0]);
+  });
+
   it('waits for writes, rejects malformed changes and preserves read-only data', async () => {
     const id = 'cf98b720-6f00-49f2-8d95-d7678d463adb';
     expect((await driver.execute('UPSERT docs id=' + id + ' vector=[0,1] title="true"')).error).toBeUndefined();

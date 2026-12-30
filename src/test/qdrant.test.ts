@@ -87,6 +87,12 @@ describe('parseQdrantCommand', () => {
       expect(() => parseQdrantCommand('FILTER docs ' + suffix)).toThrow();
     });
 
+    it('keeps escaped quotes and a trailing backslash inside a single filter value', () => {
+      const result = parseQdrantCommand(String.raw`FILTER docs payload.x="a\" limit=1\\" limit=5`);
+      expect(result?.filter).toEqual({ must: [{ key: 'x', match: { value: 'a" limit=1\\' } }] });
+      expect(result?.options.limit).toBe('5');
+    });
+
     it('keeps equals signs inside quoted strings', () => {
       expect(parseQdrantCommand('FILTER docs payload.x="limit=1"')?.filter).toEqual({
         must: [{ key: 'x', match: { value: 'limit=1' } }],
