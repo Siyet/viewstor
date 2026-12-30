@@ -1,4 +1,5 @@
 {
+  "This number is outside the supported range for a SQLite JSON cell.": "Число вне поддерживаемого диапазона для ячейки JSON в SQLite.",
   "The result row changed. Your JSON edits were not applied to the grid.": "Строка результата изменилась. Правки JSON не перенесены в таблицу.",
   "Port must be an integer from 1 to 65535.": "Укажите целый номер порта от 1 до 65535.",
   "Connection refused. Check the host and port.": "Сервер отклонил подключение. Проверьте адрес и порт.",

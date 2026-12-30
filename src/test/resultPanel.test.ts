@@ -649,7 +649,7 @@ describe('Result controls', () => {
   });
 
   it('keeps SQLite JSON editor saves as text and opens binary values without a save target', () => {
-    const col = { name: 'payload', dataType: 'JsOn' };
+    const col = { name: 'payload', dataType: 'json' };
     const pageRows: Record<string, unknown>[] = [{ id: 7, payload: '{}' }];
     const html = buildResultHtml(makeResult([col], pageRows), { databaseType: 'sqlite' });
     const script = [
@@ -671,9 +671,9 @@ describe('Result controls', () => {
     });
     const receive = window.addEventListener.mock.calls[0][1];
     open('{}', 0, col);
-    for (const value of ['true', 'null', null, [1, null], { a: 2 }]) {
-      receive({ data: { ...postMessage.mock.calls[0][0], type: 'applyJsonEdit', newValue: value } });
-      expect(pendingEdits.get('0').changes.payload).toBe(JSON.stringify(value));
+    for (const newValue of ['"true"', '"null"', 'null', '[1, null]', '{"i":9007199254740993}']) {
+      receive({ data: { ...postMessage.mock.calls[0][0], type: 'applyJsonEdit', newValue } });
+      expect(pendingEdits.get('0').changes.payload).toBe(newValue);
     }
     pageRows[0].payload = { type: 'Buffer', data: [12] };
     open('{"type":"Buffer","data":[12]}', 0, col);

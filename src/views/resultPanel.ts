@@ -304,6 +304,7 @@ export class ResultPanelManager {
               rowId: msg.rowId,
               colName: msg.colName,
               colDataType: msg.colDataType,
+              preserveText: ctx.databaseType === 'sqlite',
             });
           }
           break;
@@ -1799,8 +1800,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       if (colIdx >= 0) {
         var col = columns[colIdx];
         var td = document.querySelector('td[data-row="' + msg.rowIdx + '"][data-col="' + colIdx + '"]');
-        const value = IS_SQLITE ? JSON.stringify(msg.newValue) : msg.newValue;
-        if (td) finishEdit(td, col, msg.rowIdx, value);
+        if (td) finishEdit(td, col, msg.rowIdx, msg.newValue);
       }
     }
     if (msg.type === 'updateData') {
