@@ -62,22 +62,12 @@
     return getComputedStyle(document.body).getPropertyValue(name).trim() || fallback;
   }
 
-  function tableId(schema, table) {
-    return schema ? `${schema}.${table}` : table;
-  }
-
-  function edgeEndpoints(foreignKey) {
-    return [
-      tableId(foreignKey.sourceSchema, foreignKey.sourceTable),
-      tableId(foreignKey.targetSchema, foreignKey.targetTable),
-    ];
-  }
-
   function matchingTables(value) {
     const terms = String(value || '').trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return [];
     return data.tables.filter(entity => {
-      const searchable = [entity.id, entity.name, ...entity.columns.map(column => column.name)]
+      const qualified = entity.schema ? `${entity.schema}.${entity.name}` : entity.name;
+      const searchable = [entity.id, qualified, ...entity.columns.map(column => column.name)]
         .join('\n')
         .toLocaleLowerCase();
       return terms.every(term => searchable.includes(term));
@@ -179,7 +169,7 @@
   }
 
   function linkFor(foreignKey) {
-    const [source, target] = edgeEndpoints(foreignKey);
+    const { source, target } = foreignKey;
     const sourceColumns = Array.isArray(foreignKey.sourceColumns) ? foreignKey.sourceColumns : [];
     const targetColumns = Array.isArray(foreignKey.targetColumns) ? foreignKey.targetColumns : [];
     const mapping = sourceColumns.map((column, index) =>
@@ -999,29 +989,19 @@
   }
 
   function graphScope() {
-    const allEntityIds = new Set(data.tables.map(entity => entity.id));
-    const allForeignKeys = data.foreignKeys.filter(foreignKey => {
-      const [source, target] = edgeEndpoints(foreignKey);
-      return allEntityIds.has(source) && allEntityIds.has(target);
-    });
-
-    if (!isolatedTableId || !allEntityIds.has(isolatedTableId)) {
+    if (!isolatedTableId || !data.tables.some(table => table.id === isolatedTableId)) {
       isolatedTableId = undefined;
-      return { tables: data.tables, foreignKeys: allForeignKeys };
+      return data;
     }
 
     const visibleIds = new Set([isolatedTableId]);
-    for (const foreignKey of allForeignKeys) {
-      const [source, target] = edgeEndpoints(foreignKey);
+    for (const { source, target } of data.foreignKeys) {
       if (source === isolatedTableId) visibleIds.add(target);
       if (target === isolatedTableId) visibleIds.add(source);
     }
     return {
       tables: data.tables.filter(entity => visibleIds.has(entity.id)),
-      foreignKeys: allForeignKeys.filter(foreignKey => {
-        const [source, target] = edgeEndpoints(foreignKey);
-        return visibleIds.has(source) && visibleIds.has(target);
-      }),
+      foreignKeys: data.foreignKeys.filter(({ source, target }) => visibleIds.has(source) && visibleIds.has(target)),
     };
   }
 
