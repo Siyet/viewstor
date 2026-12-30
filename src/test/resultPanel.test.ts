@@ -563,6 +563,56 @@ describe('buildResultHtml — inline JS syntax', () => {
 });
 
 describe('Result controls', () => {
+  it('pages and sorts the displayed query without running or overwriting a draft', async () => {
+    const query = 'SELECT id FROM items LIMIT 250';
+    const html = buildResultHtml(makeResult([{ name: 'id', dataType: 'integer' }], []), {
+      connectionId: 'pg', tableName: 'items', databaseType: 'postgresql', queryMode: true, query,
+    });
+    const script = [
+      html.slice(html.indexOf('  async function handleSortClick'), html.indexOf('  // --- Editing ---')),
+      html.slice(html.indexOf('  // --- Pagination'), html.indexOf('  document.getElementById(\'prevPage\').addEventListener')),
+      html.slice(html.indexOf('  var queryInput ='), html.indexOf('  var queryRunBtn =')),
+      '({ goPage, handleSortClick })',
+    ].join('\n');
+    const postMessage = vi.fn();
+    const queryInput = { value: query };
+    const { goPage, handleSortClick } = vm.runInNewContext(script, {
+      columns: [{ name: 'id' }], sortColumns: [], pageSize: 100,
+      currentPage: 0, totalPages: 3, IS_TABLE_MODE: true, IS_QUERY_MODE: true,
+      IS_MYSQL: false, IS_MSSQL: false, confirmNavigation: () => true,
+      document: { getElementById: () => queryInput },
+      vscode: { postMessage }, showLoading: vi.fn(), updateQueryHighlight: vi.fn(),
+    });
+    const draft = 'SELECT id FROM items WHERE id > 700';
+    queryInput.value = draft;
+    await goPage(1);
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'changePage', customQuery: query, orderBy: [], pageSize: 100, page: 1,
+    });
+    await handleSortClick(0, false);
+    expect(queryInput.value).toBe(draft);
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'runCustomQuery', query: 'SELECT id FROM items ORDER BY id ASC LIMIT 250', pageSize: 100,
+    });
+  });
+
+  it('exports editor rows in memory even when a primary key enables table editing', async () => {
+    const { commands } = await import('vscode');
+    const manager = new ResultPanelManager({
+      extensionPath: '/extension', workspaceState: { get: vi.fn() },
+    } as unknown as import('vscode').ExtensionContext);
+    const result = makeResult([{ name: 'id', dataType: 'integer' }], [{ id: 351 }]);
+    manager.show(result, 'Editor', {
+      queryMode: true, query: 'SELECT id FROM items WHERE id = 351',
+      tableName: 'items', connectionId: 'pg', pkColumns: ['id'],
+    });
+    const [panel] = manager.getPanelsForTesting();
+    const receive = vi.mocked(panel.webview.onDidReceiveMessage).mock.calls[0][0];
+    const data = { format: 'json', columns: result.columns, rows: result.rows };
+    await receive({ type: 'exportAllData', ...data });
+    expect(commands.executeCommand).toHaveBeenCalledWith('viewstor.exportResults', data);
+  });
+
   it('restores widths only in the original database and ignores malformed sizes', async () => {
     const store = new Map<string, unknown>();
     const context = {

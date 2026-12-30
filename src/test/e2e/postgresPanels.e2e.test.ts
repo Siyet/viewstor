@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
 import * as vscode from 'vscode';
+import { registerExportCommands } from '../../commands/exportCommands';
 import { registerSchemaCommands } from '../../commands/schemaCommands';
 import { CommandContext, setOutputChannel } from '../../commands/shared';
 import { registerTableCommands } from '../../commands/tableCommands';
@@ -31,6 +32,8 @@ vi.mock('vscode', () => ({
   window: {
     createTextEditorDecorationType: vi.fn(),
     showTextDocument: vi.fn(),
+    showQuickPick: async () => ({ value: 'editor' }),
+    showWarningMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     withProgress: (_options: unknown, run: () => unknown) => run(),
     createWebviewPanel: (_type: string, title: string) => ({
@@ -100,6 +103,49 @@ describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
       expect(execute.mock.calls[0][0]).toContain('COUNT(*)');
       expect(fallback).toMatchObject({ rowCount: 200, totalPages: 2, isEstimatedCount: false });
       expect(fallback.rows).toHaveLength(100);
+    } finally {
+      await driver.disconnect();
+      await stopTestStack(stack);
+    }
+  });
+
+  it('exports the successful query with the original filter, literal, limits and offset', async () => {
+    const stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const driver = new PostgresDriver();
+    try {
+      const config = { ...stack.pg!, id: 'pg', type: 'postgresql' as const, name: 'PG' };
+      await driver.connect(config);
+      const postMessage = vi.fn();
+      const context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+      const ctx = {
+        connectionManager: { get: () => ({ config }), getDriver: () => driver },
+        resultPanelManager: { postMessage },
+      } as unknown as CommandContext;
+      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      registerTableCommands(context, ctx);
+      registerExportCommands(context, ctx);
+
+      const sql = 'SELECT generate_series(1, 1500) AS id';
+      const exportRows = async (query: string) => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._runCustomTableQuery', 'pg', 'customers', 'public', query, 100);
+        const update = postMessage.mock.calls[0][1];
+        expect(update.customQuery).toBe(query);
+        const show = vi.mocked(vscode.window.showTextDocument);
+        show.mockClear();
+        await vscode.commands.executeCommand('viewstor._exportAllData', 'pg', 'customers', 'public', 'json', [], update.customQuery);
+        return JSON.parse(String(show.mock.calls[0][0]));
+      };
+
+      expect(await exportRows(sql + ' ORDER BY id LIMIT 2 OFFSET 350')).toEqual([{ id: 351 }, { id: 352 }]);
+      expect(await exportRows(`SELECT 'LIMIT 1' AS note, id FROM (${sql} LIMIT 3) t WHERE id > 1 ORDER BY id`))
+        .toEqual([{ note: 'LIMIT 1', id: 2 }, { note: 'LIMIT 1', id: 3 }]);
+      expect(await exportRows(sql + ' ORDER BY id LIMIT 250')).toHaveLength(250);
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+      const rows = await exportRows(sql + ' ORDER BY id LIMIT 1200 OFFSET 50');
+      expect(rows).toHaveLength(1000);
+      expect(rows.at(-1)).toEqual({ id: 1050 });
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledOnce();
     } finally {
       await driver.disconnect();
       await stopTestStack(stack);

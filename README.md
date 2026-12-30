@@ -139,14 +139,14 @@ The standalone MCP server uses its own directory in `~/.viewstor/adapters`. When
 - Inline editing with PK-based `UPDATE`, type-aware SQL (numeric PKs without quotes, `::jsonb` cast)
 - **Add / delete rows** — insert with DEFAULT values, delete from toolbar or right-click context menu
 - **Resizable columns** — drag a header edge or double-click it to fit the visible values. Viewstor remembers column widths for each table in your workspace.
-- **Refresh button** — re-run current query without page reload
+- **Refresh button** — reload the displayed results. Paging, sorting, refresh and export leave unsubmitted SQL alone. Use **Run** to apply edits in the SQL bar. Clear the SQL bar and refresh to return to the table.
 - Column sorting (shift-click for multi-column); manual `ORDER BY` in the SQL bar syncs back to the header indicators
 - Cell selection with drag, Shift+Click range, resize handle
 - Search with `Ctrl+F`, Enter to cycle matches
 
 ### Export & Copy
 
-- Export all rows (not just current page) — CSV, TSV, JSON, Markdown
+- Export to CSV, TSV, JSON or Markdown. Table browser exports use the last successful query, including its filters and limits. PostgreSQL, SQLite and ClickHouse exports include up to 1,000 rows. MySQL and SQL Server exports include up to 100,000 rows. SQL editor results export the rows in the panel.
 - Right-click cells → Copy as CSV / TSV / Markdown / JSON
 - `Ctrl+C` copies selected cells as TSV
 
