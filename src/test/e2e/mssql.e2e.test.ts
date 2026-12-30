@@ -91,6 +91,35 @@ describe.skipIf(!password)('SQL Server 2022 E2E', () => {
     expect(stats.find(stat => stat.key === 'index_size')?.value).toBeGreaterThan(0);
   });
 
+  it('keeps dotted names distinct and shows composite keys without reordering columns', async () => {
+    const dotted = `[${namespace}].[sales.items]`;
+    const view = `[${namespace}.sales].[items]`;
+    await run(`CREATE SCHEMA [${namespace}.sales]`);
+    try {
+      await run(`CREATE TABLE ${dotted} (
+        zone int NOT NULL, memo nvarchar(40) NULL, account int NOT NULL, tag int NOT NULL UNIQUE,
+        PRIMARY KEY (account, zone)
+      )`);
+      await run(`CREATE VIEW ${view} AS SELECT memo AS note FROM ${dotted}`);
+      const schemas = await driver.getSchema();
+      const relations = (name: string) => schemas.find(schema => schema.name === name)?.children;
+      const sales = relations(namespace)?.find(item => item.name === 'sales.items');
+      expect(sales?.children?.map(c => [c.name, c.detail, !!c.notNullable])).toEqual([
+        ['zone', 'int (PK)', false],
+        ['memo', 'nvarchar(40)', false],
+        ['account', 'int (PK)', false],
+        ['tag', 'int', true],
+      ]);
+      expect(relations(`${namespace}.sales`)).toMatchObject([
+        { name: 'items', type: 'view', children: [{ name: 'note', detail: 'nvarchar(40)' }] },
+      ]);
+    } finally {
+      await run(`DROP VIEW IF EXISTS ${view}`);
+      await run(`DROP TABLE IF EXISTS ${dotted}`);
+      await run(`DROP SCHEMA [${namespace}.sales]`);
+    }
+  });
+
   it('recreates identity, function defaults and persisted computed columns from DDL', async () => {
     const ddl = await driver.getDDL('items', 'table', namespace);
     await run(ddl.replace(table, copy));
