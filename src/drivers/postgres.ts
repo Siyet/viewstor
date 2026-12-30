@@ -373,13 +373,15 @@ export class PostgresDriver implements DatabaseDriver {
   async getDDL(name: string, type: string, schema = 'public'): Promise<string> {
     switch (type) {
       case 'table': {
-        // Reconstruct CREATE TABLE from information_schema
         const colsRes = await this.client!.query(`
-          SELECT column_name, data_type, is_nullable, column_default,
-                 character_maximum_length, numeric_precision, numeric_scale
-          FROM information_schema.columns
-          WHERE table_schema = $1 AND table_name = $2
-          ORDER BY ordinal_position
+          SELECT c.column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                 c.is_nullable, c.column_default
+          FROM information_schema.columns c
+          JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+          JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.ordinal_position
+          WHERE c.table_schema = $1 AND c.table_name = $2
+          ORDER BY c.ordinal_position
         `, [schema, name]);
 
         const pkRes = await this.client!.query(`
@@ -397,10 +399,8 @@ export class PostgresDriver implements DatabaseDriver {
           data_type: string;
           is_nullable: string;
           column_default: string | null;
-          character_maximum_length: number | null;
         }) => {
           let def = `  "${r.column_name}" ${r.data_type}`;
-          if (r.character_maximum_length) def += `(${r.character_maximum_length})`;
           if (r.column_default) def += ` DEFAULT ${r.column_default}`;
           if (r.is_nullable === 'NO') def += ' NOT NULL';
           return def;
