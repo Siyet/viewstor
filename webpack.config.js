@@ -109,11 +109,17 @@ module.exports = (_env, argv) => {
         },
       }],
     },
-    entry: './src/webview/sql-editor/index.ts',
+    entry: {
+      'sql-editor-view': '@codemirror/view',
+      'sql-editor': {
+        import: './src/webview/sql-editor/index.ts',
+        dependOn: 'sql-editor-view',
+        library: { name: 'ViewstorSqlEditor', type: 'window' },
+      },
+    },
     output: {
       path: path.resolve(__dirname, 'dist/scripts'),
-      filename: 'sql-editor.js',
-      library: { name: 'ViewstorSqlEditor', type: 'window' },
+      filename: '[name].js',
     },
     devtool: isDev ? 'source-map' : false,
   },

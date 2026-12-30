@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vm from 'vm';
@@ -7,12 +7,15 @@ const SCRIPT_PATH = path.join(__dirname, '..', 'webview', 'scripts', 'sql-highli
 
 interface SqlHighlightApi {
   highlightSql(value: unknown): string;
+  loadOnFocus(inputs: (EventTarget & { value: string })[], src: string, ready: (editor: unknown, initial: string[]) => void): void;
 }
 
-function load(): { browserApi: SqlHighlightApi; commonJsApi: SqlHighlightApi; source: string } {
+function load(document?: object): { browserApi: SqlHighlightApi; commonJsApi: SqlHighlightApi; source: string } {
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8');
   const sandbox = {
-    window: {} as { ViewstorSql?: SqlHighlightApi },
+    document,
+    URL,
+    window: { ViewstorSql: undefined as SqlHighlightApi | undefined, ViewstorSqlEditor: { attach: vi.fn() } },
     module: { exports: {} as SqlHighlightApi },
     globalThis: {},
     Set,
@@ -160,7 +163,44 @@ describe('highlightSql output safety and fidelity', () => {
   });
 });
 
+function editorFixture() {
+  const scripts: (EventTarget & { src: string; async: boolean })[] = [];
+  const { browserApi } = load({
+    createElement: () => new EventTarget(),
+    head: { append: (...nodes: typeof scripts) => scripts.push(...nodes) },
+  });
+  const inputs = ['left', 'right'].map(value => Object.assign(new EventTarget(), { value }));
+  const ready = vi.fn();
+  browserApi.loadOnFocus(inputs, 'https://example.org/scripts/sql-editor.js', ready);
+  return { inputs, scripts, ready };
+}
+
 describe('Result and Diff consumer contracts', () => {
+  it('loads both editor scripts once on first focus and preserves pending edits', () => {
+    const { inputs, scripts, ready } = editorFixture();
+    expect(scripts).toHaveLength(0);
+    inputs[1].dispatchEvent(new Event('focus'));
+    inputs[0].dispatchEvent(new Event('focus'));
+    expect(scripts.map(script => [script.src, script.async])).toEqual([
+      ['https://example.org/scripts/sql-editor-view.js', false],
+      ['https://example.org/scripts/sql-editor.js', false],
+    ]);
+    inputs[1].value = 'edited';
+    scripts[0].dispatchEvent(new Event('load'));
+    expect(ready).not.toHaveBeenCalled();
+    scripts[1].dispatchEvent(new Event('load'));
+    expect(ready).toHaveBeenCalledOnce();
+    expect(ready).toHaveBeenCalledWith(expect.anything(), ['left', 'right']);
+    expect(inputs[1].value).toBe('edited');
+  });
+
+  it.each([0, 1])('keeps the text area usable if an editor script fails', failed => {
+    const { inputs, scripts, ready } = editorFixture();
+    inputs[0].dispatchEvent(new Event('focus'));
+    scripts.forEach((script, i) => script.dispatchEvent(new Event(i === failed ? 'error' : 'load')));
+    expect(ready).not.toHaveBeenCalled();
+  });
+
   it('contains no legacy tokenizer implementation in either consumer', () => {
     const resultSource = fs.readFileSync(path.join(__dirname, '..', 'views', 'resultPanel.ts'), 'utf8');
     const diffSource = fs.readFileSync(path.join(__dirname, '..', 'webview', 'scripts', 'diff-panel.js'), 'utf8');
