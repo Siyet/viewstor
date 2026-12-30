@@ -20,6 +20,18 @@ describe('shared copy menu', () => {
     ]);
   });
 
+  it('keeps pipes and line breaks inside Markdown headers and cells', () => {
+    const headers = ['a|b', 'x\ny'];
+    const rows = [['c|de', '1\r\n2'], ['\\|', '3\r4']];
+    expect(grid.copyAsText(headers, rows, 'md')).toBe([
+      '| a\\|b  | x<br>y |',
+      '|-------|--------|',
+      '| c\\|de | 1<br>2 |',
+      '| \\\\\\|  | 3<br>4 |',
+    ].join('\n'));
+    expect(grid.copyAsText(headers, rows, 'tsv-header')).toBe('a|b\tx\ny\nc|de\t1\r\n2\n\\|\t3\r4');
+  });
+
   it('quotes CSV headers, line breaks and double quotes', () => {
     expect(grid.copyAsText(['a,b'], [['a"b'], ['a\nb'], ['a\rb']], 'csv'))
       .toBe('"a,b"\n"a""b"\n"a\nb"\n"a\rb"');

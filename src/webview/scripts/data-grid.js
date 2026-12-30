@@ -26,11 +26,33 @@
         return values.join(', ');
       }
       case 'md': {
-        const widths = headers.map(h => Math.max(3, h.length));
-        for (const row of rows) row.forEach((v, i) => { widths[i] = Math.max(widths[i], v.length); });
-        const line = row => '| ' + row.map((v, i) => v.padEnd(widths[i])).join(' | ') + ' |';
-        return line(headers) + '\n|' + widths.map(w => '-'.repeat(w + 2)).join('|') + '|\n' +
-          rows.map(line).join('\n');
+        const special = /[\\|\r\n]/;
+        const widths = headers.map(() => 3);
+        function prepare(row) {
+          let cells = row;
+          for (let i = 0; i < row.length; i++) {
+            let text = row[i];
+            if (special.test(text)) {
+              if (cells === row) cells = row.slice();
+              text = text.replace(/[\\|]/g, '\\$&').replace(/\r\n?|\n/g, '<br>');
+              cells[i] = text;
+            }
+            widths[i] = Math.max(widths[i], text.length);
+          }
+          return cells;
+        }
+        const names = prepare(headers);
+        const cells = rows.map(prepare);
+        const parts = new Array(widths.length);
+        function line(row) {
+          for (let i = 0; i < row.length; i++) {
+            parts[i] = row[i].padEnd(widths[i]);
+          }
+          if (parts.length !== row.length) parts.length = row.length;
+          return '| ' + parts.join(' | ') + ' |';
+        }
+        return line(names) + '\n|' + widths.map(w => '-'.repeat(w + 2)).join('|') + '|\n' +
+          cells.map(line).join('\n');
       }
       case 'json':
         return JSON.stringify(rows.map(row => {
