@@ -604,7 +604,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   var _phraseIdx = 0;
   var _phraseInterval = null;
 
-  let selectedCells = new Set();
+  const selectedCells = new Set();
+  let selectionRevision = 0;
   let anchorCell = null;
 
   // --- Lightweight JSON syntax highlighting ---
@@ -792,6 +793,13 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   function renderPage() {
+    // Replacing the cells removes the visible selection. Drop its row indices too.
+    selectedCells.clear();
+    anchorCell = null;
+    isDragging = isResizing = didDrag = false;
+    selectionChanged();
+    closeContextMenu();
+
     const offset = currentPage * pageSize;
     const body = document.getElementById('dataBody');
     const classes = columns.map(c => dataTypeClass(c.dataType));
@@ -834,6 +842,13 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     document.getElementById('footerNext').disabled = currentPage >= totalPages - 1;
 
     attachCellHandlers();
+  }
+
+  function selectionChanged() {
+    selectionRevision++;
+    const disabled = selectedCells.size === 0;
+    document.getElementById('deleteRowBtn').disabled = disabled;
+    document.getElementById('footerDeleteRowBtn').disabled = disabled;
   }
 
   function attachCellHandlers() {
@@ -991,12 +1006,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         brTd.appendChild(handle);
       }
     }
-    // Toggle delete row buttons
-    var noSel = selectedCells.size === 0;
-    var delBtn = document.getElementById('deleteRowBtn');
-    if (delBtn) delBtn.disabled = noSel;
-    var fDelBtn = document.getElementById('footerDeleteRowBtn');
-    if (fDelBtn) fDelBtn.disabled = noSel;
+    selectionChanged();
   }
 
   // --- Context menu ---
@@ -1072,8 +1082,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.shiftKey) {
       if (IS_READONLY || selectedCells.size === 0) return;
       e.preventDefault();
+      const revision = selectionRevision;
       navigator.clipboard.readText().then(function(text) {
-        if (!text) return;
+        if (!text || revision !== selectionRevision) return;
         performPaste(text);
       }).catch(function() {});
     }
@@ -1766,6 +1777,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       if (msg.isEstimatedCount !== undefined) IS_ESTIMATED_COUNT = msg.isEstimatedCount;
       pendingEdits.clear();
       pendingNewRows.clear();
+      undoStack.length = 0;
 
       // Check if recently inserted rows are in the refreshed data
       _outOfQueryRows = [];

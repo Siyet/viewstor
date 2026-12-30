@@ -563,6 +563,42 @@ describe('buildResultHtml — inline JS syntax', () => {
 });
 
 describe('Result controls', () => {
+  it('cannot delete or undo against a replacement row at the same position', () => {
+    const columns = [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }];
+    const html = buildResultHtml(makeResult(columns, []), { connectionId: 'pg', tableName: 'items' });
+    const script = [
+      html.slice(html.indexOf('  function renderPage()'), html.indexOf('  function attachCellHandlers()')),
+      html.slice(html.indexOf('  function performUndo()'), html.indexOf('  function performPaste(')),
+      html.slice(html.indexOf('  function sendDeleteRows()'), html.indexOf('  document.getElementById(\'deleteRowBtn\').addEventListener')),
+      html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
+    ].join('\n');
+    const buttons = { deleteRowBtn: { disabled: false }, footerDeleteRowBtn: { disabled: false } };
+    const postMessage = vi.fn();
+    const rows = [{ id: 101, name: 'second page' }];
+    const state = {
+      window: { addEventListener: vi.fn() }, vscode: { postMessage },
+      document: { getElementById: (id: keyof typeof buttons) => buttons[id] ?? {} },
+      selectedCells: new Set(['0:0']), selectionRevision: 0, anchorCell: { row: 0, col: 0 },
+      undoStack: [{ type: 'edit', rowIdx: 0, colName: 'name', oldVal: 'first page' }],
+      pendingEdits: new Map(), pendingNewRows: new Map(), pkColumns: ['id'],
+      IS_TABLE_MODE: true, IS_MYSQL: false, IS_ESTIMATED_COUNT: false, IS_READONLY: false,
+      jsonTypes: new Set(), isComplexValue: () => false, formatCell: String,
+      _lastInsertedRows: [], pageSize: 100, currentPage: 0, widths: new Map(),
+      dataTypeClass: vi.fn(), closeContextMenu: vi.fn(), renderHeader: vi.fn(),
+      attachCellHandlers: vi.fn(), updateSaveButtons: vi.fn(), hideLoading: vi.fn(),
+    };
+    const actions = vm.runInNewContext(script + '\n({ sendDeleteRows, performUndo })', state);
+    const receive = state.window.addEventListener.mock.calls[0][1];
+    receive({ data: { type: 'updateData', rows, columns, currentPage: 1, rowCount: 101 } });
+    actions.sendDeleteRows();
+    actions.performUndo();
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(rows[0].name).toBe('second page');
+    expect(state.anchorCell).toBeNull();
+    expect(buttons.deleteRowBtn.disabled).toBe(true);
+    expect(buttons.footerDeleteRowBtn.disabled).toBe(true);
+  });
+
   it('pages and sorts the displayed query without running or overwriting a draft', async () => {
     const query = 'SELECT id FROM items LIMIT 250';
     const html = buildResultHtml(makeResult([{ name: 'id', dataType: 'integer' }], []), {
