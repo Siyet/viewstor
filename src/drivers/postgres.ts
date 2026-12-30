@@ -194,8 +194,7 @@ export class PostgresDriver implements DatabaseDriver {
       LEFT JOIN (
         SELECT ku.table_schema, ku.table_name, ku.column_name
         FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage ku
-          ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+        JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
         WHERE tc.constraint_type = 'PRIMARY KEY'
       ) pk ON pk.table_schema = c.table_schema AND pk.table_name = c.table_name AND pk.column_name = c.column_name
       WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
@@ -386,8 +385,7 @@ export class PostgresDriver implements DatabaseDriver {
         const pkRes = await this.client!.query(`
           SELECT ku.column_name
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku
-            ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'PRIMARY KEY'
           ORDER BY ku.ordinal_position
         `, [schema, name]);
@@ -416,8 +414,7 @@ export class PostgresDriver implements DatabaseDriver {
         const uniqueRes = await this.client!.query(`
           SELECT tc.constraint_name, array_agg(ku.column_name ORDER BY ku.ordinal_position) AS columns
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku
-            ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'UNIQUE'
           GROUP BY tc.constraint_name
         `, [schema, name]);
@@ -429,7 +426,7 @@ export class PostgresDriver implements DatabaseDriver {
         const fkRes = await this.client!.query(`
           SELECT tc.constraint_name, ku.column_name, ccu.table_schema AS ref_schema, ccu.table_name AS ref_table, ccu.column_name AS ref_column
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'FOREIGN KEY'
         `, [schema, name]);
@@ -544,8 +541,7 @@ export class PostgresDriver implements DatabaseDriver {
       LEFT JOIN (
         SELECT ku.column_name
         FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage ku
-          ON tc.constraint_name = ku.constraint_name
+        JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
         WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'PRIMARY KEY'
       ) pk ON pk.column_name = c.column_name
       WHERE c.table_schema = $1 AND c.table_name = $2
@@ -750,8 +746,7 @@ export class PostgresDriver implements DatabaseDriver {
              rc.delete_rule, rc.update_rule,
              cc.check_clause
       FROM information_schema.table_constraints tc
-      LEFT JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+      LEFT JOIN information_schema.key_column_usage kcu USING (constraint_name, table_schema, table_name)
       LEFT JOIN information_schema.constraint_column_usage ccu
         ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
         AND tc.constraint_type = 'FOREIGN KEY'
