@@ -246,32 +246,37 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
         await tempFileManager.openSqlEditor(fullSql, {
           panelKey, connectionId, tableName, databaseName, context: sqlContext,
         });
-      } else {
-        const errors: string[] = [];
-        const insertedRows: Record<string, unknown>[] = [];
-        for (const sql of insertStatements) {
+        return 'preview';
+      }
+
+      // Execution is per statement. If only some writes succeed, don't retry those rows.
+      const saved: number[] = [];
+      const errors: string[] = [];
+      const insertedRows: Record<string, unknown>[] = [];
+      for (const [i, sql] of allStatements.entries()) {
+        const insert = i < inserts.length;
+        if (i === inserts.length && errors.length) break;
+        try {
           const result = await driver.execute(sql.replace(/;+\s*$/, ''));
-          if (result.error) errors.push(result.error);
-          else if (state?.config.type !== 'mysql' && result.rows.length > 0) insertedRows.push(...result.rows);
-        }
-        if (errors.length > 0) {
-          logAndShowError(vscode.l10n.t('Insert errors: {0}', errors.join('; ')));
-          return;
-        }
-        for (const sql of editStatements) {
-          const result = await driver.execute(sql.replace(/;+\s*$/, ''));
-          if (result.error) errors.push(result.error);
-        }
-        if (errors.length > 0) {
-          logAndShowError(vscode.l10n.t('Save errors: {0}', errors.join('; ')));
-        } else {
-          vscode.window.showInformationMessage(vscode.l10n.t('{0} row(s) saved.', allStatements.length));
-          if (insertedRows.length > 0) {
-            resultPanelManager.postMessage(panelKey, { type: 'insertedRows', rows: insertedRows });
+          if (result.error) {
+            errors.push(result.error);
+          } else {
+            saved.push(i);
+            if (insert && state?.config.type !== 'mysql' && result.rows.length) insertedRows.push(...result.rows);
           }
-          resultPanelManager.postMessage(panelKey, { type: 'rerunQuery' });
+        } catch (error) {
+          errors.push(String(error));
+          break;
         }
       }
+      if (errors.length) {
+        const message = saved.length < inserts.length ? vscode.l10n.t('Insert errors: {0}', errors.join('; '))
+          : vscode.l10n.t('Save errors: {0}', errors.join('; '));
+        logAndShowError(message);
+        return { savedIndexes: saved };
+      }
+      vscode.window.showInformationMessage(vscode.l10n.t('{0} row(s) saved.', allStatements.length));
+      return { insertedRows };
     }),
 
     vscode.commands.registerCommand('viewstor._deleteRows', async (connectionId: string, tableName: string, schema: string | undefined, pkColumns: string[], rows: Record<string, unknown>[], databaseName?: string, pkTypes?: Record<string, string>, explicitPanelKey?: string) => {
