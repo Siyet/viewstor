@@ -1,4 +1,5 @@
 {
+  "This number is outside the supported range for a SQLite JSON cell.": "此数字超出了 SQLite JSON 单元格支持的范围。",
   "The result row changed. Your JSON edits were not applied to the grid.": "结果行已更改。你的 JSON 编辑未应用到表格。",
   "Port must be an integer from 1 to 65535.": "端口必须是 1 到 65535 之间的整数。",
   "Connection refused. Check the host and port.": "连接被拒绝。请检查主机和端口。",

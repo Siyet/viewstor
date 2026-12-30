@@ -1,4 +1,5 @@
 {
+  "This number is outside the supported range for a SQLite JSON cell.": "이 숫자는 SQLite JSON 셀에서 지원하는 범위를 벗어납니다.",
   "The result row changed. Your JSON edits were not applied to the grid.": "결과 행이 변경되었습니다. JSON 편집 내용이 그리드에 적용되지 않았습니다.",
   "Port must be an integer from 1 to 65535.": "포트는 1에서 65535 사이의 정수여야 합니다.",
   "Connection refused. Check the host and port.": "연결이 거부되었습니다. 호스트와 포트를 확인하세요.",

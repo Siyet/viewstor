@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as vm from 'vm';
+import { TempFileManager } from '../../services/tempFileManager';
 
 const VIEWSTOR_DIR = path.join(os.homedir(), '.viewstor');
 const TMP_DIR = path.join(VIEWSTOR_DIR, 'tmp');
@@ -189,6 +190,32 @@ suite('Extension Activation', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const extensionModule = require('../../extension') as { deactivate: () => void };
     assert.doesNotThrow(() => extensionModule.deactivate(), 'deactivate() should not throw');
+  });
+});
+
+suite('SQLite JSON editor', () => {
+  test('keeps large numbers and duplicate keys intact when editing another field', async () => {
+    const api = await vscode.extensions.getExtension('Siyet.viewstor')!.activate();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewstor-json-'));
+    const manager = new TempFileManager({ globalStorageUri: vscode.Uri.file(dir) } as vscode.ExtensionContext, api.queryFileManager);
+    const original = '{"id":9007199254740993,"a":1,"a":2,"amount":1e999,"label":"old"}';
+    const saved = new Promise<unknown>(resolve => manager.setPostMessage((_, msg) => resolve(msg)));
+    try {
+      await manager.openJsonEditor(original, {
+        panelKey: 'items', rowIdx: 0, rowId: 'item', colName: 'payload', colDataType: 'json', preserveText: true,
+      });
+      const editor = vscode.window.activeTextEditor!;
+      assert.strictEqual(editor.document.getText(), original);
+      const start = original.indexOf('old');
+      const range = new vscode.Range(0, start, 0, start + 3);
+      assert.ok(await editor.edit(edit => edit.replace(range, 'new')));
+      assert.ok(await editor.document.save());
+      assert.strictEqual((await saved as { newValue: string }).newValue, original.replace('old', 'new'));
+    } finally {
+      await closeActiveEditor();
+      manager.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

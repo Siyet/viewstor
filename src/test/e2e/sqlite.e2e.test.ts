@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { buildUpdateSql } from '../../utils/queryHelpers';
 import { SqliteDriver } from '../../drivers/sqlite';
 import { ConnectionConfig } from '../../types/connection';
 import { runDriverInterfaceTests } from './helpers/driverTestSuite';
@@ -127,6 +128,22 @@ describe('SQLite Driver E2E', () => {
   // Shared interface tests
   runDriverInterfaceTests(() => driver, 'users');
 
+
+  it('writes JSON objects and arrays as SQLite text using the declared column types', async () => {
+    const setup = await driver.execute(`
+      CREATE TEMP TABLE documents (id INTEGER PRIMARY KEY, detail json, items jsonb);
+      INSERT INTO documents VALUES (1, '{}', '[]');
+    `);
+    expect(setup.error).toBeUndefined();
+    const { columns } = await driver.getTableData('documents');
+    const columnTypes = Object.fromEntries(columns.map(c => [c.name, c.dataType]));
+    const changes = { detail: { name: 'O\'Neil' }, items: ['a', null, [2]] };
+    const sql = buildUpdateSql('documents', undefined, ['id'], { pkValues: { id: 1 }, changes, columnTypes }, 'sqlite');
+    expect((await driver.execute(sql)).error).toBeUndefined();
+    expect((await driver.getTableData('documents')).rows).toEqual([
+      { id: 1, detail: JSON.stringify(changes.detail), items: JSON.stringify(changes.items) },
+    ]);
+  });
 
   it('uses whole-table SQLite counts when an analyzed partial index covers fewer rows', async () => {
     try {

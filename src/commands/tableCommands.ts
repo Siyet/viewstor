@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { CommandContext, logQueryToOutput, logAndShowError, getRequiredDriver, wrapError, customQueryCountCache } from './shared';
 import { tablePanelKey } from '../views/resultPanel';
 import { SortColumn } from '../types/query';
-import { enhanceColumnError, buildUpdateSql, buildDeleteSql, buildInsertDefaultSql, buildInsertRowSql, splitCustomQueryLimit, isReadOnlyQuery, RowEdit } from '../utils/queryHelpers';
+import { isUnsafeSqliteJsonNumber, enhanceColumnError, buildUpdateSql, buildDeleteSql, buildInsertDefaultSql, buildInsertRowSql, splitCustomQueryLimit, isReadOnlyQuery, RowEdit } from '../utils/queryHelpers';
 import { classifyAgentQuery } from '../mcp/queryRisk';
 import { dbg } from '../utils/debug';
 
@@ -233,6 +233,16 @@ export function registerTableCommands(context: vscode.ExtensionContext, ctx: Com
 
       const state = connectionManager.get(connectionId);
       const panelKey = explicitPanelKey ?? tablePanelKey(connectionId, databaseName, schema, tableName);
+
+      if (state?.config.type === 'sqlite') {
+        // Inline edits and clipboard pastes bypass the JSON editor. Check the whole batch before writing.
+        const unsafe = (values: Record<string, unknown>, types?: Record<string, string>) =>
+          Object.keys(values).some(key => /^jsonb?$/i.test(types?.[key] ?? '') && isUnsafeSqliteJsonNumber(values[key]));
+        if (inserts.some(row => unsafe(row.values, row.columnTypes)) || edits.some(row => unsafe(row.changes, row.columnTypes))) {
+          void vscode.window.showErrorMessage(vscode.l10n.t('This number is outside the supported range for a SQLite JSON cell.'));
+          return;
+        }
+      }
 
       const insertStatements = inserts.map(row => buildInsertRowSql(tableName, schema, row.values, row.columnTypes, state?.config.type) + ';');
       const editStatements = edits.map(edit => buildUpdateSql(tableName, schema, pkColumns, edit, state?.config.type) + ';');
