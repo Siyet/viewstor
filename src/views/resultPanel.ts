@@ -1489,13 +1489,13 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     const saved = result?.savedIndexes && new Set(result.savedIndexes);
     const inserts = [...pendingNewRows.values()];
     pageRows.length -= inserts.length;
-    originalRows.length = pageRows.length;
+    const insertDefaults = originalRows.splice(pageRows.length);
     pendingNewRows.clear();
     inserts.forEach((entry, i) => {
       if (!saved || saved.has(i)) return;
       pendingNewRows.set(String(pageRows.length), entry);
       pageRows.push(entry.values);
-      originalRows.push({});
+      originalRows.push(insertDefaults[i]);
     });
     for (const [i, edit] of [...pendingEdits.values()].entries()) {
       if (saved && !saved.has(inserts.length + i)) continue;

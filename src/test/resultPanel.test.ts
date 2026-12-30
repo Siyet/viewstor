@@ -686,7 +686,7 @@ describe('Result controls', () => {
     const postMessage = vi.fn();
     const reloadDisplayedRows = vi.fn();
     const rows = [{ id: 2 }, { id: 3 }, { id: 4 }];
-    const originalRows = [{ id: 1 }, {}, {}];
+    const originalRows = [{ id: 1 }, { id: '__DEFAULT__' }, { id: '__DEFAULT__' }];
     vm.runInNewContext(script, {
       columns, window, pageRows: rows, originalRows, pkColumns: ['id'],
       pendingEdits: new Map([['0', { rowIdx: 0, pkValues: { id: 1 }, changes: { id: 2 } }]]),
@@ -712,6 +712,7 @@ describe('Result controls', () => {
     save();
     const retry = postMessage.mock.calls[2][0];
     expect(retry.inserts).toEqual([first.inserts[1]]);
+    expect(originalRows[1]).toEqual({ id: '__DEFAULT__' });
     expect(retry.edits[0].pkValues).toEqual({ id: 1 });
     expect(reloadDisplayedRows).not.toHaveBeenCalled();
     receive({ data: { type: 'saveResult', id: retry.id, result: { insertedRows: [] } } });
