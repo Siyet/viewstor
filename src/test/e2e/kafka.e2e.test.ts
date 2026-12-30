@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Kafka, logLevel } from 'kafkajs';
 import { KafkaDriver } from '../../drivers/kafka';
 import type { ConnectionConfig } from '../../types/connection';
@@ -19,7 +19,14 @@ describe('Kafka driver E2E', () => {
       await admin.connect();
       await admin.createTopics({
         waitForLeaders: true,
-        topics: [{ topic: 'viewstor_history', numPartitions: 2 }, { topic: 'viewstor_produce', numPartitions: 1 }],
+        topics: [
+          { topic: 'viewstor_history', numPartitions: 2 },
+          { topic: 'viewstor_produce', numPartitions: 1 },
+          {
+            topic: 'viewstor_settings', numPartitions: 3,
+            configEntries: [{ name: 'retention.ms', value: '-1' }, { name: 'cleanup.policy', value: 'compact' }],
+          },
+        ],
       });
     } finally {
       await admin.disconnect();
@@ -32,6 +39,37 @@ describe('Kafka driver E2E', () => {
   afterAll(async () => {
     await driver?.disconnect();
     await stopTestStack(stack);
+  });
+
+  it('reads topic settings separately from partition details and message columns', async () => {
+    const { formatTableInfo } = await import('../../mcp/mcpFormatters');
+    const settings = { partitions: 3, retentionMs: '-1', cleanupPolicy: 'compact' };
+    const info = await driver.getTableInfo('viewstor_settings');
+    expect(info.rowCount).toBeUndefined();
+    expect(formatTableInfo(info).kafka).toEqual(settings);
+    const preview = await driver.getTableInfo('viewstor_settings', undefined, { columnsOnly: true });
+    expect(preview.columns).toEqual(info.columns);
+    expect(preview.kafka).toBeUndefined();
+    const partitions = await driver.execute('DESCRIBE viewstor_settings');
+    expect(partitions.rows.map(row => row.partition).sort()).toEqual([0, 1, 2]);
+    expect((await driver.execute('DESCRIBE viewstor_settings CONFIG')).rows).toEqual([settings]);
+  });
+
+  it('keeps partitions when config access is denied and surfaces other broker failures', async () => {
+    const describe = vi.spyOn(driver['admin']!, 'describeConfigs');
+    try {
+      describe.mockRejectedValueOnce(Object.assign(new Error('Denied'), { type: 'TOPIC_AUTHORIZATION_FAILED' }));
+      const info = await driver.getTableInfo('viewstor_settings');
+      expect(info.kafka).toEqual({ partitions: 3, retentionMs: null, cleanupPolicy: null });
+
+      describe.mockRejectedValue(new Error('Broker offline'));
+      await driver.getTableInfo('viewstor_settings', undefined, { columnsOnly: true });
+      expect((await driver.execute('DESCRIBE viewstor_settings')).rowCount).toBe(3);
+      expect(describe).toHaveBeenCalledTimes(1);
+      expect((await driver.execute('DESCRIBE viewstor_settings CONFIG')).error).toBe('Broker offline');
+    } finally {
+      describe.mockRestore();
+    }
   });
 
   it('browses recent persisted offsets in every partition after the producer stops', async () => {
@@ -59,6 +97,10 @@ describe('Kafka driver E2E', () => {
       expect.objectContaining({ partition: 0, offset: '2', value: { encoding: 'base64', data: 'AID/' } }),
       expect.objectContaining({ partition: 1, offset: '0', value: 'p1-latest' }),
     ]));
+    const limited = await driver.execute('CONSUME viewstor_history FROM-BEGINNING LIMIT 1');
+    expect(limited.error).toBeUndefined();
+    expect(limited.rows).toHaveLength(1);
+    expect(limited.rows[0].offset).toBe('0');
     const metadata = await driver.getTableInfo('viewstor_history');
     expect(metadata.columns.every(column => !column.isPrimaryKey)).toBe(true);
   });

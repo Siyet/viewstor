@@ -10,7 +10,17 @@ it('installs SQLite concurrently, queries it and removes the managed adapter', a
   setAdapterDir(dir);
   try {
     expect(isAdapterInstalled('sqlite')).toBe(false);
-    await Promise.all([installAdapter('sqlite'), installAdapter('sqlite')]);
+    const first = new AbortController();
+    const second = new AbortController();
+    const pending = installAdapter('sqlite', { signal: first.signal });
+    const shared = installAdapter('sqlite');
+    const joined = installAdapter('sqlite', { signal: second.signal });
+    second.abort();
+    first.abort();
+    const [a, b, survivor] = await Promise.allSettled([pending, joined, shared]);
+    expect(a).toEqual({ status: 'rejected', reason: first.signal.reason });
+    expect(b).toEqual({ status: 'rejected', reason: second.signal.reason });
+    expect(survivor.status).toBe('fulfilled');
     expect(await fs.readdir(dir)).toHaveLength(1);
     await driver.connect({
       id: 'test', type: 'sqlite', name: 'Adapter', database: ':memory:',

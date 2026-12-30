@@ -20,6 +20,11 @@ function toStringArray(value: unknown): string[] {
   return [];
 }
 
+// PostgreSQL identifiers can contain dots but never NUL, even when quoted.
+function schemaKey(...parts: string[]): string {
+  return parts.join('\0');
+}
+
 export class PostgresDriver implements DatabaseDriver {
   private client: Client | undefined;
   private tunnel: TunnelInfo | undefined;
@@ -189,8 +194,7 @@ export class PostgresDriver implements DatabaseDriver {
       LEFT JOIN (
         SELECT ku.table_schema, ku.table_name, ku.column_name
         FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage ku
-          ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+        JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
         WHERE tc.constraint_type = 'PRIMARY KEY'
       ) pk ON pk.table_schema = c.table_schema AND pk.table_name = c.table_name AND pk.column_name = c.column_name
       WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
@@ -218,7 +222,7 @@ export class PostgresDriver implements DatabaseDriver {
     `);
     const columnIndexesMap = new Map<string, string[]>();
     for (const row of columnIndexesRes.rows) {
-      const key = `${row.schema}.${row.tbl}.${row.col}`;
+      const key = schemaKey(row.schema, row.tbl, row.col);
       if (!columnIndexesMap.has(key)) columnIndexesMap.set(key, []);
       columnIndexesMap.get(key)!.push(row.index_name);
     }
@@ -242,14 +246,14 @@ export class PostgresDriver implements DatabaseDriver {
     // Build columns map: schema.table -> SchemaObject[]
     const columnsMap = new Map<string, SchemaObject[]>();
     for (const row of columnsRes.rows) {
-      const key = `${row.table_schema}.${row.table_name}`;
+      const key = schemaKey(row.table_schema, row.table_name);
       if (!columnsMap.has(key)) columnsMap.set(key, []);
       const badges = [];
       if (row.is_pk) badges.push('PK');
       const vectorType = formatVectorType(row.udt_name, row.vector_dimension);
       const displayType = vectorType ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type);
       const detail = `${displayType}${badges.length ? ' (' + badges.join(', ') + ')' : ''}`;
-      const indexNames = columnIndexesMap.get(`${row.table_schema}.${row.table_name}.${row.column_name}`);
+      const indexNames = columnIndexesMap.get(schemaKey(row.table_schema, row.table_name, row.column_name));
       const notNullable = row.is_nullable === 'NO' && !row.is_pk;
       columnsMap.get(key)!.push({
         name: row.column_name,
@@ -265,7 +269,7 @@ export class PostgresDriver implements DatabaseDriver {
     // Build indexes map: schema.table -> SchemaObject[]
     const indexesMap = new Map<string, SchemaObject[]>();
     for (const row of indexesRes.rows) {
-      const key = `${row.schemaname}.${row.tablename}`;
+      const key = schemaKey(row.schemaname, row.tablename);
       if (!indexesMap.has(key)) indexesMap.set(key, []);
       indexesMap.get(key)!.push({
         name: row.indexname,
@@ -277,7 +281,7 @@ export class PostgresDriver implements DatabaseDriver {
     // Build triggers map: schema.table -> SchemaObject[]
     const triggersMap = new Map<string, SchemaObject[]>();
     for (const row of triggersRes.rows) {
-      const key = `${row.trigger_schema}.${row.event_object_table}`;
+      const key = schemaKey(row.trigger_schema, row.event_object_table);
       if (!triggersMap.has(key)) triggersMap.set(key, []);
       triggersMap.get(key)!.push({
         name: row.trigger_name,
@@ -294,7 +298,7 @@ export class PostgresDriver implements DatabaseDriver {
       if (!schemas.has(schemaName)) {
         schemas.set(schemaName, { name: schemaName, type: 'schema', children: [] });
       }
-      const tableKey = `${schemaName}.${row.tablename}`;
+      const tableKey = schemaKey(schemaName, row.tablename);
       const children: SchemaObject[] = [];
 
       const cols = columnsMap.get(tableKey);
@@ -330,7 +334,7 @@ export class PostgresDriver implements DatabaseDriver {
       if (!schemas.has(schemaName)) {
         schemas.set(schemaName, { name: schemaName, type: 'schema', children: [] });
       }
-      const viewKey = `${schemaName}.${row.viewname}`;
+      const viewKey = schemaKey(schemaName, row.viewname);
       const cols = columnsMap.get(viewKey) || [];
 
       schemas.get(schemaName)!.children!.push({
@@ -381,8 +385,7 @@ export class PostgresDriver implements DatabaseDriver {
         const pkRes = await this.client!.query(`
           SELECT ku.column_name
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku
-            ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'PRIMARY KEY'
           ORDER BY ku.ordinal_position
         `, [schema, name]);
@@ -411,8 +414,7 @@ export class PostgresDriver implements DatabaseDriver {
         const uniqueRes = await this.client!.query(`
           SELECT tc.constraint_name, array_agg(ku.column_name ORDER BY ku.ordinal_position) AS columns
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku
-            ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'UNIQUE'
           GROUP BY tc.constraint_name
         `, [schema, name]);
@@ -424,7 +426,7 @@ export class PostgresDriver implements DatabaseDriver {
         const fkRes = await this.client!.query(`
           SELECT tc.constraint_name, ku.column_name, ccu.table_schema AS ref_schema, ccu.table_name AS ref_table, ccu.column_name AS ref_column
           FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+          JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
           JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
           WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'FOREIGN KEY'
         `, [schema, name]);
@@ -539,8 +541,7 @@ export class PostgresDriver implements DatabaseDriver {
       LEFT JOIN (
         SELECT ku.column_name
         FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage ku
-          ON tc.constraint_name = ku.constraint_name
+        JOIN information_schema.key_column_usage ku USING (constraint_name, table_schema, table_name)
         WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'PRIMARY KEY'
       ) pk ON pk.column_name = c.column_name
       WHERE c.table_schema = $1 AND c.table_name = $2
@@ -745,8 +746,7 @@ export class PostgresDriver implements DatabaseDriver {
              rc.delete_rule, rc.update_rule,
              cc.check_clause
       FROM information_schema.table_constraints tc
-      LEFT JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+      LEFT JOIN information_schema.key_column_usage kcu USING (constraint_name, table_schema, table_name)
       LEFT JOIN information_schema.constraint_column_usage ccu
         ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
         AND tc.constraint_type = 'FOREIGN KEY'

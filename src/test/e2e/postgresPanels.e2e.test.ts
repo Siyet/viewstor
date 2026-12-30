@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
 import * as vscode from 'vscode';
+import { registerExportCommands } from '../../commands/exportCommands';
 import { registerSchemaCommands } from '../../commands/schemaCommands';
 import { CommandContext, setOutputChannel } from '../../commands/shared';
 import { registerTableCommands } from '../../commands/tableCommands';
@@ -31,6 +32,9 @@ vi.mock('vscode', () => ({
   window: {
     createTextEditorDecorationType: vi.fn(),
     showTextDocument: vi.fn(),
+    showQuickPick: async () => ({ value: 'editor' }),
+    showWarningMessage: vi.fn(),
+    showErrorMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     withProgress: (_options: unknown, run: () => unknown) => run(),
     createWebviewPanel: (_type: string, title: string) => ({
@@ -44,7 +48,111 @@ vi.mock('vscode', () => ({
   },
 }));
 
-describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => {
+describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
+  it('keeps explicit SQL windows on one page and pages larger limits consistently', async () => {
+    const stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const driver = new PostgresDriver();
+    try {
+      const config = { ...stack.pg!, id: 'pg', type: 'postgresql' as const, name: 'PG' };
+      await driver.connect(config);
+      const state = { config, connected: true };
+      const connectionManager = {
+        get: () => state, getDriver: () => driver, getAgentAccessError: vi.fn(),
+        getConnectionColor: vi.fn(), isConnectionReadonly: () => true,
+      };
+      const postMessage = vi.fn();
+      const resultPanelManager = { show: vi.fn(), postMessage };
+      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      registerTableCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext,
+        { connectionManager, resultPanelManager } as unknown as CommandContext);
+
+      expect((await driver.execute('CREATE TEMP TABLE items AS SELECT generate_series(1, 25) AS id')).error).toBeUndefined();
+      const sql = 'SELECT id FROM items ORDER BY id';
+      const open = async () => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._openTableDataFromMcp',
+          'pg', 'customers', 'public', undefined, sql + ' LIMIT 250', true);
+        return postMessage.mock.calls[0][1];
+      };
+      expect(await open()).toMatchObject({ rowCount: 25, totalPages: 1 });
+      expect((await driver.execute('INSERT INTO items SELECT generate_series(26, 1500)')).error).toBeUndefined();
+      const first = await open();
+      expect(first).toMatchObject({ rowCount: 250, currentPage: 0, totalPages: 3, singlePage: false });
+      expect(first.rows).toHaveLength(100);
+
+      const run = async (suffix: string, page = 0) => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._runCustomTableQuery',
+          'pg', 'customers', 'public', sql + suffix, 100, undefined, 'panel', page);
+        return postMessage.mock.calls[0][1];
+      };
+      expect(await run(' LIMIT 100')).toMatchObject({
+        rowCount: 100, totalPages: 1, singlePage: true, isEstimatedCount: false,
+      });
+      const offset = await run(' LIMIT 120 OFFSET 10');
+      expect(offset).toMatchObject({ rowCount: 120, totalPages: 1, singlePage: true });
+      expect(offset.rows.map((r: { id: number }) => r.id)).toEqual(Array.from({ length: 120 }, (_, i) => i + 11));
+      expect(await run(' LIMIT 1200 OFFSET 0')).toMatchObject({ rowCount: 1000, truncated: true, singlePage: true });
+
+      const last = await run(' LIMIT 250', 2);
+      expect(last.rows).toHaveLength(50);
+      expect(last.rows[0]).toEqual({ id: 201 });
+      expect(await run(' LIMIT 350')).toMatchObject({ rowCount: 350, totalPages: 4 });
+
+      const execute = vi.spyOn(driver, 'execute').mockRejectedValueOnce(new Error('Count unavailable'));
+      const fallback = await run(' LIMIT 200', 1);
+      expect(execute.mock.calls[0][0]).toContain('COUNT(*)');
+      expect(fallback).toMatchObject({ rowCount: 200, totalPages: 2, isEstimatedCount: false });
+      expect(fallback.rows).toHaveLength(100);
+    } finally {
+      await driver.disconnect();
+      await stopTestStack(stack);
+    }
+  });
+
+  it('exports the successful query with the original filter, literal, limits and offset', async () => {
+    const stack = await startTestStack({ pg: true, ch: false, redis: false });
+    const driver = new PostgresDriver();
+    try {
+      const config = { ...stack.pg!, id: 'pg', type: 'postgresql' as const, name: 'PG' };
+      await driver.connect(config);
+      const postMessage = vi.fn();
+      const context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+      const ctx = {
+        connectionManager: { get: () => ({ config }), getDriver: () => driver },
+        resultPanelManager: { postMessage },
+      } as unknown as CommandContext;
+      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      registerTableCommands(context, ctx);
+      registerExportCommands(context, ctx);
+
+      const sql = 'SELECT generate_series(1, 1500) AS id';
+      const exportRows = async (query: string) => {
+        postMessage.mockClear();
+        await vscode.commands.executeCommand('viewstor._runCustomTableQuery', 'pg', 'customers', 'public', query, 100);
+        const update = postMessage.mock.calls[0][1];
+        expect(update.customQuery).toBe(query);
+        const show = vi.mocked(vscode.window.showTextDocument);
+        show.mockClear();
+        await vscode.commands.executeCommand('viewstor._exportAllData', 'pg', 'customers', 'public', 'json', [], update.customQuery);
+        return JSON.parse(String(show.mock.calls[0][0]));
+      };
+
+      expect(await exportRows(sql + ' ORDER BY id LIMIT 2 OFFSET 350')).toEqual([{ id: 351 }, { id: 352 }]);
+      expect(await exportRows(`SELECT 'LIMIT 1' AS note, id FROM (${sql} LIMIT 3) t WHERE id > 1 ORDER BY id`))
+        .toEqual([{ note: 'LIMIT 1', id: 2 }, { note: 'LIMIT 1', id: 3 }]);
+      expect(await exportRows(sql + ' ORDER BY id LIMIT 250')).toHaveLength(250);
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+      const rows = await exportRows(sql + ' ORDER BY id LIMIT 1200 OFFSET 50');
+      expect(rows).toHaveLength(1000);
+      expect(rows.at(-1)).toEqual({ id: 1050 });
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledOnce();
+    } finally {
+      await driver.disconnect();
+      await stopTestStack(stack);
+    }
+  });
+
   it('keeps DDL, delayed page results and edits with the selected database', async () => {
     vi.stubGlobal('__DEV__', false);
     const stack = await startTestStack({ pg: true, ch: false, redis: false });
@@ -75,7 +183,7 @@ describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => 
       const context = { subscriptions: [], extensionPath: '', workspaceState: { get: vi.fn() } } as unknown as vscode.ExtensionContext;
       const results = new ResultPanelManager(context);
       const ctx = { connectionManager, resultPanelManager: results } as unknown as CommandContext;
-      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      setOutputChannel({ info: vi.fn(), error: vi.fn() } as unknown as vscode.LogOutputChannel);
       registerSchemaCommands(context, ctx);
       registerTableCommands(context, ctx);
       const tree = new ConnectionTreeProvider(ctx.connectionManager);
@@ -122,11 +230,13 @@ describeIf(isDockerAvailable)('PostgreSQL multi-database table commands', () => 
       const saved = { rows: [], columns: [], rowCount: 1, executionTimeMs: 0 };
       const savePrimary = vi.spyOn(primary, 'execute').mockResolvedValue(saved);
       const saveSecondary = vi.spyOn(secondary, 'execute').mockResolvedValue(saved);
-      receive({ type: 'saveAll', inserts: [], edits: [{ pkValues: { id: 1 }, changes: { title: 'updated' } }] });
-      await vi.mocked(vscode.commands.executeCommand).mock.results.at(-1)!.value;
+      await receive({ type: 'saveAll', id: 'save', inserts: [], edits: [{ pkValues: { id: 1 }, changes: { title: 'updated' } }] });
       expect(saveSecondary).toHaveBeenCalledWith(expect.stringContaining('UPDATE'));
       expect(savePrimary).not.toHaveBeenCalled();
-      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'rerunQuery' });
+      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'saveResult', id: 'save', result: { insertedRows: [] } });
+      saveSecondary.mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, error: 'duplicate' });
+      await receive({ type: 'saveAll', id: 'batch', inserts: [{ values: { id: 1 }, columnTypes: {} }, { values: { id: 2 }, columnTypes: {} }], edits: [] });
+      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'saveResult', id: 'batch', result: { savedIndexes: [0] } });
       expect(other.webview.postMessage).not.toHaveBeenCalled();
       expect(sibling.webview.postMessage).not.toHaveBeenCalled();
     } finally {

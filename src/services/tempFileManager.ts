@@ -1,13 +1,17 @@
 import * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { isUnsafeSqliteJsonNumber } from '../utils/queryHelpers';
 import { QueryFileManager } from './queryFileManager';
 
 export interface JsonFileContext {
   panelKey: string;
   rowIdx: number;
+  rowId: string;
   colName: string;
   colDataType: string;
+  preserveText?: boolean;
 }
 
 export interface SqlFileContext {
@@ -52,11 +56,14 @@ export class TempFileManager {
   }
 
   async openJsonEditor(jsonStr: string, ctx: JsonFileContext): Promise<void> {
-    const fileName = `viewstor-json-${Date.now()}.json`;
+    const fileName = `viewstor-json-${randomUUID()}.json`;
     const filePath = path.join(this.tmpDir, fileName);
-    let pretty: string;
-    try { pretty = JSON.stringify(JSON.parse(jsonStr), null, 2); } catch { pretty = jsonStr; }
-    fs.writeFileSync(filePath, pretty, 'utf-8');
+    let content = jsonStr;
+    // Re-serializing JSON text can round numbers and collapse duplicate keys.
+    if (!ctx.preserveText) {
+      try { content = JSON.stringify(JSON.parse(jsonStr), null, 2); } catch { /* Show the original text. */ }
+    }
+    fs.writeFileSync(filePath, content, 'utf-8');
 
     const uri = vscode.Uri.file(filePath);
     this.jsonFiles.set(uri.toString(), ctx);
@@ -107,12 +114,17 @@ export class TempFileManager {
         vscode.window.showErrorMessage('Invalid JSON');
         return;
       }
+      if (jsonCtx.preserveText && typeof parsed === 'number' && isUnsafeSqliteJsonNumber(content)) {
+        vscode.window.showErrorMessage(vscode.l10n.t('This number is outside the supported range for a SQLite JSON cell.'));
+        return;
+      }
       this.postMessage(jsonCtx.panelKey, {
         type: 'applyJsonEdit',
         rowIdx: jsonCtx.rowIdx,
+        rowId: jsonCtx.rowId,
         colName: jsonCtx.colName,
         colDataType: jsonCtx.colDataType,
-        newValue: parsed,
+        newValue: jsonCtx.preserveText ? content : parsed,
       });
     }
 

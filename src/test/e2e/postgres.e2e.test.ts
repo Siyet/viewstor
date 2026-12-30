@@ -558,6 +558,72 @@ describeIf(isDockerAvailable)('PostgreSQL Driver E2E', () => {
 
   // --- Bug regression tests ---
 
+  it('keeps columns, indexes and triggers separate when identifiers contain dots', async () => {
+    expect((await driver.execute('BEGIN')).error).toBeUndefined();
+    try {
+      const setup = await driver.execute(`
+        CREATE SCHEMA sales;
+        CREATE SCHEMA "sales.eu";
+        CREATE TABLE sales."eu.orders" (id int, amount int);
+        CREATE TABLE "sales.eu".orders (id int, label text);
+        CREATE TABLE sales.eu ("orders.id" int);
+        CREATE INDEX by_amount_id ON sales."eu.orders" (id);
+        CREATE INDEX by_label_id ON "sales.eu".orders (id);
+        CREATE INDEX by_dotted_id ON sales.eu ("orders.id");
+        CREATE FUNCTION sales.touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+        CREATE TRIGGER touch BEFORE INSERT ON sales."eu.orders" FOR EACH ROW EXECUTE FUNCTION sales.touch();
+        CREATE VIEW sales."eu.recent" AS SELECT amount FROM sales."eu.orders";
+        CREATE VIEW "sales.eu".recent AS SELECT label FROM "sales.eu".orders;
+      `);
+      expect(setup.error).toBeUndefined();
+
+      const schemas = await driver.getSchema();
+      const children = (schema: string, name: string) => schemas.find(s => s.name === schema)
+        ?.children?.find(t => t.name === name)?.children;
+      expect(children('sales', 'eu.orders')).toMatchObject([
+        { name: 'id', indexNames: ['by_amount_id'] }, { name: 'amount' },
+        { name: 'Indexes', children: [{ name: 'by_amount_id' }] },
+        { name: 'Triggers', children: [{ name: 'touch' }] },
+      ]);
+      expect(children('sales.eu', 'orders')).toMatchObject([
+        { name: 'id', indexNames: ['by_label_id'] }, { name: 'label' },
+        { name: 'Indexes', children: [{ name: 'by_label_id' }] },
+      ]);
+      expect(children('sales', 'eu')?.[0]).toMatchObject({ name: 'orders.id', indexNames: ['by_dotted_id'] });
+      expect(children('sales', 'eu.recent')).toMatchObject([{ name: 'amount' }]);
+      expect(children('sales.eu', 'recent')).toMatchObject([{ name: 'label' }]);
+    } finally {
+      expect((await driver.execute('ROLLBACK')).error).toBeUndefined();
+    }
+  });
+
+  it('matches key columns to the correct table when constraint names repeat', async () => {
+    expect((await driver.execute('BEGIN')).error).toBeUndefined();
+    try {
+      const setup = await driver.execute(`
+        CREATE SCHEMA east;
+        CREATE SCHEMA west;
+        CREATE TABLE east.items (id int PRIMARY KEY, code int);
+        CREATE TABLE west.items (id int, code int, PRIMARY KEY (id, code));
+        CREATE TABLE east.links (item_id int CONSTRAINT items_pkey REFERENCES east.items(id));
+      `);
+      expect(setup.error).toBeUndefined();
+
+      const info = await driver.getTableInfo('items', 'east');
+      expect(info.columns).toMatchObject([
+        { name: 'id', isPrimaryKey: true }, { name: 'code', isPrimaryKey: false },
+      ]);
+      const east = (await driver.getSchema()).find(s => s.name === 'east');
+      const links = east?.children?.find(t => t.name === 'links');
+      expect(links?.children?.[0]).toMatchObject({ name: 'item_id', detail: 'integer' });
+      expect(await driver.getDDL('items', 'table', 'east')).toContain('PRIMARY KEY ("id")');
+      const objects = await driver.getTableObjects('items', 'east');
+      expect(objects.constraints.find(c => c.name === 'items_pkey')?.columns).toEqual(['id']);
+    } finally {
+      expect((await driver.execute('ROLLBACK')).error).toBeUndefined();
+    }
+  });
+
   it('getSchema does not duplicate tables when same name exists in multiple schemas', async () => {
     // Create a second schema with a table of the same name as in public
     await driver.execute('CREATE SCHEMA IF NOT EXISTS other_schema');

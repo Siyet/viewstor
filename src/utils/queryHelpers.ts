@@ -287,6 +287,14 @@ const NUMERIC_TYPES = new Set([
 
 const JSON_TYPES = new Set(['json', 'jsonb']);
 
+// SQLite gives JSON columns numeric affinity. Reject overflow and nonzero
+// underflow for standalone numbers, leaving numbers inside documents untouched.
+export function isUnsafeSqliteJsonNumber(value: unknown): boolean {
+  if (typeof value !== 'string' && typeof value !== 'number') return false;
+  const n = Number(value);
+  return Math.abs(n) > Number.MAX_SAFE_INTEGER || (n === 0 && /[1-9]/.test(String(value).split(/[eE]/)[0]));
+}
+
 /** Convert a JS array to PostgreSQL array literal: {1,2,"has spaces"} */
 function pgArrayLiteral(arr: unknown[]): string {
   const inner = arr.map(v => {
@@ -320,7 +328,7 @@ export function sqlValue(val: unknown, dataType?: string, dbType?: string): stri
     if (typeof val === 'string') return 'N\'' + val.replace(/'/g, '\'\'') + '\'';
   }
   // PostgreSQL arrays: dataType starts with _ (e.g. _text, _int4) or contains []
-  if (Array.isArray(val)) {
+  if (Array.isArray(val) && dbType !== 'sqlite') {
     const str = pgArrayLiteral(val);
     return `'${str.replace(/'/g, '\'\'')}'`;
   }
@@ -359,7 +367,7 @@ export function buildUpdateSql(
   const setClauses = Object.entries(edit.changes)
     .map(([col, val]) => {
       const colType = edit.columnTypes?.[col];
-      const cast = dbType !== 'mssql' && dbType !== 'mysql' && colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
+      const cast = dbType !== 'sqlite' && dbType !== 'mssql' && dbType !== 'mysql' && colType && JSON_TYPES.has(colType) ? `::${colType}` : '';
       return `${quoteIdentifier(col, dbType)} = ${sqlValue(val, colType, dbType)}${cast}`;
     })
     .join(', ');

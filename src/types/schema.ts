@@ -45,6 +45,7 @@ export interface TableInfo {
   name: string;
   schema?: string;
   columns: ColumnInfo[];
+  kafka?: { partitions: number; retentionMs: string | null; cleanupPolicy: string | null };
   rowCount?: number;
   sizeBytes?: number;
 }

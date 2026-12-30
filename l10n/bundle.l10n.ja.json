@@ -1,4 +1,6 @@
 {
+  "This number is outside the supported range for a SQLite JSON cell.": "この数値は SQLite の JSON セルでサポートされる範囲外です。",
+  "The result row changed. Your JSON edits were not applied to the grid.": "結果の行が変更されました。JSON の編集内容はグリッドに反映されませんでした。",
   "Port must be an integer from 1 to 65535.": "ポートには 1 から 65535 までの整数を指定してください。",
   "Connection refused. Check the host and port.": "接続が拒否されました。ホストとポートを確認してください。",
   "Host not found. Check the host name.": "ホストが見つかりません。ホスト名を確認してください。",

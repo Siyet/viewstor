@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  isUnsafeSqliteJsonNumber,
   levenshtein,
   parseTablesFromQuery,
   enhanceColumnError,
@@ -13,6 +14,17 @@ import {
   getStatementAtOffset,
 } from '../utils/queryHelpers';
 import type { DatabaseDriver } from '../types/driver';
+
+describe('SQLite JSON numbers', () => {
+  it('rejects out-of-range scalar numbers without interpreting strings or nested values', () => {
+    for (const value of ['1e999', ' -1e-1000 ', '9007199254740993', -9007199254740992]) {
+      expect(isUnsafeSqliteJsonNumber(value)).toBe(true);
+    }
+    for (const value of ['-0.00e-999', '0.1', '1e2', '9007199254740991', '"1e999"', '[1e999]', null, '__DEFAULT__']) {
+      expect(isUnsafeSqliteJsonNumber(value)).toBe(false);
+    }
+  });
+});
 
 describe('levenshtein', () => {
   it('should return 0 for identical strings', () => {

@@ -27,6 +27,13 @@ interface MssqlColumn {
   identity_increment: number | string | null;
 }
 
+const primaryKeyJoin = `LEFT JOIN (
+  SELECT ic.object_id, ic.column_id, ic.key_ordinal
+  FROM sys.index_columns ic
+  JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+  WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0
+) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id`;
+
 export class MssqlDriver implements DatabaseDriver {
   private sql?: typeof sql;
   private config: sql.config | undefined;
@@ -158,62 +165,46 @@ export class MssqlDriver implements DatabaseDriver {
   }
 
   async getSchema(): Promise<SchemaObject[]> {
-    const tablesResult = await this.pool!.request().query(`
-      SELECT s.name AS schema_name, t.name AS table_name, t.type AS obj_type
-      FROM sys.tables t
-      JOIN sys.schemas s ON t.schema_id = s.schema_id
-      UNION ALL
-      SELECT s.name, v.name, 'V'
-      FROM sys.views v
-      JOIN sys.schemas s ON v.schema_id = s.schema_id
-      ORDER BY schema_name, table_name
+    const result = await this.pool!.request().query(`
+      SELECT s.name AS schema_name, o.name AS table_name, o.type AS obj_type,
+             c.name AS column_name, ty.name AS data_type, c.max_length, c.precision,
+             c.scale, c.is_nullable, pk.key_ordinal AS pk_ordinal
+      FROM sys.objects o
+      JOIN sys.schemas s ON o.schema_id = s.schema_id
+      JOIN sys.columns c ON c.object_id = o.object_id
+      LEFT JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+      ${primaryKeyJoin}
+      WHERE o.type IN ('U', 'V')
+      ORDER BY s.name, o.name, c.column_id
     `);
-
-    const colsResult = await this.pool!.request().query(`
-      SELECT s.name AS schema_name, t.name AS table_name,
-             c.name AS column_name, ty.name AS data_type,
-             c.max_length, c.precision, c.scale, c.is_nullable
-      FROM sys.columns c
-      JOIN sys.tables t ON c.object_id = t.object_id
-      JOIN sys.schemas s ON t.schema_id = s.schema_id
-      JOIN sys.types ty ON c.user_type_id = ty.user_type_id
-      UNION ALL
-      SELECT s.name, v.name, c.name, ty.name,
-             c.max_length, c.precision, c.scale, c.is_nullable
-      FROM sys.columns c
-      JOIN sys.views v ON c.object_id = v.object_id
-      JOIN sys.schemas s ON v.schema_id = s.schema_id
-      JOIN sys.types ty ON c.user_type_id = ty.user_type_id
-      ORDER BY schema_name, table_name
-    `);
-
-    const colsMap = new Map<string, SchemaObject[]>();
-    for (const c of colsResult.recordset) {
-      const key = `${c.schema_name}.${c.table_name}`;
-      if (!colsMap.has(key)) colsMap.set(key, []);
-      colsMap.get(key)!.push({
-        name: c.column_name,
-        type: 'column' as const,
-        schema: c.schema_name,
-        detail: formatMssqlColumnType(c.data_type, c.max_length, c.precision, c.scale),
-      });
-    }
-
-    const schemaMap = new Map<string, SchemaObject[]>();
-    for (const t of tablesResult.recordset) {
-      if (!schemaMap.has(t.schema_name)) schemaMap.set(t.schema_name, []);
-      const key = `${t.schema_name}.${t.table_name}`;
-      schemaMap.get(t.schema_name)!.push({
-        name: t.table_name,
-        type: t.obj_type.trim() === 'V' ? 'view' : 'table',
-        schema: t.schema_name,
-        children: colsMap.get(key) || [],
-      });
-    }
 
     const schemas: SchemaObject[] = [];
-    for (const [name, children] of schemaMap) {
-      schemas.push({ name, type: 'schema', children });
+    let schema: SchemaObject | undefined;
+    let table: SchemaObject | undefined;
+    for (const row of result.recordset) {
+      if (!schema || schema.name !== row.schema_name) {
+        schema = { name: row.schema_name, type: 'schema', children: [] };
+        schemas.push(schema);
+        table = undefined;
+      }
+      if (!table || table.name !== row.table_name) {
+        table = {
+          name: row.table_name,
+          type: row.obj_type.trim() === 'V' ? 'view' : 'table',
+          schema: schema.name,
+          children: [],
+        };
+        schema.children!.push(table);
+      }
+      // A user can see the column without permission to see its alias type.
+      const type = formatMssqlColumnType(row.data_type ?? 'unknown', row.max_length, row.precision, row.scale);
+      table.children!.push({
+        name: row.column_name,
+        type: 'column',
+        schema: schema.name,
+        detail: row.pk_ordinal ? `${type} (PK)` : type,
+        notNullable: row.is_nullable || row.pk_ordinal ? undefined : true,
+      });
     }
     return schemas;
   }
@@ -231,12 +222,7 @@ export class MssqlDriver implements DatabaseDriver {
         JOIN sys.objects o ON c.object_id = o.object_id
         JOIN sys.schemas s ON o.schema_id = s.schema_id
         JOIN sys.types ty ON c.user_type_id = ty.user_type_id
-        LEFT JOIN (
-          SELECT ic.object_id, ic.column_id, ic.key_ordinal
-          FROM sys.index_columns ic
-          JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-          WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0
-        ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
+        ${primaryKeyJoin}
         LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
         LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
         LEFT JOIN sys.identity_columns idc ON idc.object_id = c.object_id AND idc.column_id = c.column_id

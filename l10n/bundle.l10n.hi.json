@@ -1,4 +1,6 @@
 {
+  "This number is outside the supported range for a SQLite JSON cell.": "यह संख्या SQLite के JSON सेल के लिए समर्थित सीमा से बाहर है।",
+  "The result row changed. Your JSON edits were not applied to the grid.": "नतीजे की पंक्ति बदल गई है। JSON में किए गए आपके बदलाव तालिका में लागू नहीं हुए।",
   "Port must be an integer from 1 to 65535.": "पोर्ट 1 से 65535 के बीच एक पूर्णांक होना चाहिए।",
   "Connection refused. Check the host and port.": "कनेक्शन अस्वीकार कर दिया गया। होस्ट और पोर्ट जाँचें।",
   "Host not found. Check the host name.": "होस्ट नहीं मिला। होस्ट का नाम जाँचें।",

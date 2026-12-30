@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { buildErDiagramData } from '../er/erDataTransform';
 import * as echarts from 'echarts';
 import { expect, it } from 'vitest';
 
@@ -27,13 +28,17 @@ it('keeps ER cards on their graph anchors when panning and zooming', () => {
     const scripts = ['er-diagram-layout.js', 'er-diagram-panel.js'].map(file =>
       readFileSync(join(__dirname, '../webview/scripts', file), 'utf8'));
     runInNewContext(['window = globalThis', ...scripts].join(';\n'), context);
-    const tables = ['books', 'authors'].map(name => ({ name, id: name, columns: [] }));
-    listeners.get('message')!({ data: { type: 'setData', data: {
-      tables, foreignKeys: [{ sourceTable: 'books', targetTable: 'authors' }],
-    } } });
+    const data = buildErDiagramData([
+      { name: 'books', type: 'table' }, { name: 'book.authors', type: 'table' },
+    ], [{
+      name: 'author', sourceTable: 'books', targetTable: 'book.authors',
+      sourceColumns: ['author_id'], targetColumns: ['id'],
+    }]);
+    listeners.get('message')!({ data: { type: 'setData', data } });
 
     type Node = { id: string; x: number; y: number };
-    const [graph] = chart.getOption().series as { data: Node[] }[];
+    const [graph] = chart.getOption().series as { data: Node[]; links: unknown[] }[];
+    expect(graph.links).toMatchObject([{ source: 'books', target: '"book.authors"' }]);
     const books = graph.data.find(node => node.id === 'books')!;
     const assertAnchored = () => {
       const elements = chart.getZr().storage.getDisplayList(true);

@@ -1,7 +1,17 @@
 import * as vscode from 'vscode';
 import { CommandContext, logAndShowError, getRequiredDriver, wrapError } from './shared';
-import { QueryResult, QueryColumn, SortColumn } from '../types/query';
+import { splitCustomQueryLimit } from '../utils/queryHelpers';
+import { MAX_RESULT_ROWS, QueryResult, QueryColumn, SortColumn } from '../types/query';
 import { ExportService } from '../services/exportService';
+
+// Drivers without exportQuery truncate results at MAX_RESULT_ROWS. Fetch one
+// extra row to trigger the existing warning without expanding a smaller LIMIT.
+function boundedExportQuery(query: string): string {
+  const { baseQuery, userLimit, userOffset } = splitCustomQueryLimit(query);
+  if (userLimit !== undefined && userLimit <= MAX_RESULT_ROWS) return query;
+  const offset = userOffset === undefined ? '' : ` OFFSET ${userOffset}`;
+  return `${baseQuery}\nLIMIT ${MAX_RESULT_ROWS + 1}${offset}`;
+}
 
 export function registerExportCommands(context: vscode.ExtensionContext, ctx: CommandContext) {
   const { connectionManager, chartPanelManager, queryEditorProvider } = ctx;
@@ -77,7 +87,7 @@ export function registerExportCommands(context: vscode.ExtensionContext, ctx: Co
           () => customQuery
             ? (driver.exportQuery
               ? driver.exportQuery(customQuery, 100000)
-              : driver.execute(customQuery.replace(/LIMIT\s+\d+/i, 'LIMIT 100000')))
+              : driver.execute(boundedExportQuery(customQuery)))
             : driver.getTableData(tableName, schema, 100000, 0, orderBy),
         );
 

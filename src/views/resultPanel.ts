@@ -1,7 +1,7 @@
 import type { SchemaCache } from '../editors/schemaCache';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import { QueryResult, QueryColumn } from '../types/query';
+import { MAX_RESULT_ROWS, QueryResult, QueryColumn } from '../types/query';
 import { quoteIdentifier } from '../utils/queryHelpers';
 import path from 'path';
 import type { TempFileManager } from '../services/tempFileManager';
@@ -277,26 +277,39 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor._saveEdits',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.edits, ctx.databaseName, panelKey);
           break;
-        case 'saveAll':
-          if (!canEdit) break;
-          vscode.commands.executeCommand('viewstor._saveAll',
-            ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
+        case 'saveAll': {
+          const finish = (result?: unknown) => {
+            if (this.messageDisposables.get(panelKey) !== disposable) return;
+            return panel.webview.postMessage({ type: 'saveResult', id: msg.id, result });
+          };
+          if (!canEdit) return finish();
+          return vscode.commands.executeCommand('viewstor._saveAll',
+            ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey)
+            .then(finish, error => {
+              finish();
+              void vscode.window.showErrorMessage(String(error));
+            });
+        }
+        case 'staleJsonEdit':
+          void vscode.window.showWarningMessage(vscode.l10n.t('The result row changed. Your JSON edits were not applied to the grid.'));
           break;
         case 'editJsonInTab':
-          if (isKafka) {
+          if (isKafka || !msg.rowId) {
             void vscode.workspace.openTextDocument({ language: 'json', content: msg.json })
               .then(document => vscode.window.showTextDocument(document, { preview: true }));
           } else if (tfm) {
             tfm.openJsonEditor(msg.json, {
               panelKey,
               rowIdx: msg.rowIdx,
+              rowId: msg.rowId,
               colName: msg.colName,
               colDataType: msg.colDataType,
+              preserveText: ctx.databaseType === 'sqlite',
             });
           }
           break;
         case 'exportAllData':
-          if (isTableMode) {
+          if (isTableMode && !ctx.queryMode) {
             vscode.commands.executeCommand('viewstor._exportAllData',
               ctx.connectionId, ctx.tableName, ctx.schema, msg.format, msg.orderBy, msg.customQuery, ctx.databaseName);
           } else {
@@ -585,6 +598,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   const columnInfo = ${safeJsonForScript(opts?.columnInfo || [])};
   let IS_READONLY = ${!!opts?.readonly || isKafka || opts?.databaseType === 'qdrant' || opts?.databaseType === 'mongodb' || opts?.databaseType === 'neo4j'};
   const IS_KAFKA = ${isKafka};
+  const IS_SQLITE = ${opts?.databaseType === 'sqlite'};
   const IS_MYSQL = ${opts?.databaseType === 'mysql'};
   const IS_MSSQL = ${opts?.databaseType === 'mssql'};
   const BROWSE_QUERY = ${safeJsonForScript(browseQuery)};
@@ -604,7 +618,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   var _phraseIdx = 0;
   var _phraseInterval = null;
 
-  let selectedCells = new Set();
+  const selectedCells = new Set();
+  let selectionRevision = 0;
+  let pendingSave;
   let anchorCell = null;
 
   // --- Lightweight JSON syntax highlighting ---
@@ -656,7 +672,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   var colInfoMap = {};
   columnInfo.forEach(function(ci) { colInfoMap[ci.name] = ci; });
 
-  const jsonTypes = new Set(['json','jsonb','Object']);
+  function isJsonType(type) {
+    return IS_SQLITE ? /^jsonb?$/i.test(type) : type === 'json' || type === 'jsonb' || type === 'Object';
+  }
+
   const boolTypes = new Set(['boolean','Bool']);
 
   function escHtml(s) { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
@@ -680,7 +699,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       return escHtml(str.length > 60 ? str.substring(0, 60) + '...' : str);
     }
     const str = String(value);
-    if (jsonTypes.has(col.dataType)) {
+    if (isJsonType(col.dataType)) {
       const short = str.length > 60 ? str.substring(0, 60) + '...' : str;
       return escHtml(short);
     }
@@ -792,21 +811,31 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   function renderPage() {
+    // Replacing the cells removes the visible selection. Drop its row indices too.
+    selectedCells.clear();
+    anchorCell = null;
+    isDragging = isResizing = didDrag = false;
+    selectionChanged();
+    closeContextMenu();
+
     const offset = currentPage * pageSize;
     const body = document.getElementById('dataBody');
     const classes = columns.map(c => dataTypeClass(c.dataType));
     body.innerHTML = pageRows.map((row, ri) => {
       const globalRi = offset + ri;
-      const isNewRow = pendingNewRows.has(ri.toString());
+      const newRow = pendingNewRows.get(ri.toString());
+      const isNewRow = !!newRow;
+      const changes = pendingEdits.get(ri.toString())?.changes;
+      const editable = !IS_READONLY && (isNewRow || hasLoadedKey(ri));
       const isOutOfQuery = !isNewRow && _outOfQueryPkSet.size > 0 && pkColumns.length > 0 &&
         _outOfQueryPkSet.has(pkColumns.map(function(pk) { return String(row[pk]); }).join('\\0'));
       const rowNum = '<td class="row-num" data-rownum="' + ri + '">' + (isNewRow ? '+' : (globalRi + 1)) + '</td>';
       const cells = columns.map((c, ci) => {
-        const key = ri + ':' + c.name;
-        const modClass = pendingEdits.has(key) ? ' modified' : '';
-        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name], c));
+        const modified = newRow ? newRow.editedCols.has(c.name) : changes && Object.hasOwn(changes, c.name);
+        const modClass = modified ? ' modified' : '';
+        const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (isJsonType(c.dataType) || isComplexValue(row[c.name], c));
         const jsonClass = isComplex ? ' json-cell' : '';
-        const editClass = !IS_READONLY && !isComplex && (pkColumns.length > 0 || isNewRow) ? ' editable' : '';
+        const editClass = editable && !isComplex ? ' editable' : '';
         const tc = classes[ci];
         return '<td data-row="' + ri + '" data-col="' + ci + '" data-type-class="' + tc + '" class="' + modClass + jsonClass + editClass + '">' + formatCell(row[c.name], c) + '</td>';
       }).join('');
@@ -827,13 +856,21 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     document.getElementById('footerRowCount').textContent =
       prefix + TOTAL_ROW_COUNT + (wasTruncated ? '+' : '') + ' row' + (TOTAL_ROW_COUNT !== 1 ? 's' : '');
     document.getElementById('pageSize').disabled = singlePage;
-    document.getElementById('refreshCount').disabled = singlePage || (IS_MYSQL && !!customExportQuery);
+    document.getElementById('refreshCount').disabled = !IS_TABLE_MODE || !!displayedQuery;
     document.getElementById('prevPage').disabled = currentPage === 0;
     document.getElementById('nextPage').disabled = currentPage >= totalPages - 1;
     document.getElementById('footerPrev').disabled = currentPage === 0;
     document.getElementById('footerNext').disabled = currentPage >= totalPages - 1;
 
     attachCellHandlers();
+    if (searchTerm) highlightSearch();
+  }
+
+  function selectionChanged() {
+    selectionRevision++;
+    const disabled = !canDeleteSelection();
+    document.getElementById('deleteRowBtn').disabled = disabled;
+    document.getElementById('footerDeleteRowBtn').disabled = disabled;
   }
 
   function attachCellHandlers() {
@@ -844,16 +881,16 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         const ci = Number(td.dataset.col);
         const col = columns[ci];
         const val = pageRows[ri][col.name];
-        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (jsonTypes.has(col.dataType) || isComplexValue(val, col))) {
+        if (val !== null && val !== undefined && val !== '__DEFAULT__' && (isJsonType(col.dataType) || isComplexValue(val, col))) {
           const str = typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val);
           openJsonInTab(str, ri, col);
           return;
         }
         // Allow editing: existing rows need PK, new rows always editable
         if (IS_READONLY) return;
-        if (pkColumns.length > 0 || pendingNewRows.has(ri.toString())) {
+        if (hasLoadedKey(ri) || pendingNewRows.has(ri.toString())) {
           startEdit(td, ci, ri);
-        } else {
+        } else if (!pkColumns.length) {
           console.warn('[viewstor] Editing blocked: table has no primary key columns. pkColumns=', pkColumns, 'readonly=', IS_READONLY);
         }
       });
@@ -991,12 +1028,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         brTd.appendChild(handle);
       }
     }
-    // Toggle delete row buttons
-    var noSel = selectedCells.size === 0;
-    var delBtn = document.getElementById('deleteRowBtn');
-    if (delBtn) delBtn.disabled = noSel;
-    var fDelBtn = document.getElementById('footerDeleteRowBtn');
-    if (fDelBtn) fDelBtn.disabled = noSel;
+    selectionChanged();
   }
 
   // --- Context menu ---
@@ -1006,7 +1038,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     e.preventDefault();
     if (selectedCells.size === 0) return;
     const items = window.ViewstorDataGrid.buildCopyMenuItems(copySelection);
-    if (!IS_READONLY && IS_TABLE_MODE && pkColumns.length > 0) {
+    if (canDeleteSelection()) {
       items.push({ separator: true });
       items.push({ label: 'Delete Row(s)', destructive: true, onClick: sendDeleteRows });
     }
@@ -1049,7 +1081,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   document.getElementById('discardNavigation').addEventListener('click', () => unsaved.close('discard'));
 
   document.addEventListener('keydown', (e) => {
-    if (unsaved.open) return;
+    if (unsaved.open || pendingSave) return;
     if (e.key === 'Escape') { closeExportPopup(); closeContextMenu(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF') {
       e.preventDefault();
@@ -1067,13 +1099,15 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey) {
       e.preventDefault();
+      e.stopPropagation(); // Keep VS Code from also undoing the last search input.
       performUndo();
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.shiftKey) {
       if (IS_READONLY || selectedCells.size === 0) return;
       e.preventDefault();
+      const revision = selectionRevision;
       navigator.clipboard.readText().then(function(text) {
-        if (!text) return;
+        if (!text || revision !== selectionRevision) return;
         performPaste(text);
       }).catch(function() {});
     }
@@ -1093,39 +1127,32 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   async function handleSortClick(colIdx, shiftKey) {
     if (!await confirmNavigation()) return;
     const colName = columns[colIdx].name;
-    const previousSort = IS_MYSQL ? sortColumns.map(s => ({ ...s })) : sortColumns;
-    const existing = sortColumns.findIndex(s => s.column === colName);
+    let nextSort = sortColumns.map(s => ({ ...s }));
+    const existing = nextSort.findIndex(s => s.column === colName);
     if (shiftKey) {
       if (existing >= 0) {
-        if (sortColumns[existing].direction === 'asc') sortColumns[existing].direction = 'desc';
-        else sortColumns.splice(existing, 1);
-      } else { sortColumns.push({ column: colName, direction: 'asc' }); }
+        if (nextSort[existing].direction === 'asc') nextSort[existing].direction = 'desc';
+        else nextSort.splice(existing, 1);
+      } else { nextSort.push({ column: colName, direction: 'asc' }); }
     } else {
-      if (existing >= 0 && sortColumns.length === 1) {
-        if (sortColumns[0].direction === 'asc') sortColumns[0].direction = 'desc';
-        else sortColumns = [];
-      } else { sortColumns = [{ column: colName, direction: 'asc' }]; }
+      if (existing >= 0 && nextSort.length === 1) {
+        if (nextSort[0].direction === 'asc') nextSort[0].direction = 'desc';
+        else nextSort = [];
+      } else { nextSort = [{ column: colName, direction: 'asc' }]; }
     }
 
-    // If custom query is active, apply sort to it instead of the default table query
-    var customQ = displayedQuery();
-    if (customQ) {
-      var sorted = applySortToQuery(customQ, sortColumns);
-      if (IS_MYSQL) sortColumns = previousSort;
-      if (IS_MSSQL && !sortColumns.length && sorted === customQ) {
-        sortColumns = parseOrderByFromQuery(customQ);
-        renderHeader();
-        return;
-      }
+    if (displayedQuery) {
+      const sorted = applySortToQuery(displayedQuery, nextSort);
+      if (sorted === displayedQuery) return;
       showLoading();
-      if (!IS_MYSQL || queryInput.value.trim().replace(/;+$/, '') === customQ) {
+      if (queryInput && queryInput.value.trim().replace(/;+$/, '').trimEnd() === displayedQuery) {
         queryInput.value = sorted;
         updateQueryHighlight();
       }
       vscode.postMessage({ type: 'runCustomQuery', query: sorted, pageSize: pageSize });
     } else {
       showLoading();
-      vscode.postMessage({ type: 'reloadWithSort', orderBy: sortColumns, pageSize });
+      vscode.postMessage({ type: 'reloadWithSort', orderBy: nextSort, pageSize });
     }
   }
 
@@ -1264,48 +1291,61 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   function finishEdit(td, col, rowIdx, newVal) {
     td.classList.remove('editing');
     td.classList.remove('invalid-cell');
-    const oldVal = originalRows[rowIdx][col.name];
-    const prevVal = pageRows[rowIdx][col.name];
-    if (jsonTypes.has(col.dataType) && typeof newVal === 'string') { try { newVal = JSON.parse(newVal); } catch {} }
-    const newStr = typeof newVal === 'object' && newVal !== null ? JSON.stringify(newVal) : String(newVal);
-    const prevStr = typeof prevVal === 'object' && prevVal !== null ? JSON.stringify(prevVal) : String(prevVal);
-    if (newStr !== prevStr) {
-      undoStack.push({ type: 'edit', rowIdx, colName: col.name, oldVal: prevVal });
-    }
-    pageRows[rowIdx][col.name] = newVal;
-
-    // Track edits for new rows separately
-    if (pendingNewRows.has(rowIdx.toString())) {
-      var nr = pendingNewRows.get(rowIdx.toString());
-      nr.values[col.name] = newVal;
-      nr.editedCols.add(col.name);
-      td.classList.add('modified');
-      td.innerHTML = formatCell(newVal, col);
-      updateSaveButtons();
-      return;
-    }
-
-    const valStr = typeof newVal === 'object' && newVal !== null ? JSON.stringify(newVal) : String(newVal);
-    const oldStr = typeof oldVal === 'object' && oldVal !== null ? JSON.stringify(oldVal) : String(oldVal);
-    if (valStr !== oldStr) {
-      const pkValues = {};
-      const pkTypes = {};
-      pkColumns.forEach(pk => {
-        pkValues[pk] = originalRows[rowIdx][pk];
-        var pkCol = columns.find(function(c) { return c.name === pk; });
-        if (pkCol) pkTypes[pk] = pkCol.dataType;
-      });
-      if (!pendingEdits.has(rowIdx.toString())) pendingEdits.set(rowIdx.toString(), { rowIdx, changes: {}, columnTypes: {}, pkValues, pkTypes });
-      pendingEdits.get(rowIdx.toString()).changes[col.name] = newVal;
-      pendingEdits.get(rowIdx.toString()).columnTypes[col.name] = col.dataType;
-      td.classList.add('modified');
-    } else {
-      const edit = pendingEdits.get(rowIdx.toString());
-      if (edit) { delete edit.changes[col.name]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(rowIdx.toString()); }
-      td.classList.remove('modified');
-    }
-    td.innerHTML = formatCell(pageRows[rowIdx][col.name], col);
+    if (!IS_SQLITE && isJsonType(col.dataType) && typeof newVal === 'string') { try { newVal = JSON.parse(newVal); } catch {} }
+    const { changed, modified } = applyCellValue(rowIdx, col, newVal);
+    td.innerHTML = formatCell(newVal, col);
+    td.classList.toggle('modified', modified);
+    if (searchTerm && changed) highlightSearch();
     updateSaveButtons();
+  }
+
+  // Text inputs return strings even for numbers. Keep SQL NULL distinct from the text "null".
+  function editValue(value) {
+    if (value == null) return null;
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+
+  function applyCellValue(rowIdx, col, value, recordUndo = true) {
+    const key = String(rowIdx);
+    const prev = pageRows[rowIdx][col.name];
+    const text = editValue(value);
+    const changed = text !== editValue(prev);
+    if (recordUndo && changed) {
+      undoStack.push({ type: 'edit', rowIdx, colName: col.name, oldVal: prev });
+    }
+    pageRows[rowIdx][col.name] = value;
+
+    const original = originalRows[rowIdx];
+    const modified = text !== editValue(original[col.name]);
+    const newRow = pendingNewRows.get(key);
+    if (newRow) {
+      newRow.values[col.name] = value;
+      if (modified) newRow.editedCols.add(col.name);
+      else newRow.editedCols.delete(col.name);
+      return { changed, modified };
+    }
+
+    let edit = pendingEdits.get(key);
+    if (modified) {
+      if (!edit) {
+        const pkValues = Object.create(null);
+        const pkTypes = Object.create(null);
+        for (const pk of pkColumns) {
+          pkValues[pk] = original[pk];
+          const pkCol = columns.find(c => c.name === pk);
+          if (pkCol) pkTypes[pk] = pkCol.dataType;
+        }
+        edit = { rowIdx, changes: Object.create(null), columnTypes: Object.create(null), pkValues, pkTypes };
+        pendingEdits.set(key, edit);
+      }
+      edit.changes[col.name] = value;
+      edit.columnTypes[col.name] = col.dataType;
+    } else if (edit) {
+      delete edit.changes[col.name];
+      delete edit.columnTypes[col.name];
+      if (!Object.keys(edit.changes).length) pendingEdits.delete(key);
+    }
+    return { changed, modified };
   }
 
   function cancelEdit(td, col, rowIdx) {
@@ -1318,30 +1358,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     var action = undoStack.pop();
 
     if (action.type === 'edit') {
-      var ri = action.rowIdx;
-      var colName = action.colName;
-      pageRows[ri][colName] = action.oldVal;
-
-      // Update pendingEdits / pendingNewRows
-      if (pendingNewRows.has(ri.toString())) {
-        var nr = pendingNewRows.get(ri.toString());
-        nr.values[colName] = action.oldVal;
-        nr.editedCols.delete(colName);
-      } else {
-        var origVal = originalRows[ri][colName];
-        var origStr = typeof origVal === 'object' && origVal !== null ? JSON.stringify(origVal) : String(origVal);
-        var restoredStr = typeof action.oldVal === 'object' && action.oldVal !== null ? JSON.stringify(action.oldVal) : String(action.oldVal);
-        if (origStr === restoredStr) {
-          // Back to original — remove from pendingEdits
-          var edit = pendingEdits.get(ri.toString());
-          if (edit) { delete edit.changes[colName]; delete edit.columnTypes[colName]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(ri.toString()); }
-        } else {
-          // Still differs from original — update pendingEdits
-          if (pendingEdits.has(ri.toString())) {
-            pendingEdits.get(ri.toString()).changes[colName] = action.oldVal;
-          }
-        }
-      }
+      const col = columns.find(c => c.name === action.colName);
+      applyCellValue(action.rowIdx, col, action.oldVal, false);
       renderPage();
       updateSaveButtons();
     } else if (action.type === 'addRow') {
@@ -1366,7 +1384,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
     for (var ri = 0; ri < rowIdxs.length; ri++) {
       var rowIdx = rowIdxs[ri];
-      if (pkColumns.length === 0 && !pendingNewRows.has(rowIdx.toString())) continue;
+      if (!hasLoadedKey(rowIdx) && !pendingNewRows.has(rowIdx.toString())) continue;
       for (var ci = 0; ci < colIdxs.length; ci++) {
         var colIdx = colIdxs[ci];
         if (!selectedCells.has(cellKey(rowIdx, colIdx))) continue;
@@ -1377,39 +1395,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         var rawVal = grid[clipRow] && grid[clipRow][clipCol] != null ? grid[clipRow][clipCol] : '';
         var newVal = (rawVal === '' || rawVal.toUpperCase() === 'NULL') ? null : rawVal;
 
-        var col = columns[colIdx];
-        var prevVal = pageRows[rowIdx][col.name];
-        var prevStr = typeof prevVal === 'object' && prevVal !== null ? JSON.stringify(prevVal) : String(prevVal);
-        var newStr = newVal === null ? 'null' : String(newVal);
-        if (prevStr !== newStr) {
-          undoStack.push({ type: 'edit', rowIdx: rowIdx, colName: col.name, oldVal: prevVal });
-        }
-        pageRows[rowIdx][col.name] = newVal;
-
-        // Update tracking structures
-        if (pendingNewRows.has(rowIdx.toString())) {
-          var nr = pendingNewRows.get(rowIdx.toString());
-          nr.values[col.name] = newVal;
-          nr.editedCols.add(col.name);
-        } else {
-          var origVal = originalRows[rowIdx][col.name];
-          var origStr = typeof origVal === 'object' && origVal !== null ? JSON.stringify(origVal) : String(origVal);
-          if (newStr !== origStr) {
-            var pkValues = {};
-            var pkTypes = {};
-            pkColumns.forEach(function(pk) {
-              pkValues[pk] = originalRows[rowIdx][pk];
-              var pkCol = columns.find(function(c) { return c.name === pk; });
-              if (pkCol) pkTypes[pk] = pkCol.dataType;
-            });
-            if (!pendingEdits.has(rowIdx.toString())) pendingEdits.set(rowIdx.toString(), { rowIdx: rowIdx, changes: {}, columnTypes: {}, pkValues: pkValues, pkTypes: pkTypes });
-            pendingEdits.get(rowIdx.toString()).changes[col.name] = newVal;
-            pendingEdits.get(rowIdx.toString()).columnTypes[col.name] = col.dataType;
-          } else {
-            var edit = pendingEdits.get(rowIdx.toString());
-            if (edit) { delete edit.changes[col.name]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(rowIdx.toString()); }
-          }
-        }
+        applyCellValue(rowIdx, columns[colIdx], newVal);
       }
     }
     renderPage();
@@ -1460,7 +1446,15 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     return false;
   }
 
+  function setSaving(active) {
+    document.getElementById('cancelQuery').classList.toggle('hidden', active);
+    document.querySelectorAll('.toolbar, .footer, .query-bar, .container table').forEach(el => { el.inert = active; });
+    if (active) showLoading();
+    else hideLoading();
+  }
+
   document.getElementById('saveBtn').addEventListener('click', () => {
+    if (pendingSave) return;
     // Validate new rows first
     var validationErrors = validateNewRows();
     if (validationErrors.length > 0) {
@@ -1487,30 +1481,44 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       });
     }
     var editsList = pendingEdits.size > 0 ? [...pendingEdits.values()] : [];
-    vscode.postMessage({ type: 'saveAll', inserts: newRowInserts, edits: editsList });
-    pendingNewRows.clear();
-    pendingEdits.clear();
-    undoStack.length = 0;
-    for (let i = 0; i < pageRows.length; i++) originalRows[i] = JSON.parse(JSON.stringify(pageRows[i]));
-    document.querySelectorAll('td.modified').forEach(td => td.classList.remove('modified'));
-    renderPage();
-    updateSaveButtons();
+    pendingSave = crypto.randomUUID();
+    selectionRevision++;
+    setSaving(true);
+    vscode.postMessage({ type: 'saveAll', id: pendingSave, inserts: newRowInserts, edits: editsList });
   });
 
-  document.getElementById('discardBtn').addEventListener('click', () => {
-    // Remove new rows from pageRows
-    var newRowIndices = [];
-    pendingNewRows.forEach(function(nr, key) { newRowIndices.push(parseInt(key)); });
-    newRowIndices.sort(function(a, b) { return b - a; }); // reverse order for safe splice
-    newRowIndices.forEach(function(idx) { pageRows.splice(idx, 1); originalRows.splice(idx, 1); });
+  document.getElementById('discardBtn').addEventListener('click', () => resetEdits());
+
+  // A preview doesn't change database keys. Keep only the drafts that still need saving.
+  function resetEdits(result) {
+    const saved = result?.savedIndexes && new Set(result.savedIndexes);
+    const inserts = [...pendingNewRows.values()];
+    pageRows.length -= inserts.length;
+    const insertDefaults = originalRows.splice(pageRows.length);
     pendingNewRows.clear();
-    pendingEdits.clear();
+    inserts.forEach((entry, i) => {
+      if (!saved || saved.has(i)) return;
+      pendingNewRows.set(String(pageRows.length), entry);
+      pageRows.push(entry.values);
+      originalRows.push(insertDefaults[i]);
+    });
+    for (const [i, edit] of [...pendingEdits.values()].entries()) {
+      if (saved && !saved.has(inserts.length + i)) continue;
+      const row = edit.rowIdx;
+      if (result) {
+        // A successful key change can make the old key refer to a different row.
+        // Wait for a reload before allowing another write against this row.
+        originalRows[row] = pkColumns.some(pk => Object.hasOwn(edit.changes, pk))
+          ? null : JSON.parse(JSON.stringify(pageRows[row]));
+      } else {
+        pageRows[row] = JSON.parse(JSON.stringify(originalRows[row]));
+      }
+      pendingEdits.delete(String(edit.rowIdx));
+    }
     undoStack.length = 0;
-    document.querySelectorAll('td.invalid-cell').forEach(function(td) { td.classList.remove('invalid-cell'); });
-    for (let i = 0; i < pageRows.length; i++) pageRows[i] = JSON.parse(JSON.stringify(originalRows[i]));
     renderPage();
     updateSaveButtons();
-  });
+  }
 
   // --- Add / Delete Rows ---
   function updateRowActions() {
@@ -1542,9 +1550,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   });
 
   function sendDeleteRows() {
+    if (!canDeleteSelection()) return;
     var rowSet = new Set();
     selectedCells.forEach(function(key) { rowSet.add(parseInt(key.split(':')[0])); });
-    if (rowSet.size === 0) return;
     var rowsToDelete = [];
     var pTypes = {};
     pkColumns.forEach(function(pk) {
@@ -1553,25 +1561,54 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     });
     rowSet.forEach(function(ri) {
       var pkVals = {};
-      pkColumns.forEach(function(pk) { pkVals[pk] = pageRows[ri][pk]; });
+      pkColumns.forEach(function(pk) { pkVals[pk] = originalRows[ri][pk]; });
       rowsToDelete.push(pkVals);
     });
     vscode.postMessage({ type: 'deleteRows', rows: rowsToDelete, pkTypes: pTypes });
   }
 
+  function hasLoadedKey(row) {
+    const source = originalRows[row];
+    return !!source && pkColumns.length > 0 && pkColumns.every(pk => Object.hasOwn(source, pk) && source[pk] != null);
+  }
+
+  function canDeleteSelection() {
+    if (!selectedCells.size || IS_READONLY || !IS_TABLE_MODE) return false;
+    for (const key of selectedCells) {
+      const row = key.slice(0, key.indexOf(':'));
+      if (pendingNewRows.has(row) || !hasLoadedKey(row)) return false;
+    }
+    return true;
+  }
+
   document.getElementById('deleteRowBtn').addEventListener('click', sendDeleteRows);
 
   // --- JSON: open in native VS Code tab ---
+  // The same index can point to another row by the time the editor saves.
+  const jsonRowIds = new WeakMap();
   function openJsonInTab(jsonStr, rowIdx, col) {
-    vscode.postMessage({ type: 'editJsonInTab', json: jsonStr, rowIdx: rowIdx, colName: col.name, colDataType: col.dataType });
+    // Opening a SQLite buffer as editable JSON would replace the binary data with text.
+    const binary = IS_SQLITE && typeof pageRows[rowIdx][col.name] === 'object';
+    if (binary || (pkColumns.length && !pendingNewRows.has(String(rowIdx)) && !hasLoadedKey(rowIdx))) {
+      vscode.postMessage({ type: 'editJsonInTab', json: jsonStr });
+      return;
+    }
+    const row = pageRows[rowIdx];
+    if (!jsonRowIds.has(row)) jsonRowIds.set(row, crypto.randomUUID());
+    vscode.postMessage({ type: 'editJsonInTab', json: jsonStr, rowIdx, rowId: jsonRowIds.get(row), colName: col.name, colDataType: col.dataType });
   }
 
   // --- Export Popup ---
   function showExportPopup() {
-    document.getElementById('exportInfo').textContent = IS_MYSQL && IS_TABLE_MODE
-      ? 'Exports up to 100,000 rows from ' + (customExportQuery ? 'the last successful query.' : 'the table.')
-      : IS_TABLE_MODE ? 'Exports all ' + TOTAL_ROW_COUNT + ' rows (not just the current page).'
-      : 'Exports ' + pageRows.length + ' rows from the current result.';
+    const info = document.getElementById('exportInfo');
+    if (!IS_TABLE_MODE || IS_QUERY_MODE) {
+      info.textContent = 'Exports ' + pageRows.length + ' rows from the current result.';
+    } else if (queryInput) {
+      const maxRows = IS_MYSQL || IS_MSSQL ? '100,000' : (${MAX_RESULT_ROWS}).toLocaleString('en-US');
+      info.textContent = 'Exports up to ' + maxRows + ' rows from ' + (displayedQuery ? 'the last successful query.' : 'the table.');
+    } else {
+      info.textContent = 'Exports rows from the table.';
+    }
     document.getElementById('exportPopup').classList.remove('hidden');
     document.getElementById('overlay').classList.remove('hidden');
   }
@@ -1587,14 +1624,11 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     if (IS_TABLE_MODE) {
       if (queryInput && !queryInput.value.trim()) {
-        // User cleared the SQL bar — restore the default table query so they can keep editing from baseline
-        queryInput.value = ${safeJsonForScript(defaultQuery)};
+        queryInput.value = BROWSE_QUERY;
         updateQueryHighlight();
-      }
-      if (queryInput && queryInput.value.trim()) {
-        runCustomQuery();
+        runCustomQuery(BROWSE_QUERY);
       } else {
-        vscode.postMessage({ type: 'changePage', page: currentPage, pageSize: pageSize, orderBy: sortColumns });
+        reloadDisplayedRows();
       }
     } else {
       vscode.postMessage({ type: 'rerunLastQuery' });
@@ -1611,7 +1645,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   document.getElementById('exportConfirm').addEventListener('click', () => {
     const fmt = document.getElementById('exportFormat').value;
     if (IS_TABLE_MODE && !IS_QUERY_MODE) {
-      vscode.postMessage({ type: 'exportAllData', format: fmt, orderBy: sortColumns, customQuery: customExportQuery || undefined });
+      vscode.postMessage({ type: 'exportAllData', format: fmt, orderBy: sortColumns, customQuery: displayedQuery });
     } else {
       vscode.postMessage({ type: 'exportAllData', format: fmt, columns, rows: pageRows });
     }
@@ -1621,21 +1655,13 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   document.getElementById('overlay').addEventListener('click', closeExportPopup);
 
   // --- Pagination (server-side for table mode) ---
-  function activeCustomQuery() {
-    var q = queryInput ? queryInput.value.trim() : '';
-    return !q || ((IS_MSSQL || IS_MYSQL) && q === BROWSE_QUERY) ? undefined : q;
-  }
-  // Pagination and sorting operate on displayed data, leaving unrun SQL alone.
-  function displayedQuery() {
-    return IS_MYSQL ? customExportQuery || undefined : activeCustomQuery();
-  }
   async function goPage(delta) {
     const np = currentPage + delta;
     if (np < 0 || np >= totalPages) return;
     if (!await confirmNavigation()) return;
     if (IS_TABLE_MODE) {
       showLoading();
-      vscode.postMessage({ type: 'changePage', page: np, pageSize, orderBy: sortColumns, customQuery: displayedQuery() });
+      vscode.postMessage({ type: 'changePage', page: np, pageSize, orderBy: sortColumns, customQuery: displayedQuery });
     }
   }
   document.getElementById('prevPage').addEventListener('click', () => goPage(-1));
@@ -1651,7 +1677,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     pageSize = Number(e.target.value);
     if (IS_TABLE_MODE) {
       showLoading();
-      vscode.postMessage({ type: 'changePageSize', pageSize, orderBy: sortColumns, customQuery: displayedQuery() });
+      vscode.postMessage({ type: 'changePageSize', pageSize, orderBy: sortColumns, customQuery: displayedQuery });
     }
   });
 
@@ -1687,8 +1713,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   // Query bar — run custom query
-  var customExportQuery = '';
   var queryInput = document.getElementById('queryInput');
+  // Editor results have already run. SQL prefilled by MCP is still a draft.
+  let displayedQuery = IS_QUERY_MODE && queryInput ? queryInput.value.trim().replace(/;+$/, '').trimEnd() : undefined;
+  if (displayedQuery) sortColumns = parseOrderByFromQuery(displayedQuery);
   var queryRunBtn = document.getElementById('queryRun');
   if (queryInput) {
     queryInput.addEventListener('keydown', function(e) {
@@ -1703,7 +1731,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       }
     });
     async function requestQuery() {
-      if (await confirmNavigation()) runCustomQuery();
+      if (await confirmNavigation()) runCustomQuery(queryInput.value.trim());
     }
     queryRunBtn.addEventListener('click', requestQuery);
     window.ViewstorSql.loadOnFocus([queryInput], ${safeJsonForScript(uris?.editorUri || '')}, (editor, [initial]) => {
@@ -1711,32 +1739,23 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     });
     updateQueryHighlight();
   }
-  function runCustomQuery() {
-    if (!queryInput) return;
-    var q = queryInput.value.trim();
+  function reloadDisplayedRows() {
+    runCustomQuery(displayedQuery || BROWSE_QUERY);
+  }
+
+  function runCustomQuery(q) {
     if (!q) return;
-    if ((IS_MSSQL || IS_MYSQL) && !activeCustomQuery()) {
-      if (IS_MYSQL && customExportQuery) {
-        sortColumns = [];
-        currentPage = 0;
-      }
-      showLoading();
-      vscode.postMessage({ type: 'changePage', page: currentPage, pageSize, orderBy: sortColumns });
-      return;
-    }
-    // Parse LIMIT from query to remember for export
-    var limitMatch = q.toUpperCase().indexOf('LIMIT') >= 0 ? q.match(/limit[^0-9]*([0-9]+)/i) : null;
-    var userLimit = limitMatch ? parseInt(limitMatch[1], 10) : 0;
-    if (!IS_MYSQL && userLimit > pageSize) {
-      customExportQuery = q;
-    }
-    // Mirror ORDER BY from user's SQL into header sort icons
-    if (!IS_MYSQL) sortColumns = parseOrderByFromQuery(q);
     showLoading();
-    vscode.postMessage({ type: 'runCustomQuery', query: q, pageSize: pageSize });
+    if (q === BROWSE_QUERY) {
+      vscode.postMessage({ type: 'changePage', page: displayedQuery ? 0 : currentPage,
+        pageSize, orderBy: displayedQuery ? [] : sortColumns });
+    } else {
+      vscode.postMessage({ type: 'runCustomQuery', query: q, pageSize });
+    }
   }
 
   document.getElementById('cancelQuery').addEventListener('click', () => {
+    if (pendingSave) return;
     vscode.postMessage({ type: 'cancelQuery' });
     hideLoading();
   });
@@ -1751,7 +1770,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   // Handle messages from extension
   window.addEventListener('message', (event) => {
     const msg = event.data;
-    if (msg.type === 'updateRowCount') {
+    if (msg.type === 'updateRowCount' && !displayedQuery) {
       const btn = document.getElementById('refreshCount');
       btn.disabled = false;
       document.getElementById('footerRowCount').textContent = msg.count + ' row' + (msg.count !== 1 ? 's' : '');
@@ -1761,14 +1780,22 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       // Store inserted rows — will be checked after rerun to highlight out-of-query rows
       _lastInsertedRows = msg.rows;
     }
-    if (msg.type === 'rerunQuery') {
-      if (queryInput && queryInput.value.trim()) {
-        runCustomQuery();
-      } else {
-        vscode.postMessage({ type: 'changePage', page: currentPage, pageSize: pageSize, orderBy: sortColumns });
-      }
+    if (msg.type === 'saveResult' && pendingSave && msg.id === pendingSave) {
+      pendingSave = undefined;
+      setSaving(false);
+      if (msg.result === 'preview') resetEdits();
+      else if (msg.result?.insertedRows) {
+        resetEdits(msg.result);
+        _lastInsertedRows = msg.result.insertedRows;
+        reloadDisplayedRows();
+      } else if (msg.result?.savedIndexes?.length) resetEdits(msg.result);
     }
+    if (msg.type === 'rerunQuery') reloadDisplayedRows();
     if (msg.type === 'applyJsonEdit') {
+      if (pendingSave || !originalRows[msg.rowIdx] || !msg.rowId || jsonRowIds.get(pageRows[msg.rowIdx]) !== msg.rowId) {
+        vscode.postMessage({ type: 'staleJsonEdit' });
+        return;
+      }
       var colIdx = columns.findIndex(function(c) { return c.name === msg.colName; });
       if (colIdx >= 0) {
         var col = columns[colIdx];
@@ -1777,25 +1804,27 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       }
     }
     if (msg.type === 'updateData') {
+      if (pendingSave) {
+        pendingSave = undefined;
+        setSaving(false);
+      }
+      displayedQuery = msg.customQuery;
+      sortColumns = displayedQuery ? parseOrderByFromQuery(displayedQuery) : msg.orderBy || [];
       if (IS_MYSQL) {
-        // Only apply aliases from a query that actually produced the displayed rows.
-        if (msg.customExportQuery) sortColumns = parseOrderByFromQuery(msg.customExportQuery);
-        IS_READONLY = ${!!opts?.readonly} || Boolean(msg.customExportQuery);
+        IS_READONLY = ${!!opts?.readonly} || Boolean(displayedQuery);
         updateRowActions();
       }
       columns = msg.columns;
       pageRows = msg.rows;
       TOTAL_ROW_COUNT = msg.rowCount;
-      if (IS_MSSQL || IS_MYSQL) {
-        singlePage = Boolean(msg.singlePage);
-        wasTruncated = Boolean(msg.truncated);
-        customExportQuery = msg.customExportQuery || '';
-      }
+      singlePage = Boolean(msg.singlePage);
+      wasTruncated = Boolean(msg.truncated);
       if (msg.currentPage !== undefined) currentPage = msg.currentPage;
       if (msg.totalPages !== undefined) totalPages = msg.totalPages;
       if (msg.isEstimatedCount !== undefined) IS_ESTIMATED_COUNT = msg.isEstimatedCount;
       pendingEdits.clear();
       pendingNewRows.clear();
+      undoStack.length = 0;
 
       // Check if recently inserted rows are in the refreshed data
       _outOfQueryRows = [];
@@ -1835,7 +1864,6 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   searchInput.addEventListener('input', () => {
     searchTerm = searchInput.value.toLowerCase();
-    searchIdx = -1;
     highlightSearch();
   });
 
@@ -1853,6 +1881,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       td.classList.remove('search-focus');
     });
     searchHits = [];
+    searchIdx = -1;
     if (!searchTerm) { searchCount.textContent = ''; return; }
     document.querySelectorAll('#dataBody td[data-row]').forEach(td => {
       const ri = Number(td.dataset.row);
@@ -1877,10 +1906,6 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
   }
 
-  // If initial query already has ORDER BY (e.g. via MCP customQuery), sync sort icons
-  if (!IS_MYSQL && queryInput && queryInput.value.trim() && sortColumns.length === 0) {
-    sortColumns = parseOrderByFromQuery(queryInput.value.trim());
-  }
   renderHeader();
   renderPage();
   if (!IS_READONLY) updateSaveButtons();

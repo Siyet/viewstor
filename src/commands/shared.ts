@@ -58,13 +58,8 @@ export function incrementQueryResultCounter(): number {
 
 export const historyDocMap = new Map<string, string>(); // entry.id -> doc URI
 
-/**
- * Cache for `_runCustomTableQuery` totalCount results, keyed by panelKey.
- * COUNT(*) over the user's base query is expensive (full scan, sort if ORDER BY),
- * and pagination clicks shouldn't re-pay it as long as the base query is unchanged.
- * Cleared when baseQuery changes or panel closes.
- */
-export const customQueryCountCache = new Map<string, { baseQuery: string; count: number }>();
+// Keep one count per panel for the complete SQL, including the user's LIMIT.
+export const customQueryCountCache = new Map<string, { query: string; count: number }>();
 
 let _outputChannel: vscode.LogOutputChannel;
 export function setOutputChannel(channel: vscode.LogOutputChannel) {

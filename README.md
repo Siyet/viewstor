@@ -139,14 +139,14 @@ The standalone MCP server uses its own directory in `~/.viewstor/adapters`. When
 - Inline editing with PK-based `UPDATE`, type-aware SQL (numeric PKs without quotes, `::jsonb` cast)
 - **Add / delete rows** — insert with DEFAULT values, delete from toolbar or right-click context menu
 - **Resizable columns** — drag a header edge or double-click it to fit the visible values. Viewstor remembers column widths for each table in your workspace.
-- **Refresh button** — re-run current query without page reload
+- **Refresh button** — reload the displayed results. Paging, sorting, refresh and export leave unsubmitted SQL alone. Use **Run** to apply edits in the SQL bar. Clear the SQL bar and refresh to return to the table.
 - Column sorting (shift-click for multi-column); manual `ORDER BY` in the SQL bar syncs back to the header indicators
 - Cell selection with drag, Shift+Click range, resize handle
 - Search with `Ctrl+F`, Enter to cycle matches
 
 ### Export & Copy
 
-- Export all rows (not just current page) — CSV, TSV, JSON, Markdown
+- Export to CSV, TSV, JSON or Markdown. Table browser exports use the last successful query, including its filters and limits. PostgreSQL, SQLite and ClickHouse exports include up to 1,000 rows. MySQL and SQL Server exports include up to 100,000 rows. SQL editor results export the rows in the panel.
 - Right-click cells → Copy as CSV / TSV / Markdown / JSON
 - `Ctrl+C` copies selected cells as TSV
 
@@ -228,7 +228,11 @@ Enter bootstrap brokers as a comma-separated list of hostnames or IPv4 addresses
 
 Expand the Kafka connection to browse topics, partitions, and consumer groups. Opening a topic shows a read-only snapshot of recent retained offsets from its partitions, capped at 1,000 messages. Offset gaps can yield fewer messages. JSON messages can be opened in a separate editor. Non-UTF-8 keys and values display as Base64.
 
-Use `LIST TOPICS`, `LIST GROUPS`, `DESCRIBE <topic>`, `CONSUME <topic> [N] [from-beginning]`, and `PRODUCE <topic> [key] <value>` in a query tab or through MCP. `CONSUME` defaults to listening for new messages. Use `from-beginning` to sample retained history. Quote text with spaces or pass a JSON object or array as one value. Publish to an existing topic. The usual agent write approval applies to `PRODUCE`.
+In a query tab or through MCP, use `LIST TOPICS`, `LIST GROUPS` or `DESCRIBE <topic>` to inspect the cluster. `DESCRIBE <topic> CONFIG` shows the partition count, retention in milliseconds and cleanup policy. The same settings appear under `kafka` in MCP table information. Without permission to describe topic configurations, retention and cleanup policy appear as `null`.
+
+`CONSUME orders FROM-BEGINNING LIMIT 10` samples up to ten retained messages. Use `LATEST` or omit the starting position to listen for new messages. The positional form `CONSUME orders 10 from-beginning` also works.
+
+Use `PRODUCE <topic> [key] <value>` to publish to an existing topic. Quote text with spaces or pass a JSON object or array as one value. The usual agent write approval applies to `PRODUCE`.
 
 ### AI Agent Integration (MCP)
 
@@ -252,20 +256,22 @@ Two MCP interfaces — pick the one that fits your workflow:
 | `viewstor.mcp.openQuery` | Open SQL editor with query text (optionally execute one statement) |
 | `viewstor.mcp.openTableData` | Open table data view with optional custom query |
 
-**Standalone MCP server** (for Claude Code, Cline — CLI agents running outside VS Code):
+**Standalone MCP server** (for Qwen Code, Claude Code and Cline)
 
-The extension installs a launcher at `~/.viewstor/mcp-server.js` that auto-updates on each activation — no manual path changes needed when the extension updates.
+Open Viewstor in VS Code to create the launcher at `~/.viewstor/mcp-server.js`. Viewstor updates it on each activation. The MCP client needs `node` on its PATH.
 
-**Quick setup:** `Ctrl+Shift+P` → **Viewstor: Setup MCP** → **Copy Config** → paste into your agent's MCP config.
+In the Command Palette, run **Viewstor: Setup MCP Server** and select **Copy Config**. Merge the copied JSON into your client’s settings.
 
-Or add manually:
+For **Qwen Code**, use `~/.qwen/settings.json`. If `mcpServers` already exists, add only the `viewstor` entry to it. Run `qwen mcp list` and check that `viewstor` shows `Connected`.
+
+For manual setup, replace `/home/alex` below with the absolute path to your home directory. Qwen Code passes `~` in `args` literally to Node.js.
 
 ```json
 {
   "mcpServers": {
     "viewstor": {
       "command": "node",
-      "args": ["~/.viewstor/mcp-server.js"]
+      "args": ["/home/alex/.viewstor/mcp-server.js"]
     }
   }
 }
@@ -325,6 +331,8 @@ All shortcuts use physical key codes — work on any keyboard layout.
 | MySQL / MariaDB | MySQL | [mysql2](https://www.npmjs.com/package/mysql2) |
 
 **Qdrant.** Use port 6333 and enable TLS for API keys. Browse collections and use `SCROLL docs limit=50`, `SEARCH docs vector=[1,0]`, `UPSERT docs id=7 vector=[1,0]` or `DELETE docs 7`. Use the returned `next_page_offset` with `offset=`. Writes accept canonical UUIDs and safe non-negative integers.
+
+Use `FILTER docs payload.category="release notes" payload.published=true limit=20` to scroll through matching points. All conditions must match. Use dots for nested fields, such as `payload.author.name`. Values can be strings, booleans or safe integers. Quote strings like `"true"` or `"42"` to distinguish them from booleans and numbers. Quote values containing spaces or `=`. Repeat the filter with `offset=<next_page_offset>` for the next page.
 
 **MongoDB.** Select a database and set the authentication database separately. Use `db.orders.find({"status":"open"})` or `db.orders.aggregate([{"$limit":10}])`. Use Extended JSON for BSON literals. The grid is read-only.
 
