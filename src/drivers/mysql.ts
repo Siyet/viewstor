@@ -34,10 +34,12 @@ export class MysqlDriver implements DatabaseDriver {
   private pool: mysql.Pool | undefined;
   private config: ConnectionConfig | undefined;
   private options?: mysql.ConnectionOptions;
+  private restoreCharset?: string;
   private readonly active = new Map<mysql.PoolConnection, Promise<unknown> | undefined>();
 
   async connect(config: ConnectionConfig): Promise<void> {
     if (config.proxy) throw new Error('MySQL connections do not support a proxy.');
+    const charset = config.options?.charset?.toLowerCase() || 'utf8mb4';
     const options: mysql.ConnectionOptions = {
       host: config.host,
       port: config.port,
@@ -50,13 +52,23 @@ export class MysqlDriver implements DatabaseDriver {
       decimalNumbers: false,
       supportBigNumbers: true,
       bigNumberStrings: true,
-      charset: config.options?.charset || 'utf8mb4',
+      charset,
       dateStrings: true,
     };
     const { createPool } = await import('mysql2/promise');
     const pool = createPool({ ...options, connectionLimit: 5, resetOnRelease: true });
     try {
       const conn = await pool.getConnection();
+      // MySQL can revert to the server charset on reset. MariaDB may keep
+      // the negotiated charset, so check the actual session after a reset.
+      this.restoreCharset = undefined;
+      if (charset === 'utf8mb4' || charset === 'latin1') {
+        await conn.reset();
+        const [[session]] = await conn.query<mysql.RowDataPacket[]>(
+          'SELECT @@character_set_client, @@character_set_connection, @@character_set_results',
+        );
+        if (Object.values(session).some(value => value !== charset)) this.restoreCharset = charset;
+      }
       conn.release();
       this.pool = pool;
       this.config = config;
@@ -72,12 +84,39 @@ export class MysqlDriver implements DatabaseDriver {
     this.pool = undefined;
     this.config = undefined;
     this.options = undefined;
+    this.restoreCharset = undefined;
     this.active.clear();
     await pool?.end();
   }
 
+  private async acquire(): Promise<PoolConnection> {
+    const charset = this.restoreCharset;
+    const raw = await new Promise<PoolConnection>((resolve, reject) => {
+      this.pool!.pool.getConnection((err, client) => err ? reject(err) : resolve(client));
+    });
+    if (charset) {
+      try {
+        await raw.promise().query('SET NAMES ?', [charset]);
+      } catch (error) {
+        raw.destroy();
+        throw error;
+      }
+    }
+    return raw;
+  }
+
+  private async query(sql: string, values?: unknown[]) {
+    if (!this.restoreCharset) return this.pool!.query<mysql.RowDataPacket[]>(sql, values);
+    const conn = await this.acquire();
+    try {
+      return await conn.promise().query<mysql.RowDataPacket[]>(sql, values);
+    } finally {
+      conn.release();
+    }
+  }
+
   async ping(): Promise<boolean> {
-    const [rows] = await this.pool!.query('SELECT 1');
+    const [rows] = await this.query('SELECT 1');
     return Array.isArray(rows) && rows.length === 1;
   }
 
@@ -97,7 +136,7 @@ export class MysqlDriver implements DatabaseDriver {
   }
 
   async getQueryPlan(query: string): Promise<string> {
-    const [rows] = await this.pool!.query<mysql.RowDataPacket[]>('EXPLAIN ' + query);
+    const [rows] = await this.query('EXPLAIN ' + query);
     return rows.map(row => [row.type, row.table, row.key, row.rows, row.Extra].join('\t')).join('\n');
   }
 
@@ -125,9 +164,7 @@ export class MysqlDriver implements DatabaseDriver {
       if (readonly && !isReadOnlyQuery(query, 'mysql')) {
         throw new Error('MySQL connection is read-only.');
       }
-      const raw = await new Promise<PoolConnection>((resolve, reject) => {
-        this.pool!.pool.getConnection((err, client) => err ? reject(err) : resolve(client));
-      });
+      const raw = await this.acquire();
       conn = raw.promise();
       this.active.set(conn, undefined);
       if (readonly) await conn.query('START TRANSACTION READ ONLY');
@@ -161,7 +198,7 @@ export class MysqlDriver implements DatabaseDriver {
   }
 
   private async databases(): Promise<string[]> {
-    const [rows] = await this.pool!.query<mysql.RowDataPacket[]>('SHOW DATABASES');
+    const [rows] = await this.query('SHOW DATABASES');
     return rows.map(row => String(row.Database))
       .filter(name => !['information_schema', 'mysql', 'performance_schema', 'sys'].includes(name));
   }
@@ -180,49 +217,45 @@ export class MysqlDriver implements DatabaseDriver {
 
   private async schemaTables(db: string): Promise<SchemaObject[]> {
 
-    const [tablesRaw] = await this.pool!.query(`
+    const [tables] = await this.query(`
       SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH AS total_bytes
       FROM information_schema.TABLES
       WHERE TABLE_SCHEMA = ?
       ORDER BY TABLE_NAME
     `, [db]);
-    const tables = tablesRaw as mysql.RowDataPacket[];
 
-    const [colsRaw] = await this.pool!.query(`
+    const [cols] = await this.query(`
       SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY
       FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = ?
       ORDER BY TABLE_NAME, ORDINAL_POSITION
     `, [db]);
-    const cols = colsRaw as mysql.RowDataPacket[];
 
-    const [idxRaw] = await this.pool!.query(`
+    const [indexes] = await this.query(`
       SELECT TABLE_NAME, INDEX_NAME
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY'
       GROUP BY TABLE_NAME, INDEX_NAME
       ORDER BY TABLE_NAME, INDEX_NAME
     `, [db]);
-    const indexes = idxRaw as mysql.RowDataPacket[];
 
-    const [trigRaw] = await this.pool!.query(`
+    const [triggers] = await this.query(`
       SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME
       FROM information_schema.TRIGGERS
       WHERE TRIGGER_SCHEMA = ?
       ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME
     `, [db]);
-    const triggers = trigRaw as mysql.RowDataPacket[];
 
     const colsMap = new Map<string, SchemaObject[]>();
     const colIndexMap = new Map<string, string[]>();
 
     // Build column-to-index mapping
-    const [colIdxRaw] = await this.pool!.query(`
+    const [colIdxRaw] = await this.query(`
       SELECT TABLE_NAME, COLUMN_NAME, INDEX_NAME
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = ?
     `, [db]);
-    for (const row of colIdxRaw as mysql.RowDataPacket[]) {
+    for (const row of colIdxRaw) {
       const key = `${row.TABLE_NAME}.${row.COLUMN_NAME}`;
       if (!colIndexMap.has(key)) colIndexMap.set(key, []);
       colIndexMap.get(key)!.push(row.INDEX_NAME);
@@ -308,14 +341,14 @@ export class MysqlDriver implements DatabaseDriver {
   async getDDL(name: string, type: string, schema?: string): Promise<string> {
     if (type === 'table' || type === 'view') {
       const keyword = type === 'view' ? 'VIEW' : 'TABLE';
-      const [rows] = await this.pool!.query(`SHOW CREATE ${keyword} ${quoteTable(name, schema, 'mysql')}`);
-      const row = (rows as mysql.RowDataPacket[])[0];
+      const [rows] = await this.query(`SHOW CREATE ${keyword} ${quoteTable(name, schema, 'mysql')}`);
+      const row = rows[0];
       return row?.['Create Table'] || row?.['Create View'] || `-- DDL not found for ${type} ${name}`;
     }
     if (type === 'index') {
       // Index names are scoped to their table in MySQL.
       const db = schema || this.config?.database;
-      const [owners] = await this.pool!.query<mysql.RowDataPacket[]>(
+      const [owners] = await this.query(
         'SELECT DISTINCT TABLE_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME = ? ORDER BY TABLE_NAME',
         [db, name],
       );
@@ -323,8 +356,8 @@ export class MysqlDriver implements DatabaseDriver {
       return tables.join(';\n\n') || '-- Index not found';
     }
     if (type === 'trigger') {
-      const [rows] = await this.pool!.query(`SHOW CREATE TRIGGER ${quoteTable(name, schema, 'mysql')}`);
-      const row = (rows as mysql.RowDataPacket[])[0];
+      const [rows] = await this.query(`SHOW CREATE TRIGGER ${quoteTable(name, schema, 'mysql')}`);
+      const row = rows[0];
       return row?.['SQL Original Statement'] || `-- DDL not found for trigger ${name}`;
     }
     return `-- DDL generation not supported for ${type} "${name}"`;
@@ -332,14 +365,14 @@ export class MysqlDriver implements DatabaseDriver {
 
   async getTableInfo(name: string, schema?: string): Promise<TableInfo> {
     const db = schema || this.config?.database;
-    const [colsRaw] = await this.pool!.query(`
+    const [colsRaw] = await this.query(`
       SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.COLUMN_DEFAULT, c.COLUMN_COMMENT
       FROM information_schema.COLUMNS c
       WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ?
       ORDER BY c.ORDINAL_POSITION
     `, [db, name]);
 
-    const columns: ColumnInfo[] = (colsRaw as mysql.RowDataPacket[]).map(row => ({
+    const columns: ColumnInfo[] = colsRaw.map(row => ({
       name: row.COLUMN_NAME,
       dataType: row.COLUMN_TYPE,
       nullable: row.IS_NULLABLE === 'YES',
@@ -353,17 +386,17 @@ export class MysqlDriver implements DatabaseDriver {
 
   async getEstimatedRowCount(name: string, schema?: string): Promise<number> {
     const db = schema || this.config?.database;
-    const [rows] = await this.pool!.query(
+    const [rows] = await this.query(
       'SELECT TABLE_ROWS AS cnt FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
       [db, name],
     );
-    return Math.max(0, parseInt(String((rows as mysql.RowDataPacket[])[0]?.cnt), 10) || 0);
+    return Math.max(0, parseInt(String(rows[0]?.cnt), 10) || 0);
   }
 
   async getTableRowCount(name: string, schema?: string): Promise<number> {
     const db = schema || this.config?.database;
-    const [rows] = await this.pool!.query(`SELECT COUNT(*) AS cnt FROM ${quoteTable(name, db, 'mysql')}`);
-    return parseInt(String((rows as mysql.RowDataPacket[])[0]?.cnt), 10) || 0;
+    const [rows] = await this.query(`SELECT COUNT(*) AS cnt FROM ${quoteTable(name, db, 'mysql')}`);
+    return parseInt(String(rows[0]?.cnt), 10) || 0;
   }
 
   async getTableData(name: string, schema?: string, limit = MAX_RESULT_ROWS, offset = 0, orderBy?: SortColumn[]): Promise<QueryResult> {
@@ -379,13 +412,13 @@ export class MysqlDriver implements DatabaseDriver {
     result.query = sql;
 
     if (!result.error && result.columns.length > 0) {
-      const [metaRaw] = await this.pool!.query(`
+      const [metaRaw] = await this.query(`
         SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_TYPE
         FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
       `, [db, name]);
       const byName = new Map(result.columns.map(c => [c.name, c]));
-      for (const row of metaRaw as mysql.RowDataPacket[]) {
+      for (const row of metaRaw) {
         const col = byName.get(row.COLUMN_NAME);
         if (!col) continue;
         col.nullable = row.IS_NULLABLE === 'YES';
@@ -397,18 +430,18 @@ export class MysqlDriver implements DatabaseDriver {
 
   async getIndexedColumns(name: string, schema?: string): Promise<Set<string>> {
     const db = schema || this.config?.database;
-    const [rows] = await this.pool!.query(`
+    const [rows] = await this.query(`
       SELECT COLUMN_NAME
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
     `, [db, name]);
-    return new Set((rows as mysql.RowDataPacket[]).map(r => r.COLUMN_NAME));
+    return new Set(rows.map(r => r.COLUMN_NAME));
   }
 
   async getTableObjects(name: string, schema?: string): Promise<TableObjects> {
     const db = schema || this.config?.database;
 
-    const [idxRows] = await this.pool!.query<mysql.RowDataPacket[]>(`
+    const [idxRows] = await this.query(`
       SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME != 'PRIMARY'
@@ -424,7 +457,7 @@ export class MysqlDriver implements DatabaseDriver {
       if (row.COLUMN_NAME != null) index.columns.push(row.COLUMN_NAME);
     }
 
-    const [conRows] = await this.pool!.query<mysql.RowDataPacket[]>(`
+    const [conRows] = await this.query(`
       SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, kcu.COLUMN_NAME, kcu.REFERENCED_COLUMN_NAME,
              kcu.REFERENCED_TABLE_SCHEMA, kcu.REFERENCED_TABLE_NAME, rc.DELETE_RULE, rc.UPDATE_RULE
       FROM information_schema.TABLE_CONSTRAINTS tc
@@ -451,13 +484,13 @@ export class MysqlDriver implements DatabaseDriver {
     }
 
     // Triggers
-    const [trigRaw] = await this.pool!.query(`
+    const [trigRaw] = await this.query(`
       SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT
       FROM information_schema.TRIGGERS
       WHERE TRIGGER_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?
       ORDER BY TRIGGER_NAME
     `, [db, name]);
-    const triggers: TriggerInfo[] = (trigRaw as mysql.RowDataPacket[]).map(row => ({
+    const triggers: TriggerInfo[] = trigRaw.map(row => ({
       name: row.TRIGGER_NAME,
       timing: row.ACTION_TIMING,
       events: row.EVENT_MANIPULATION,
@@ -470,7 +503,7 @@ export class MysqlDriver implements DatabaseDriver {
   async getTableStatistics(name: string, schema?: string): Promise<TableStatistic[]> {
     const db = schema || this.config?.database;
 
-    const [rows] = await this.pool!.query(`
+    const [rows] = await this.query(`
       SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH,
              DATA_LENGTH + INDEX_LENGTH AS total_size,
              DATA_FREE, AVG_ROW_LENGTH, AUTO_INCREMENT,
@@ -478,7 +511,7 @@ export class MysqlDriver implements DatabaseDriver {
       FROM information_schema.TABLES
       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
     `, [db, name]);
-    const row = (rows as mysql.RowDataPacket[])[0];
+    const row = rows[0];
 
     const toNumber = (value: unknown): number | null => {
       if (value === null || value === undefined) return null;
@@ -514,27 +547,27 @@ export class MysqlDriver implements DatabaseDriver {
     }
     const items: CompletionItem[] = [];
 
-    const [tablesRaw] = await this.pool!.query(`
+    const [tablesRaw] = await this.query(`
       SELECT TABLE_NAME, TABLE_TYPE
       FROM information_schema.TABLES
       WHERE TABLE_SCHEMA = ?
       ORDER BY TABLE_NAME
     `, [db]);
-    for (const r of tablesRaw as mysql.RowDataPacket[]) {
+    for (const r of tablesRaw) {
       items.push({
         label: r.TABLE_NAME,
         kind: r.TABLE_TYPE === 'VIEW' ? 'view' : 'table',
       });
     }
 
-    const [colsRaw] = await this.pool!.query(`
+    const [colsRaw] = await this.query(`
       SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
       FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = ?
       ORDER BY TABLE_NAME, ORDINAL_POSITION
     `, [db]);
 
-    for (const r of colsRaw as mysql.RowDataPacket[]) {
+    for (const r of colsRaw) {
       items.push({
         label: r.COLUMN_NAME,
         kind: 'column',
