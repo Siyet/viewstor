@@ -566,9 +566,10 @@ describe('buildResultHtml — inline JS syntax', () => {
 describe('Result controls', () => {
   it('only applies JSON saves to the row that opened the editor', () => {
     const col = { name: 'payload', dataType: 'jsonb' };
-    const pageRows = [{ id: 501, payload: {} }];
+    const pageRows: Record<string, unknown>[] = [{ id: 501, payload: {} }];
     const html = buildResultHtml(makeResult([col], pageRows), { connectionId: 'pg', tableName: 'items' });
     const script = [
+      html.slice(html.indexOf('  function hasLoadedKey('), html.indexOf('  function canDeleteSelection(')),
       html.slice(html.indexOf('  // --- JSON: open in native'), html.indexOf('  // --- Export Popup')),
       html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
     ].join('\n');
@@ -577,7 +578,8 @@ describe('Result controls', () => {
     const window = { addEventListener: vi.fn() };
     const cell = {};
     const open = vm.runInNewContext(script + '\nopenJsonInTab', {
-      window, pageRows, originalRows: pageRows, pendingSave: undefined, columns: [col], crypto: webcrypto, finishEdit,
+      window, pageRows, originalRows: pageRows, pkColumns: ['id'], pendingNewRows: new Map(),
+      pendingSave: undefined, columns: [col], crypto: webcrypto, finishEdit,
       document: { querySelector: () => cell }, vscode: { postMessage },
     });
     const receive = window.addEventListener.mock.calls[0][1];
@@ -591,6 +593,10 @@ describe('Result controls', () => {
     receive({ data: save });
     expect(finishEdit).toHaveBeenCalledTimes(1);
     expect(postMessage).toHaveBeenLastCalledWith({ type: 'staleJsonEdit' });
+
+    pageRows[0] = { payload: {} };
+    open('{}', 0, col);
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'editJsonInTab', json: '{}' });
   });
 
   it('keeps unsaved rows for retry and reloads only after a successful write', () => {
@@ -610,7 +616,7 @@ describe('Result controls', () => {
       columns, window, pageRows: rows, originalRows, pkColumns: ['id'],
       pendingEdits: new Map([['0', { rowIdx: 0, pkValues: { id: 1 }, changes: { id: 2 } }]]),
       pendingNewRows: new Map([['1', { values: rows[1] }], ['2', { values: rows[2] }]]),
-      document: { getElementById: () => saveButton }, vscode: { postMessage }, crypto: webcrypto,
+      document: { getElementById: () => saveButton, querySelectorAll: () => [] }, vscode: { postMessage }, crypto: webcrypto,
       pendingSave: undefined, selectionRevision: 0, undoStack: [], reloadDisplayedRows,
       setSaving: vi.fn(), validateNewRows: () => [], highlightInvalidCells: vi.fn(),
       updateSaveButtons: vi.fn(), renderPage: vi.fn(),
@@ -645,9 +651,10 @@ describe('Result controls', () => {
     const script = html.slice(html.indexOf('  // --- Add / Delete Rows ---'), html.indexOf('  // --- JSON:'));
     const postMessage = vi.fn();
     const selectedCells = new Set(['0:0', '0:1']);
+    const pkColumns = ['id', 'part'];
     const button = { classList: { toggle: vi.fn() }, addEventListener: vi.fn() };
     const send = vm.runInNewContext(script + '\nsendDeleteRows', {
-      columns, selectedCells, pkColumns: ['id', 'part'], IS_READONLY: false, IS_TABLE_MODE: true,
+      columns, selectedCells, pkColumns, IS_READONLY: false, IS_TABLE_MODE: true,
       vscode: { postMessage }, document: { getElementById: () => button },
       originalRows: [{ id: 0, part: 'a' }, { id: 1 }, { id: 8, part: 'b' }],
       pageRows: [{ id: 2, part: 'b' }, { id: 1 }, { id: 3, part: 'b' }],
@@ -659,6 +666,9 @@ describe('Result controls', () => {
     send();
     selectedCells.delete('1:0');
     selectedCells.add('2:0');
+    send();
+    selectedCells.delete('2:0');
+    pkColumns[1] = 'constructor';
     send();
     expect(postMessage).toHaveBeenCalledTimes(1);
   });

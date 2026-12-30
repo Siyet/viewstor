@@ -294,7 +294,7 @@ export class ResultPanelManager {
           void vscode.window.showWarningMessage(vscode.l10n.t('The result row changed. Your JSON edits were not applied to the grid.'));
           break;
         case 'editJsonInTab':
-          if (isKafka) {
+          if (isKafka || !msg.rowId) {
             void vscode.workspace.openTextDocument({ language: 'json', content: msg.json })
               .then(document => vscode.window.showTextDocument(document, { preview: true }));
           } else if (tfm) {
@@ -1602,7 +1602,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   function hasLoadedKey(row) {
-    return pkColumns.length > 0 && pkColumns.every(pk => originalRows[row]?.[pk] != null);
+    const source = originalRows[row];
+    return !!source && pkColumns.length > 0 && pkColumns.every(pk => Object.hasOwn(source, pk) && source[pk] != null);
   }
 
   function canDeleteSelection() {
@@ -1620,6 +1621,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   // The same index can point to another row by the time the editor saves.
   const jsonRowIds = new WeakMap();
   function openJsonInTab(jsonStr, rowIdx, col) {
+    if (pkColumns.length && !pendingNewRows.has(String(rowIdx)) && !hasLoadedKey(rowIdx)) {
+      vscode.postMessage({ type: 'editJsonInTab', json: jsonStr });
+      return;
+    }
     const row = pageRows[rowIdx];
     if (!jsonRowIds.has(row)) jsonRowIds.set(row, crypto.randomUUID());
     vscode.postMessage({ type: 'editJsonInTab', json: jsonStr, rowIdx, rowId: jsonRowIds.get(row), colName: col.name, colDataType: col.dataType });
