@@ -571,7 +571,7 @@ describe('Result controls', () => {
     const input = { value: 'ali', addEventListener: vi.fn() };
     const count = { textContent: '' };
     const cells = pageRows.map((_, row) => ({
-      dataset: { row, col: 0 }, classList: { add: vi.fn(), remove: vi.fn() }, scrollIntoView: vi.fn(),
+      dataset: { row, col: 0 }, classList: { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() }, scrollIntoView: vi.fn(),
     }));
     const script = [
       html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function cancelEdit(')),
@@ -603,6 +603,40 @@ describe('Result controls', () => {
     expect(count.textContent).toBe('1 / 2');
     enter();
     expect(count.textContent).toBe('2 / 2');
+  });
+
+  it('restores a reverted draft on Undo and distinguishes SQL NULL from the text "null"', () => {
+    const columns = [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }];
+    const pageRows = [{ id: 7, name: null }];
+    const html = buildResultHtml(makeResult(columns, pageRows));
+    const script = [
+      html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function updateSaveButtons()')),
+      html.slice(html.indexOf('  function cellKey('), html.indexOf('  function handleCellClick(')),
+      html.slice(html.indexOf('  function hasLoadedKey('), html.indexOf('  function canDeleteSelection()')),
+    ].join('\n');
+    const pendingEdits = new Map();
+    const cell = { classList: { remove: vi.fn(), add: vi.fn(), toggle: vi.fn() } };
+    const { finishEdit, performPaste, performUndo } = vm.runInNewContext(
+      script + '\n({ finishEdit, performPaste, performUndo })', {
+        columns, pageRows, originalRows: structuredClone(pageRows), pendingEdits, pkColumns: ['id'],
+        pendingNewRows: new Map(), undoStack: [], jsonTypes: new Set(), selectedCells: new Set(['0:1']),
+        searchTerm: '', updateSaveButtons: vi.fn(), renderPage: vi.fn(), formatCell: String,
+      });
+    finishEdit(cell, columns[1], 0, 'draft');
+    performPaste('NULL');
+    expect(pendingEdits.size).toBe(0);
+    performUndo();
+    expect(pageRows[0].name).toBe('draft');
+    expect(pendingEdits.get('0')).toEqual({
+      rowIdx: 0, changes: { name: 'draft' }, columnTypes: { name: 'text' }, pkValues: { id: 7 }, pkTypes: { id: 'integer' },
+    });
+    performUndo();
+    expect(pendingEdits.size).toBe(0);
+    finishEdit(cell, columns[1], 0, 'null');
+    expect(pendingEdits.get('0').changes.name).toBe('null');
+    performUndo();
+    expect(pageRows[0].name).toBeNull();
+    expect(pendingEdits.size).toBe(0);
   });
 
   it('only applies JSON saves to the row that opened the editor', () => {
@@ -652,7 +686,7 @@ describe('Result controls', () => {
     const postMessage = vi.fn();
     const reloadDisplayedRows = vi.fn();
     const rows = [{ id: 2 }, { id: 3 }, { id: 4 }];
-    const originalRows = [{ id: 1 }, {}, {}];
+    const originalRows = [{ id: 1 }, { id: '__DEFAULT__' }, { id: '__DEFAULT__' }];
     vm.runInNewContext(script, {
       columns, window, pageRows: rows, originalRows, pkColumns: ['id'],
       pendingEdits: new Map([['0', { rowIdx: 0, pkValues: { id: 1 }, changes: { id: 2 } }]]),
@@ -678,6 +712,7 @@ describe('Result controls', () => {
     save();
     const retry = postMessage.mock.calls[2][0];
     expect(retry.inserts).toEqual([first.inserts[1]]);
+    expect(originalRows[1]).toEqual({ id: '__DEFAULT__' });
     expect(retry.edits[0].pkValues).toEqual({ id: 1 });
     expect(reloadDisplayedRows).not.toHaveBeenCalled();
     receive({ data: { type: 'saveResult', id: retry.id, result: { insertedRows: [] } } });
