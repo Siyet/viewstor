@@ -48,3 +48,16 @@ it('leaves no partial download after cancellation', async () => {
   await expect(installAdapter('redis', { signal: controller.signal })).rejects.toThrow();
   expect(fs.readdirSync(root)).toEqual([]);
 });
+
+it('stops a shared download when its last caller cancels', async () => {
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = installAdapter('redis', { signal: first.signal });
+  const b = installAdapter('redis', { signal: second.signal });
+  second.abort(new Error('second'));
+  first.abort(new Error('first'));
+  const [one, two] = await Promise.allSettled([a, b]);
+  expect(one).toEqual({ status: 'rejected', reason: first.signal.reason });
+  expect(two).toEqual({ status: 'rejected', reason: second.signal.reason });
+  expect(fs.readdirSync(root)).toEqual([]);
+});
