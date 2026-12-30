@@ -36,6 +36,28 @@ describe('MongoDB documents', () => {
     expect(info.columns).toContainEqual(expect.objectContaining({ name: 'amount', dataType: 'Decimal128' }));
   });
 
+  it('quotes collection names in validator definitions and replays the generated index command', async () => {
+    const name = 'orders."West" \\ team\u2028A\u2029B';
+    const collection = await client.db('inventory').createCollection(name, {
+      validator: { amount: { $gte: 0 } },
+    });
+    await collection.createIndex({ amount: 1 }, { name: 'by_amount', unique: true });
+    const ddl = await reader.getDDL(name);
+    const quoted = String.raw`"orders.\"West\" \\ team\u2028A\u2029B"`;
+    expect(ddl.split('\n')[0]).toBe(`// Collection: ${quoted}`);
+    expect(ddl).toContain(`db.createCollection(${quoted}, `);
+    expect(ddl).toContain('"$gte": 0');
+    const command = ddl.split('\n').find(line => line.includes('.createIndex('))!;
+    expect(command).toMatch(/^db\.getCollection\(/);
+
+    await collection.dropIndex('by_amount');
+    expect((await reader.execute(command)).error).toMatch(/read-only/i);
+    expect((await driver.execute(command)).error).toBeUndefined();
+    expect(await collection.indexes()).toContainEqual(expect.objectContaining({
+      key: { amount: 1 }, name: 'by_amount', unique: true,
+    }));
+  });
+
   it('does not mislabel promoted BSON numbers as Int32', async () => {
     await client.db('inventory').collection('metrics').insertOne({
       total: Long.fromString('4294967296'), ratio: new Double(3),

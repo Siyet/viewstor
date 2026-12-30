@@ -306,15 +306,15 @@ export class MongoDriver implements DatabaseDriver {
     const collection = this.db!.collection(name);
     const indexes = await collection.indexes();
 
-    const parts: string[] = [];
-    parts.push(`// Collection: ${name}`);
+    const quotedName = JSON.stringify(name).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const parts = [`// Collection: ${quotedName}`];
 
     // Validation rules
     const colInfo = (await this.db!.listCollections({ name }).toArray())[0] as Document | undefined;
     if (colInfo?.options?.validator) {
       parts.push('');
       parts.push('// Schema Validation');
-      parts.push(`db.createCollection("${name}", ${JSON.stringify({ validator: colInfo.options.validator }, null, 2)})`);
+      parts.push(`db.createCollection(${quotedName}, ${JSON.stringify({ validator: colInfo.options.validator }, null, 2)})`);
     }
 
     // Indexes
@@ -329,7 +329,7 @@ export class MongoDriver implements DatabaseDriver {
         if (idx.expireAfterSeconds !== undefined) opts.expireAfterSeconds = idx.expireAfterSeconds;
         if (idx.name) opts.name = idx.name;
         const optsStr = Object.keys(opts).length > 0 ? `, ${JSON.stringify(opts)}` : '';
-        parts.push(`db.${name}.createIndex(${JSON.stringify(idx.key)}${optsStr})`);
+        parts.push(`db.getCollection(${quotedName}).createIndex(${JSON.stringify(idx.key)}${optsStr})`);
       }
     }
 
@@ -526,8 +526,8 @@ export function parseMongoCommand(input: string): ParsedMongoCommand {
   const trimmed = input.trim().replace(/;$/, '').trim();
   if (!trimmed) throw new Error('Empty command');
 
-  // db.collection.operation(args) or db.collection.operation()
-  const match = trimmed.match(/^db\.([a-zA-Z0-9_$.-]+)\.([a-zA-Z]+)\s*\(([\s\S]*)\)$/);
+  // db.collection.operation(...) or db.getCollection("name").operation(...)
+  const match = trimmed.match(/^db\.(?:([a-zA-Z0-9_$.-]+)|getCollection\(\s*("(?:[^"\\]|\\.)+")\s*\))\.([a-zA-Z]+)\s*\(([\s\S]*)\)$/);
   if (!match) {
     // Shorthand: just a collection name -> find all
     if (/^[a-zA-Z0-9_$.-]+$/.test(trimmed)) {
@@ -539,16 +539,10 @@ export function parseMongoCommand(input: string): ParsedMongoCommand {
     );
   }
 
-  const collection = match[1];
-  const operation = match[2];
-  const argsStr = match[3].trim();
-
-  if (!argsStr) {
-    return { collection, operation, args: [] };
-  }
-
-  const args = parseArgs(argsStr);
-  return { collection, operation, args };
+  const [, plain, quoted, operation, rawArgs] = match;
+  const collection = plain ?? JSON.parse(quoted);
+  const args = rawArgs.trim();
+  return { collection, operation, args: args ? parseArgs(args) : [] };
 }
 
 function parseArgs(argsStr: string): unknown[] {

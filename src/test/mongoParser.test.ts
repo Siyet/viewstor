@@ -2,6 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { parseMongoCommand } from '../drivers/mongodb';
 
 describe('parseMongoCommand', () => {
+  it('keeps a quoted collection name separate from the operation and arguments', () => {
+    const result = parseMongoCommand(String.raw`db.getCollection("a.b \"x\"\\path).find(").find({id: 3});`);
+    expect(result).toEqual({ collection: 'a.b "x"\\path).find(', operation: 'find', args: [{ id: 3 }] });
+  });
+
+  it.each(['', '""', 'null', '"a", "b"', '"unfinished'])('rejects invalid getCollection arguments: %s', arg => {
+    expect(() => parseMongoCommand(`db.getCollection(${arg}).find()`)).toThrow();
+  });
+
   it('parses db.collection.find()', () => {
     const result = parseMongoCommand('db.users.find()');
     expect(result).toEqual({ collection: 'users', operation: 'find', args: [] });
