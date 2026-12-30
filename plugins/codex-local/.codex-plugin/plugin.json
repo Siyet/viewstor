@@ -1,6 +1,6 @@
 {
   "name": "viewstor",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Non-promoted Codex packaging and host smoke for Viewstor.",
   "author": {
     "name": "Siyet"
