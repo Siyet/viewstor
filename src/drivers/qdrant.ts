@@ -421,7 +421,7 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
 
 function parseOptions(str: string, filter: boolean): Record<string, string> {
   const result: Record<string, string> = Object.create(null);
-  const re = /(payload(?:\.[\w-]+)+|\w+)\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
+  const re = /(payload(?:\.[\w-]+)+|\w+)\s*=\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
   while (re.lastIndex < str.length) {
     const m = re.exec(str);
     if (!m || (!filter && m[1].includes('.')) || Object.hasOwn(result, m[1])) throw new Error('Invalid or duplicate command option');
