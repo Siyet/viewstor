@@ -3,6 +3,7 @@
  * contains required DOM elements and doesn't produce broken JS.
  */
 import { describe, it, expect, vi } from 'vitest';
+import { webcrypto } from 'node:crypto';
 import vm from 'vm';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -563,6 +564,35 @@ describe('buildResultHtml — inline JS syntax', () => {
 });
 
 describe('Result controls', () => {
+  it('only applies JSON saves to the row that opened the editor', () => {
+    const col = { name: 'payload', dataType: 'jsonb' };
+    const pageRows = [{ id: 501, payload: {} }];
+    const html = buildResultHtml(makeResult([col], pageRows), { connectionId: 'pg', tableName: 'items' });
+    const script = [
+      html.slice(html.indexOf('  // --- JSON: open in native'), html.indexOf('  // --- Export Popup')),
+      html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
+    ].join('\n');
+    const postMessage = vi.fn();
+    const finishEdit = vi.fn();
+    const window = { addEventListener: vi.fn() };
+    const cell = {};
+    const open = vm.runInNewContext(script + '\nopenJsonInTab', {
+      window, pageRows, columns: [col], crypto: webcrypto, finishEdit,
+      document: { querySelector: () => cell }, vscode: { postMessage },
+    });
+    const receive = window.addEventListener.mock.calls[0][1];
+    open('{}', 0, col);
+    const save = { ...postMessage.mock.calls[0][0], type: 'applyJsonEdit', newValue: { note: 'edited' } };
+    receive({ data: save });
+    expect(finishEdit).toHaveBeenCalledWith(cell, col, 0, save.newValue);
+
+    pageRows[0] = { id: 601, payload: {} };
+    open('{}', 0, col);
+    receive({ data: save });
+    expect(finishEdit).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'staleJsonEdit' });
+  });
+
   it('cannot delete or undo against a replacement row at the same position', () => {
     const columns = [{ name: 'id', dataType: 'integer' }, { name: 'name', dataType: 'text' }];
     const html = buildResultHtml(makeResult(columns, []), { connectionId: 'pg', tableName: 'items' });

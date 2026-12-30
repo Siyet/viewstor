@@ -1,4 +1,5 @@
 {
+  "The result row changed. Your JSON edits were not applied to the grid.": "تغيّر صف النتيجة. لم تُطبّق تعديلات JSON على الجدول.",
   "Port must be an integer from 1 to 65535.": "يجب أن يكون المنفذ عددًا صحيحًا من 1 إلى 65535.",
   "Connection refused. Check the host and port.": "رُفض الاتصال. تحقق من المضيف والمنفذ.",
   "Host not found. Check the host name.": "تعذر العثور على المضيف. تحقق من اسمه.",

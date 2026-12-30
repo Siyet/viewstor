@@ -282,6 +282,9 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor._saveAll',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
           break;
+        case 'staleJsonEdit':
+          void vscode.window.showWarningMessage(vscode.l10n.t('The result row changed. Your JSON edits were not applied to the grid.'));
+          break;
         case 'editJsonInTab':
           if (isKafka) {
             void vscode.workspace.openTextDocument({ language: 'json', content: msg.json })
@@ -290,6 +293,7 @@ export class ResultPanelManager {
             tfm.openJsonEditor(msg.json, {
               panelKey,
               rowIdx: msg.rowIdx,
+              rowId: msg.rowId,
               colName: msg.colName,
               colDataType: msg.colDataType,
             });
@@ -1566,8 +1570,12 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   document.getElementById('deleteRowBtn').addEventListener('click', sendDeleteRows);
 
   // --- JSON: open in native VS Code tab ---
+  // The same index can point to another row by the time the editor saves.
+  const jsonRowIds = new WeakMap();
   function openJsonInTab(jsonStr, rowIdx, col) {
-    vscode.postMessage({ type: 'editJsonInTab', json: jsonStr, rowIdx: rowIdx, colName: col.name, colDataType: col.dataType });
+    const row = pageRows[rowIdx];
+    if (!jsonRowIds.has(row)) jsonRowIds.set(row, crypto.randomUUID());
+    vscode.postMessage({ type: 'editJsonInTab', json: jsonStr, rowIdx, rowId: jsonRowIds.get(row), colName: col.name, colDataType: col.dataType });
   }
 
   // --- Export Popup ---
@@ -1753,6 +1761,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     if (msg.type === 'rerunQuery') reloadDisplayedRows();
     if (msg.type === 'applyJsonEdit') {
+      if (!msg.rowId || jsonRowIds.get(pageRows[msg.rowIdx]) !== msg.rowId) {
+        vscode.postMessage({ type: 'staleJsonEdit' });
+        return;
+      }
       var colIdx = columns.findIndex(function(c) { return c.name === msg.colName; });
       if (colIdx >= 0) {
         var col = columns[colIdx];
