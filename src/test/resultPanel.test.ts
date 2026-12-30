@@ -564,6 +564,43 @@ describe('buildResultHtml — inline JS syntax', () => {
 });
 
 describe('Result controls', () => {
+  it('updates search hits and Enter navigation after a cell edit', () => {
+    const columns = [{ name: 'name', dataType: 'text' }];
+    const pageRows = [{ name: 'Alice' }, { name: 'Bob' }];
+    const html = buildResultHtml(makeResult(columns, pageRows));
+    const input = { value: 'ali', addEventListener: vi.fn() };
+    const count = { textContent: '' };
+    const cells = pageRows.map((_, row) => ({
+      dataset: { row, col: 0 }, classList: { add: vi.fn(), remove: vi.fn() }, scrollIntoView: vi.fn(),
+    }));
+    const script = [
+      html.slice(html.indexOf('  function finishEdit('), html.indexOf('  function cancelEdit(')),
+      html.slice(html.indexOf('  // --- Search ---'), html.lastIndexOf('  renderHeader();')),
+    ].join('\n');
+    const edit = vm.runInNewContext(script + '\nfinishEdit', {
+      columns, pageRows, originalRows: structuredClone(pageRows), pendingEdits: new Map(),
+      pkColumns: ['name'], pendingNewRows: new Map(), undoStack: [], jsonTypes: new Set(),
+      updateSaveButtons: vi.fn(), formatCell: String,
+      document: { getElementById: (id: string) => id === 'searchInput' ? input : count, querySelectorAll: () => cells },
+    });
+    const onInput = input.addEventListener.mock.calls[0][1];
+    const enter = () => input.addEventListener.mock.calls[1][1]({ key: 'Enter', preventDefault: vi.fn() });
+    onInput();
+    enter();
+    expect(cells[0].scrollIntoView).toHaveBeenCalledOnce();
+    edit(cells[0], columns[0], 0, 'Ann');
+    expect(count.textContent).toBe('no match');
+    edit(cells[1], columns[0], 1, 'Alison');
+    expect(count.textContent).toBe('1 found');
+    enter();
+    expect(cells[1].scrollIntoView).toHaveBeenCalledOnce();
+    edit(cells[0], columns[0], 0, 'Alice');
+    expect(count.textContent).toBe('2 found');
+    enter();
+    expect(count.textContent).toBe('1 / 2');
+    expect(cells[0].scrollIntoView).toHaveBeenCalledTimes(2);
+  });
+
   it('only applies JSON saves to the row that opened the editor', () => {
     const col = { name: 'payload', dataType: 'jsonb' };
     const pageRows: Record<string, unknown>[] = [{ id: 501, payload: {} }];
@@ -688,7 +725,7 @@ describe('Result controls', () => {
     const state = {
       window: { addEventListener: vi.fn() }, vscode: { postMessage },
       document: { getElementById: (id: keyof typeof buttons) => buttons[id] ?? {} },
-      pendingSave: undefined, selectedCells: new Set(['0:0']), selectionRevision: 0, anchorCell: { row: 0, col: 0 },
+      searchTerm: '', pendingSave: undefined, selectedCells: new Set(['0:0']), selectionRevision: 0, anchorCell: { row: 0, col: 0 },
       undoStack: [{ type: 'edit', rowIdx: 0, colName: 'name', oldVal: 'first page' }],
       pendingEdits: new Map(), pendingNewRows: new Map(), pkColumns: ['id'],
       IS_TABLE_MODE: true, IS_MYSQL: false, IS_ESTIMATED_COUNT: false, IS_READONLY: false,
