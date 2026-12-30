@@ -20,6 +20,11 @@ function toStringArray(value: unknown): string[] {
   return [];
 }
 
+// PostgreSQL identifiers can contain dots but never NUL, even when quoted.
+function schemaKey(...parts: string[]): string {
+  return parts.join('\0');
+}
+
 export class PostgresDriver implements DatabaseDriver {
   private client: Client | undefined;
   private tunnel: TunnelInfo | undefined;
@@ -218,7 +223,7 @@ export class PostgresDriver implements DatabaseDriver {
     `);
     const columnIndexesMap = new Map<string, string[]>();
     for (const row of columnIndexesRes.rows) {
-      const key = `${row.schema}.${row.tbl}.${row.col}`;
+      const key = schemaKey(row.schema, row.tbl, row.col);
       if (!columnIndexesMap.has(key)) columnIndexesMap.set(key, []);
       columnIndexesMap.get(key)!.push(row.index_name);
     }
@@ -242,14 +247,14 @@ export class PostgresDriver implements DatabaseDriver {
     // Build columns map: schema.table -> SchemaObject[]
     const columnsMap = new Map<string, SchemaObject[]>();
     for (const row of columnsRes.rows) {
-      const key = `${row.table_schema}.${row.table_name}`;
+      const key = schemaKey(row.table_schema, row.table_name);
       if (!columnsMap.has(key)) columnsMap.set(key, []);
       const badges = [];
       if (row.is_pk) badges.push('PK');
       const vectorType = formatVectorType(row.udt_name, row.vector_dimension);
       const displayType = vectorType ?? (row.data_type === 'USER-DEFINED' ? row.udt_name : row.data_type);
       const detail = `${displayType}${badges.length ? ' (' + badges.join(', ') + ')' : ''}`;
-      const indexNames = columnIndexesMap.get(`${row.table_schema}.${row.table_name}.${row.column_name}`);
+      const indexNames = columnIndexesMap.get(schemaKey(row.table_schema, row.table_name, row.column_name));
       const notNullable = row.is_nullable === 'NO' && !row.is_pk;
       columnsMap.get(key)!.push({
         name: row.column_name,
@@ -265,7 +270,7 @@ export class PostgresDriver implements DatabaseDriver {
     // Build indexes map: schema.table -> SchemaObject[]
     const indexesMap = new Map<string, SchemaObject[]>();
     for (const row of indexesRes.rows) {
-      const key = `${row.schemaname}.${row.tablename}`;
+      const key = schemaKey(row.schemaname, row.tablename);
       if (!indexesMap.has(key)) indexesMap.set(key, []);
       indexesMap.get(key)!.push({
         name: row.indexname,
@@ -277,7 +282,7 @@ export class PostgresDriver implements DatabaseDriver {
     // Build triggers map: schema.table -> SchemaObject[]
     const triggersMap = new Map<string, SchemaObject[]>();
     for (const row of triggersRes.rows) {
-      const key = `${row.trigger_schema}.${row.event_object_table}`;
+      const key = schemaKey(row.trigger_schema, row.event_object_table);
       if (!triggersMap.has(key)) triggersMap.set(key, []);
       triggersMap.get(key)!.push({
         name: row.trigger_name,
@@ -294,7 +299,7 @@ export class PostgresDriver implements DatabaseDriver {
       if (!schemas.has(schemaName)) {
         schemas.set(schemaName, { name: schemaName, type: 'schema', children: [] });
       }
-      const tableKey = `${schemaName}.${row.tablename}`;
+      const tableKey = schemaKey(schemaName, row.tablename);
       const children: SchemaObject[] = [];
 
       const cols = columnsMap.get(tableKey);
@@ -330,7 +335,7 @@ export class PostgresDriver implements DatabaseDriver {
       if (!schemas.has(schemaName)) {
         schemas.set(schemaName, { name: schemaName, type: 'schema', children: [] });
       }
-      const viewKey = `${schemaName}.${row.viewname}`;
+      const viewKey = schemaKey(schemaName, row.viewname);
       const cols = columnsMap.get(viewKey) || [];
 
       schemas.get(schemaName)!.children!.push({
