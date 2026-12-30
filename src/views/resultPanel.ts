@@ -1286,47 +1286,61 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   function finishEdit(td, col, rowIdx, newVal) {
     td.classList.remove('editing');
     td.classList.remove('invalid-cell');
-    const oldVal = originalRows[rowIdx][col.name];
-    const prevVal = pageRows[rowIdx][col.name];
     if (jsonTypes.has(col.dataType) && typeof newVal === 'string') { try { newVal = JSON.parse(newVal); } catch {} }
-    const newStr = typeof newVal === 'object' && newVal !== null ? JSON.stringify(newVal) : String(newVal);
-    const prevStr = typeof prevVal === 'object' && prevVal !== null ? JSON.stringify(prevVal) : String(prevVal);
-    if (newStr !== prevStr) {
-      undoStack.push({ type: 'edit', rowIdx, colName: col.name, oldVal: prevVal });
-    }
-    pageRows[rowIdx][col.name] = newVal;
+    const { changed, modified } = applyCellValue(rowIdx, col, newVal);
     td.innerHTML = formatCell(newVal, col);
-    if (searchTerm && (newVal == null ? '' : newStr) !== (prevVal == null ? '' : prevStr)) highlightSearch();
-
-    // Track edits for new rows separately
-    if (pendingNewRows.has(rowIdx.toString())) {
-      var nr = pendingNewRows.get(rowIdx.toString());
-      nr.values[col.name] = newVal;
-      nr.editedCols.add(col.name);
-      td.classList.add('modified');
-      updateSaveButtons();
-      return;
-    }
-
-    const oldStr = typeof oldVal === 'object' && oldVal !== null ? JSON.stringify(oldVal) : String(oldVal);
-    if (newStr !== oldStr) {
-      const pkValues = {};
-      const pkTypes = {};
-      pkColumns.forEach(pk => {
-        pkValues[pk] = originalRows[rowIdx][pk];
-        var pkCol = columns.find(function(c) { return c.name === pk; });
-        if (pkCol) pkTypes[pk] = pkCol.dataType;
-      });
-      if (!pendingEdits.has(rowIdx.toString())) pendingEdits.set(rowIdx.toString(), { rowIdx, changes: {}, columnTypes: {}, pkValues, pkTypes });
-      pendingEdits.get(rowIdx.toString()).changes[col.name] = newVal;
-      pendingEdits.get(rowIdx.toString()).columnTypes[col.name] = col.dataType;
-      td.classList.add('modified');
-    } else {
-      const edit = pendingEdits.get(rowIdx.toString());
-      if (edit) { delete edit.changes[col.name]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(rowIdx.toString()); }
-      td.classList.remove('modified');
-    }
+    td.classList.toggle('modified', modified);
+    if (searchTerm && changed) highlightSearch();
     updateSaveButtons();
+  }
+
+  // Text inputs return strings even for numbers. Keep SQL NULL distinct from the text "null".
+  function editValue(value) {
+    if (value == null) return null;
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+
+  function applyCellValue(rowIdx, col, value, recordUndo = true) {
+    const key = String(rowIdx);
+    const prev = pageRows[rowIdx][col.name];
+    const text = editValue(value);
+    const changed = text !== editValue(prev);
+    if (recordUndo && changed) {
+      undoStack.push({ type: 'edit', rowIdx, colName: col.name, oldVal: prev });
+    }
+    pageRows[rowIdx][col.name] = value;
+
+    const original = originalRows[rowIdx];
+    const modified = text !== editValue(original[col.name]);
+    const newRow = pendingNewRows.get(key);
+    if (newRow) {
+      newRow.values[col.name] = value;
+      if (modified) newRow.editedCols.add(col.name);
+      else newRow.editedCols.delete(col.name);
+      return { changed, modified };
+    }
+
+    let edit = pendingEdits.get(key);
+    if (modified) {
+      if (!edit) {
+        const pkValues = Object.create(null);
+        const pkTypes = Object.create(null);
+        for (const pk of pkColumns) {
+          pkValues[pk] = original[pk];
+          const pkCol = columns.find(c => c.name === pk);
+          if (pkCol) pkTypes[pk] = pkCol.dataType;
+        }
+        edit = { rowIdx, changes: Object.create(null), columnTypes: Object.create(null), pkValues, pkTypes };
+        pendingEdits.set(key, edit);
+      }
+      edit.changes[col.name] = value;
+      edit.columnTypes[col.name] = col.dataType;
+    } else if (edit) {
+      delete edit.changes[col.name];
+      delete edit.columnTypes[col.name];
+      if (!Object.keys(edit.changes).length) pendingEdits.delete(key);
+    }
+    return { changed, modified };
   }
 
   function cancelEdit(td, col, rowIdx) {
@@ -1339,30 +1353,8 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     var action = undoStack.pop();
 
     if (action.type === 'edit') {
-      var ri = action.rowIdx;
-      var colName = action.colName;
-      pageRows[ri][colName] = action.oldVal;
-
-      // Update pendingEdits / pendingNewRows
-      if (pendingNewRows.has(ri.toString())) {
-        var nr = pendingNewRows.get(ri.toString());
-        nr.values[colName] = action.oldVal;
-        nr.editedCols.delete(colName);
-      } else {
-        var origVal = originalRows[ri][colName];
-        var origStr = typeof origVal === 'object' && origVal !== null ? JSON.stringify(origVal) : String(origVal);
-        var restoredStr = typeof action.oldVal === 'object' && action.oldVal !== null ? JSON.stringify(action.oldVal) : String(action.oldVal);
-        if (origStr === restoredStr) {
-          // Back to original — remove from pendingEdits
-          var edit = pendingEdits.get(ri.toString());
-          if (edit) { delete edit.changes[colName]; delete edit.columnTypes[colName]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(ri.toString()); }
-        } else {
-          // Still differs from original — update pendingEdits
-          if (pendingEdits.has(ri.toString())) {
-            pendingEdits.get(ri.toString()).changes[colName] = action.oldVal;
-          }
-        }
-      }
+      const col = columns.find(c => c.name === action.colName);
+      applyCellValue(action.rowIdx, col, action.oldVal, false);
       renderPage();
       updateSaveButtons();
     } else if (action.type === 'addRow') {
@@ -1398,39 +1390,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         var rawVal = grid[clipRow] && grid[clipRow][clipCol] != null ? grid[clipRow][clipCol] : '';
         var newVal = (rawVal === '' || rawVal.toUpperCase() === 'NULL') ? null : rawVal;
 
-        var col = columns[colIdx];
-        var prevVal = pageRows[rowIdx][col.name];
-        var prevStr = typeof prevVal === 'object' && prevVal !== null ? JSON.stringify(prevVal) : String(prevVal);
-        var newStr = newVal === null ? 'null' : String(newVal);
-        if (prevStr !== newStr) {
-          undoStack.push({ type: 'edit', rowIdx: rowIdx, colName: col.name, oldVal: prevVal });
-        }
-        pageRows[rowIdx][col.name] = newVal;
-
-        // Update tracking structures
-        if (pendingNewRows.has(rowIdx.toString())) {
-          var nr = pendingNewRows.get(rowIdx.toString());
-          nr.values[col.name] = newVal;
-          nr.editedCols.add(col.name);
-        } else {
-          var origVal = originalRows[rowIdx][col.name];
-          var origStr = typeof origVal === 'object' && origVal !== null ? JSON.stringify(origVal) : String(origVal);
-          if (newStr !== origStr) {
-            var pkValues = {};
-            var pkTypes = {};
-            pkColumns.forEach(function(pk) {
-              pkValues[pk] = originalRows[rowIdx][pk];
-              var pkCol = columns.find(function(c) { return c.name === pk; });
-              if (pkCol) pkTypes[pk] = pkCol.dataType;
-            });
-            if (!pendingEdits.has(rowIdx.toString())) pendingEdits.set(rowIdx.toString(), { rowIdx: rowIdx, changes: {}, columnTypes: {}, pkValues: pkValues, pkTypes: pkTypes });
-            pendingEdits.get(rowIdx.toString()).changes[col.name] = newVal;
-            pendingEdits.get(rowIdx.toString()).columnTypes[col.name] = col.dataType;
-          } else {
-            var edit = pendingEdits.get(rowIdx.toString());
-            if (edit) { delete edit.changes[col.name]; if (Object.keys(edit.changes).length === 0) pendingEdits.delete(rowIdx.toString()); }
-          }
-        }
+        applyCellValue(rowIdx, columns[colIdx], newVal);
       }
     }
     renderPage();
