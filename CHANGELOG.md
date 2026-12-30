@@ -4,6 +4,14 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.2] — 2026-12-30
+
+### Changed
+
+- **Smaller VSIX** — Viewstor now bundles the SQL Server, MongoDB, MySQL and Neo4j clients and leaves out redundant dependency files.
+- **SQL editor** — Result and Diff load two scripts in parallel when you first focus the query field. You can keep typing while they load or if either script fails.
+- **SQL Server** — the driver now uses typed metadata for columns, indexes, constraints and triggers. It omits trigger definitions when SQL Server does not expose them.
+
 ## [0.8.1] — 2026-12-30
 
 ### Fixed
