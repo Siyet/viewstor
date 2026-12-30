@@ -277,11 +277,19 @@ export class ResultPanelManager {
           vscode.commands.executeCommand('viewstor._saveEdits',
             ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.edits, ctx.databaseName, panelKey);
           break;
-        case 'saveAll':
-          if (!canEdit) break;
-          vscode.commands.executeCommand('viewstor._saveAll',
-            ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey);
-          break;
+        case 'saveAll': {
+          const finish = (result?: unknown) => {
+            if (this.messageDisposables.get(panelKey) !== disposable) return;
+            return panel.webview.postMessage({ type: 'saveResult', id: msg.id, result });
+          };
+          if (!canEdit) return finish();
+          return vscode.commands.executeCommand('viewstor._saveAll',
+            ctx.connectionId, ctx.tableName, ctx.schema, ctx.pkColumns, msg.inserts, msg.edits, ctx.databaseName, panelKey)
+            .then(finish, error => {
+              finish();
+              void vscode.window.showErrorMessage(String(error));
+            });
+        }
         case 'staleJsonEdit':
           void vscode.window.showWarningMessage(vscode.l10n.t('The result row changed. Your JSON edits were not applied to the grid.'));
           break;
@@ -610,6 +618,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   const selectedCells = new Set();
   let selectionRevision = 0;
+  let pendingSave;
   let anchorCell = null;
 
   // --- Lightweight JSON syntax highlighting ---
@@ -809,16 +818,19 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     const classes = columns.map(c => dataTypeClass(c.dataType));
     body.innerHTML = pageRows.map((row, ri) => {
       const globalRi = offset + ri;
-      const isNewRow = pendingNewRows.has(ri.toString());
+      const newRow = pendingNewRows.get(ri.toString());
+      const isNewRow = !!newRow;
+      const changes = pendingEdits.get(ri.toString())?.changes;
+      const editable = !IS_READONLY && (isNewRow || hasLoadedKey(ri));
       const isOutOfQuery = !isNewRow && _outOfQueryPkSet.size > 0 && pkColumns.length > 0 &&
         _outOfQueryPkSet.has(pkColumns.map(function(pk) { return String(row[pk]); }).join('\\0'));
       const rowNum = '<td class="row-num" data-rownum="' + ri + '">' + (isNewRow ? '+' : (globalRi + 1)) + '</td>';
       const cells = columns.map((c, ci) => {
-        const key = ri + ':' + c.name;
-        const modClass = pendingEdits.has(key) ? ' modified' : '';
+        const modified = newRow ? newRow.editedCols.has(c.name) : changes && Object.hasOwn(changes, c.name);
+        const modClass = modified ? ' modified' : '';
         const isComplex = row[c.name] !== null && row[c.name] !== undefined && row[c.name] !== '__DEFAULT__' && (jsonTypes.has(c.dataType) || isComplexValue(row[c.name], c));
         const jsonClass = isComplex ? ' json-cell' : '';
-        const editClass = !IS_READONLY && !isComplex && (pkColumns.length > 0 || isNewRow) ? ' editable' : '';
+        const editClass = editable && !isComplex ? ' editable' : '';
         const tc = classes[ci];
         return '<td data-row="' + ri + '" data-col="' + ci + '" data-type-class="' + tc + '" class="' + modClass + jsonClass + editClass + '">' + formatCell(row[c.name], c) + '</td>';
       }).join('');
@@ -850,7 +862,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
   function selectionChanged() {
     selectionRevision++;
-    const disabled = selectedCells.size === 0;
+    const disabled = !canDeleteSelection();
     document.getElementById('deleteRowBtn').disabled = disabled;
     document.getElementById('footerDeleteRowBtn').disabled = disabled;
   }
@@ -870,9 +882,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
         }
         // Allow editing: existing rows need PK, new rows always editable
         if (IS_READONLY) return;
-        if (pkColumns.length > 0 || pendingNewRows.has(ri.toString())) {
+        if (hasLoadedKey(ri) || pendingNewRows.has(ri.toString())) {
           startEdit(td, ci, ri);
-        } else {
+        } else if (!pkColumns.length) {
           console.warn('[viewstor] Editing blocked: table has no primary key columns. pkColumns=', pkColumns, 'readonly=', IS_READONLY);
         }
       });
@@ -1020,7 +1032,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     e.preventDefault();
     if (selectedCells.size === 0) return;
     const items = window.ViewstorDataGrid.buildCopyMenuItems(copySelection);
-    if (!IS_READONLY && IS_TABLE_MODE && pkColumns.length > 0) {
+    if (canDeleteSelection()) {
       items.push({ separator: true });
       items.push({ label: 'Delete Row(s)', destructive: true, onClick: sendDeleteRows });
     }
@@ -1063,7 +1075,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   document.getElementById('discardNavigation').addEventListener('click', () => unsaved.close('discard'));
 
   document.addEventListener('keydown', (e) => {
-    if (unsaved.open) return;
+    if (unsaved.open || pendingSave) return;
     if (e.key === 'Escape') { closeExportPopup(); closeContextMenu(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF') {
       e.preventDefault();
@@ -1374,7 +1386,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
 
     for (var ri = 0; ri < rowIdxs.length; ri++) {
       var rowIdx = rowIdxs[ri];
-      if (pkColumns.length === 0 && !pendingNewRows.has(rowIdx.toString())) continue;
+      if (!hasLoadedKey(rowIdx) && !pendingNewRows.has(rowIdx.toString())) continue;
       for (var ci = 0; ci < colIdxs.length; ci++) {
         var colIdx = colIdxs[ci];
         if (!selectedCells.has(cellKey(rowIdx, colIdx))) continue;
@@ -1468,7 +1480,15 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     return false;
   }
 
+  function setSaving(active) {
+    document.getElementById('cancelQuery').classList.toggle('hidden', active);
+    document.querySelectorAll('.toolbar, .footer, .query-bar, .container table').forEach(el => { el.inert = active; });
+    if (active) showLoading();
+    else hideLoading();
+  }
+
   document.getElementById('saveBtn').addEventListener('click', () => {
+    if (pendingSave) return;
     // Validate new rows first
     var validationErrors = validateNewRows();
     if (validationErrors.length > 0) {
@@ -1495,30 +1515,44 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       });
     }
     var editsList = pendingEdits.size > 0 ? [...pendingEdits.values()] : [];
-    vscode.postMessage({ type: 'saveAll', inserts: newRowInserts, edits: editsList });
-    pendingNewRows.clear();
-    pendingEdits.clear();
-    undoStack.length = 0;
-    for (let i = 0; i < pageRows.length; i++) originalRows[i] = JSON.parse(JSON.stringify(pageRows[i]));
-    document.querySelectorAll('td.modified').forEach(td => td.classList.remove('modified'));
-    renderPage();
-    updateSaveButtons();
+    pendingSave = crypto.randomUUID();
+    selectionRevision++;
+    setSaving(true);
+    vscode.postMessage({ type: 'saveAll', id: pendingSave, inserts: newRowInserts, edits: editsList });
   });
 
-  document.getElementById('discardBtn').addEventListener('click', () => {
-    // Remove new rows from pageRows
-    var newRowIndices = [];
-    pendingNewRows.forEach(function(nr, key) { newRowIndices.push(parseInt(key)); });
-    newRowIndices.sort(function(a, b) { return b - a; }); // reverse order for safe splice
-    newRowIndices.forEach(function(idx) { pageRows.splice(idx, 1); originalRows.splice(idx, 1); });
+  document.getElementById('discardBtn').addEventListener('click', () => resetEdits());
+
+  // A preview doesn't change database keys. Keep only the drafts that still need saving.
+  function resetEdits(result) {
+    const saved = result?.savedIndexes && new Set(result.savedIndexes);
+    const inserts = [...pendingNewRows.values()];
+    pageRows.length -= inserts.length;
+    originalRows.length = pageRows.length;
     pendingNewRows.clear();
-    pendingEdits.clear();
+    inserts.forEach((entry, i) => {
+      if (!saved || saved.has(i)) return;
+      pendingNewRows.set(String(pageRows.length), entry);
+      pageRows.push(entry.values);
+      originalRows.push({});
+    });
+    for (const [i, edit] of [...pendingEdits.values()].entries()) {
+      if (saved && !saved.has(inserts.length + i)) continue;
+      const row = edit.rowIdx;
+      if (result) {
+        // A successful key change can make the old key refer to a different row.
+        // Wait for a reload before allowing another write against this row.
+        originalRows[row] = pkColumns.some(pk => Object.hasOwn(edit.changes, pk))
+          ? null : JSON.parse(JSON.stringify(pageRows[row]));
+      } else {
+        pageRows[row] = JSON.parse(JSON.stringify(originalRows[row]));
+      }
+      pendingEdits.delete(String(edit.rowIdx));
+    }
     undoStack.length = 0;
-    document.querySelectorAll('td.invalid-cell').forEach(function(td) { td.classList.remove('invalid-cell'); });
-    for (let i = 0; i < pageRows.length; i++) pageRows[i] = JSON.parse(JSON.stringify(originalRows[i]));
     renderPage();
     updateSaveButtons();
-  });
+  }
 
   // --- Add / Delete Rows ---
   function updateRowActions() {
@@ -1550,9 +1584,9 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   });
 
   function sendDeleteRows() {
+    if (!canDeleteSelection()) return;
     var rowSet = new Set();
     selectedCells.forEach(function(key) { rowSet.add(parseInt(key.split(':')[0])); });
-    if (rowSet.size === 0) return;
     var rowsToDelete = [];
     var pTypes = {};
     pkColumns.forEach(function(pk) {
@@ -1561,10 +1595,23 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     });
     rowSet.forEach(function(ri) {
       var pkVals = {};
-      pkColumns.forEach(function(pk) { pkVals[pk] = pageRows[ri][pk]; });
+      pkColumns.forEach(function(pk) { pkVals[pk] = originalRows[ri][pk]; });
       rowsToDelete.push(pkVals);
     });
     vscode.postMessage({ type: 'deleteRows', rows: rowsToDelete, pkTypes: pTypes });
+  }
+
+  function hasLoadedKey(row) {
+    return pkColumns.length > 0 && pkColumns.every(pk => originalRows[row]?.[pk] != null);
+  }
+
+  function canDeleteSelection() {
+    if (!selectedCells.size || IS_READONLY || !IS_TABLE_MODE) return false;
+    for (const key of selectedCells) {
+      const row = key.slice(0, key.indexOf(':'));
+      if (pendingNewRows.has(row) || !hasLoadedKey(row)) return false;
+    }
+    return true;
   }
 
   document.getElementById('deleteRowBtn').addEventListener('click', sendDeleteRows);
@@ -1735,6 +1782,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
   }
 
   document.getElementById('cancelQuery').addEventListener('click', () => {
+    if (pendingSave) return;
     vscode.postMessage({ type: 'cancelQuery' });
     hideLoading();
   });
@@ -1759,9 +1807,19 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       // Store inserted rows — will be checked after rerun to highlight out-of-query rows
       _lastInsertedRows = msg.rows;
     }
+    if (msg.type === 'saveResult' && pendingSave && msg.id === pendingSave) {
+      pendingSave = undefined;
+      setSaving(false);
+      if (msg.result === 'preview') resetEdits();
+      else if (msg.result?.insertedRows) {
+        resetEdits(msg.result);
+        _lastInsertedRows = msg.result.insertedRows;
+        reloadDisplayedRows();
+      } else if (msg.result?.savedIndexes?.length) resetEdits(msg.result);
+    }
     if (msg.type === 'rerunQuery') reloadDisplayedRows();
     if (msg.type === 'applyJsonEdit') {
-      if (!msg.rowId || jsonRowIds.get(pageRows[msg.rowIdx]) !== msg.rowId) {
+      if (pendingSave || !originalRows[msg.rowIdx] || !msg.rowId || jsonRowIds.get(pageRows[msg.rowIdx]) !== msg.rowId) {
         vscode.postMessage({ type: 'staleJsonEdit' });
         return;
       }
@@ -1773,6 +1831,10 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
       }
     }
     if (msg.type === 'updateData') {
+      if (pendingSave) {
+        pendingSave = undefined;
+        setSaving(false);
+      }
       displayedQuery = msg.customQuery;
       sortColumns = displayedQuery ? parseOrderByFromQuery(displayedQuery) : msg.orderBy || [];
       if (IS_MYSQL) {

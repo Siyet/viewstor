@@ -34,6 +34,7 @@ vi.mock('vscode', () => ({
     showTextDocument: vi.fn(),
     showQuickPick: async () => ({ value: 'editor' }),
     showWarningMessage: vi.fn(),
+    showErrorMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     withProgress: (_options: unknown, run: () => unknown) => run(),
     createWebviewPanel: (_type: string, title: string) => ({
@@ -182,7 +183,7 @@ describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
       const context = { subscriptions: [], extensionPath: '', workspaceState: { get: vi.fn() } } as unknown as vscode.ExtensionContext;
       const results = new ResultPanelManager(context);
       const ctx = { connectionManager, resultPanelManager: results } as unknown as CommandContext;
-      setOutputChannel({ info: vi.fn() } as unknown as vscode.LogOutputChannel);
+      setOutputChannel({ info: vi.fn(), error: vi.fn() } as unknown as vscode.LogOutputChannel);
       registerSchemaCommands(context, ctx);
       registerTableCommands(context, ctx);
       const tree = new ConnectionTreeProvider(ctx.connectionManager);
@@ -229,11 +230,13 @@ describeIf(isDockerAvailable)('PostgreSQL table commands', () => {
       const saved = { rows: [], columns: [], rowCount: 1, executionTimeMs: 0 };
       const savePrimary = vi.spyOn(primary, 'execute').mockResolvedValue(saved);
       const saveSecondary = vi.spyOn(secondary, 'execute').mockResolvedValue(saved);
-      receive({ type: 'saveAll', inserts: [], edits: [{ pkValues: { id: 1 }, changes: { title: 'updated' } }] });
-      await vi.mocked(vscode.commands.executeCommand).mock.results.at(-1)!.value;
+      await receive({ type: 'saveAll', id: 'save', inserts: [], edits: [{ pkValues: { id: 1 }, changes: { title: 'updated' } }] });
       expect(saveSecondary).toHaveBeenCalledWith(expect.stringContaining('UPDATE'));
       expect(savePrimary).not.toHaveBeenCalled();
-      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'rerunQuery' });
+      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'saveResult', id: 'save', result: { insertedRows: [] } });
+      saveSecondary.mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, error: 'duplicate' });
+      await receive({ type: 'saveAll', id: 'batch', inserts: [{ values: { id: 1 }, columnTypes: {} }, { values: { id: 2 }, columnTypes: {} }], edits: [] });
+      expect(first.webview.postMessage).toHaveBeenLastCalledWith({ type: 'saveResult', id: 'batch', result: { savedIndexes: [0] } });
       expect(other.webview.postMessage).not.toHaveBeenCalled();
       expect(sibling.webview.postMessage).not.toHaveBeenCalled();
     } finally {

@@ -577,7 +577,7 @@ describe('Result controls', () => {
     const window = { addEventListener: vi.fn() };
     const cell = {};
     const open = vm.runInNewContext(script + '\nopenJsonInTab', {
-      window, pageRows, columns: [col], crypto: webcrypto, finishEdit,
+      window, pageRows, originalRows: pageRows, pendingSave: undefined, columns: [col], crypto: webcrypto, finishEdit,
       document: { querySelector: () => cell }, vscode: { postMessage },
     });
     const receive = window.addEventListener.mock.calls[0][1];
@@ -591,6 +591,76 @@ describe('Result controls', () => {
     receive({ data: save });
     expect(finishEdit).toHaveBeenCalledTimes(1);
     expect(postMessage).toHaveBeenLastCalledWith({ type: 'staleJsonEdit' });
+  });
+
+  it('keeps unsaved rows for retry and reloads only after a successful write', () => {
+    const columns = [{ name: 'id', dataType: 'integer' }];
+    const html = buildResultHtml(makeResult(columns, []), { connectionId: 'pg', tableName: 'items' });
+    const script = [
+      html.slice(html.indexOf('  document.getElementById(\'saveBtn\').addEventListener'), html.indexOf('  // --- Add / Delete Rows ---')),
+      html.slice(html.indexOf('  window.addEventListener(\'message\''), html.indexOf('  // --- Search ---')),
+    ].join('\n');
+    const saveButton = { addEventListener: vi.fn() };
+    const window = { addEventListener: vi.fn() };
+    const postMessage = vi.fn();
+    const reloadDisplayedRows = vi.fn();
+    const rows = [{ id: 2 }, { id: 3 }, { id: 4 }];
+    const originalRows = [{ id: 1 }, {}, {}];
+    vm.runInNewContext(script, {
+      columns, window, pageRows: rows, originalRows, pkColumns: ['id'],
+      pendingEdits: new Map([['0', { rowIdx: 0, pkValues: { id: 1 }, changes: { id: 2 } }]]),
+      pendingNewRows: new Map([['1', { values: rows[1] }], ['2', { values: rows[2] }]]),
+      document: { getElementById: () => saveButton }, vscode: { postMessage }, crypto: webcrypto,
+      pendingSave: undefined, selectionRevision: 0, undoStack: [], reloadDisplayedRows,
+      setSaving: vi.fn(), validateNewRows: () => [], highlightInvalidCells: vi.fn(),
+      updateSaveButtons: vi.fn(), renderPage: vi.fn(),
+    });
+    const save = saveButton.addEventListener.mock.calls[0][1];
+    const receive = window.addEventListener.mock.calls[0][1];
+    save();
+    save();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(rows.map(r => r.id)).toEqual([2, 3, 4]);
+    const first = postMessage.mock.calls[0][0];
+    receive({ data: { type: 'saveResult', id: first.id, result: { savedIndexes: [] } } });
+    save();
+    const second = postMessage.mock.calls[1][0];
+    expect(second.inserts).toEqual(first.inserts);
+    receive({ data: { type: 'saveResult', id: first.id, result: 'preview' } });
+    receive({ data: { type: 'saveResult', id: second.id, result: { savedIndexes: [0] } } });
+    save();
+    const retry = postMessage.mock.calls[2][0];
+    expect(retry.inserts).toEqual([first.inserts[1]]);
+    expect(retry.edits[0].pkValues).toEqual({ id: 1 });
+    expect(reloadDisplayedRows).not.toHaveBeenCalled();
+    receive({ data: { type: 'saveResult', id: retry.id, result: { insertedRows: [] } } });
+    expect(reloadDisplayedRows).toHaveBeenCalledOnce();
+    expect(rows).toEqual([{ id: 2 }]);
+    expect(originalRows[0]).toBeNull();
+  });
+
+  it('deletes only loaded rows using their original composite keys', () => {
+    const columns = [{ name: 'id', dataType: 'integer' }, { name: 'part', dataType: 'text' }];
+    const html = buildResultHtml(makeResult(columns, []), { connectionId: 'pg', tableName: 'items' });
+    const script = html.slice(html.indexOf('  // --- Add / Delete Rows ---'), html.indexOf('  // --- JSON:'));
+    const postMessage = vi.fn();
+    const selectedCells = new Set(['0:0', '0:1']);
+    const button = { classList: { toggle: vi.fn() }, addEventListener: vi.fn() };
+    const send = vm.runInNewContext(script + '\nsendDeleteRows', {
+      columns, selectedCells, pkColumns: ['id', 'part'], IS_READONLY: false, IS_TABLE_MODE: true,
+      vscode: { postMessage }, document: { getElementById: () => button },
+      originalRows: [{ id: 0, part: 'a' }, { id: 1 }, { id: 8, part: 'b' }],
+      pageRows: [{ id: 2, part: 'b' }, { id: 1 }, { id: 3, part: 'b' }],
+      pendingNewRows: new Map([['2', {}]]),
+    });
+    send();
+    expect(postMessage.mock.calls[0][0].rows).toEqual([{ id: 0, part: 'a' }]);
+    selectedCells.add('1:0');
+    send();
+    selectedCells.delete('1:0');
+    selectedCells.add('2:0');
+    send();
+    expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
   it('cannot delete or undo against a replacement row at the same position', () => {
@@ -608,7 +678,7 @@ describe('Result controls', () => {
     const state = {
       window: { addEventListener: vi.fn() }, vscode: { postMessage },
       document: { getElementById: (id: keyof typeof buttons) => buttons[id] ?? {} },
-      selectedCells: new Set(['0:0']), selectionRevision: 0, anchorCell: { row: 0, col: 0 },
+      pendingSave: undefined, selectedCells: new Set(['0:0']), selectionRevision: 0, anchorCell: { row: 0, col: 0 },
       undoStack: [{ type: 'edit', rowIdx: 0, colName: 'name', oldVal: 'first page' }],
       pendingEdits: new Map(), pendingNewRows: new Map(), pkColumns: ['id'],
       IS_TABLE_MODE: true, IS_MYSQL: false, IS_ESTIMATED_COUNT: false, IS_READONLY: false,
