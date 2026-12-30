@@ -4,6 +4,17 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-30
+
+### Fixed
+
+- **SQL Server** — generated `CREATE TABLE` statements now include the schema of each alias type. If type metadata is hidden, Viewstor no longer generates an incomplete statement.
+- **PostgreSQL** — generated table DDL preserves pgvector dimensions and can recreate HNSW and IVFFlat indexes even when the extension is outside the search path.
+- **MongoDB** — generated validation rules and index commands preserve collection names with spaces, dots and quotes.
+- **Query editor** — new blank queries open with the cursor below the connection header, so you can paste a command immediately.
+- **Qdrant** — `UPSERT` and `FILTER` now accept escaped double quotes in JSON string values.
+- **Result and Diff** — Copy as Markdown keeps pipes and line breaks inside their original cells and column headers.
+
 ## [0.8.0] — 2026-12-30
 
 ### Before you upgrade
