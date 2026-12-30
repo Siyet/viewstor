@@ -30,3 +30,7 @@ scripts/**
 plugins/**
 resources/icon-font-src/**
 tmp/**
+dist/test/**
+node_modules/**
+!node_modules/{ssh2,asn1,safer-buffer,bcrypt-pbkdf,tweetnacl,cpu-features,nan,buildcheck}/**
+!node_modules/**/{LICENSE*,License*,license*,NOTICE*,CopyrightNotice*}

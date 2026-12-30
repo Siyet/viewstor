@@ -3,6 +3,19 @@ const path = require('path');
 const CopyPlugin = require('copy-webpack-plugin');
 const webpack = require('webpack');
 
+const clients = {
+  mssql: 'mssql',
+  mongodb: 'mongodb',
+  mysql: 'mysql2/promise',
+  neo4j: 'neo4j-driver',
+};
+const externals = {
+  ssh2: 'commonjs ssh2',
+  'better-sqlite3': 'commonjs better-sqlite3',
+  ...Object.fromEntries(Object.entries(clients).map(([name, request]) =>
+    [request, 'commonjs ./clients/' + name + '.js'])),
+};
+
 const commonConfig = {
   target: 'node',
   resolve: { extensions: ['.ts', '.js'] },
@@ -29,13 +42,7 @@ module.exports = (_env, argv) => {
     },
     externals: {
       vscode: 'commonjs vscode',
-      ssh2: 'commonjs ssh2',
-      'cpu-features': 'commonjs cpu-features',
-      'better-sqlite3': 'commonjs better-sqlite3',
-      mssql: 'commonjs mssql',
-      'mongodb': 'commonjs mongodb',
-      'neo4j-driver': 'commonjs neo4j-driver',
-      'mysql2/promise': 'commonjs mysql2/promise',
+      ...externals,
     },
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
@@ -66,20 +73,27 @@ module.exports = (_env, argv) => {
       filename: 'mcp-server.js',
       libraryTarget: 'commonjs2',
     },
-    externals: {
-      ssh2: 'commonjs ssh2',
-      'cpu-features': 'commonjs cpu-features',
-      'better-sqlite3': 'commonjs better-sqlite3',
-      mssql: 'commonjs mssql',
-      'mongodb': 'commonjs mongodb',
-      'neo4j-driver': 'commonjs neo4j-driver',
-      'mysql2/promise': 'commonjs mysql2/promise',
-    },
+    externals,
     plugins: [
       new webpack.DefinePlugin({ __DEV__: JSON.stringify(isDev) }),
       new webpack.IgnorePlugin({ resourceRegExp: /^pg-native$/ }),
       new webpack.BannerPlugin({ banner: '#!/usr/bin/env node', raw: true }),
     ],
+  },
+  {
+    target: 'node',
+    entry: clients,
+    externalsType: 'commonjs',
+    externals: [
+      '@aws-sdk/credential-providers', '@mongodb-js/zstd', 'gcp-metadata',
+      'kerberos', 'mongodb-client-encryption', 'snappy',
+    ],
+    output: {
+      path: path.resolve(__dirname, 'dist/clients'),
+      filename: '[name].js',
+      libraryTarget: 'commonjs2',
+    },
+    optimization: { minimize: false },
   },
   // CodeMirror SQL editor — bundled for webview (runs in browser, not Node)
   {
