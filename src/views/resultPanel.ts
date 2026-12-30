@@ -1094,6 +1094,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey) {
       e.preventDefault();
+      e.stopPropagation(); // Keep VS Code from also undoing the last search input.
       performUndo();
     }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.shiftKey) {
@@ -1295,7 +1296,7 @@ ${loadWebviewAsset('scripts/sql-highlight.js')}
     }
     pageRows[rowIdx][col.name] = newVal;
     td.innerHTML = formatCell(newVal, col);
-    if (searchTerm && newVal !== prevVal) highlightSearch();
+    if (searchTerm && (newVal == null ? '' : newStr) !== (prevVal == null ? '' : prevStr)) highlightSearch();
 
     // Track edits for new rows separately
     if (pendingNewRows.has(rowIdx.toString())) {

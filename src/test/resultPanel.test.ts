@@ -566,7 +566,7 @@ describe('buildResultHtml — inline JS syntax', () => {
 describe('Result controls', () => {
   it('updates search hits and Enter navigation after a cell edit', () => {
     const columns = [{ name: 'name', dataType: 'text' }];
-    const pageRows = [{ name: 'Alice' }, { name: 'Bob' }];
+    const pageRows = [{ name: 'Alice' }, { name: 'Bob' }, { name: 31 }];
     const html = buildResultHtml(makeResult(columns, pageRows));
     const input = { value: 'ali', addEventListener: vi.fn() };
     const count = { textContent: '' };
@@ -599,6 +599,10 @@ describe('Result controls', () => {
     enter();
     expect(count.textContent).toBe('1 / 2');
     expect(cells[0].scrollIntoView).toHaveBeenCalledTimes(2);
+    edit(cells[2], columns[0], 2, '31');
+    expect(count.textContent).toBe('1 / 2');
+    enter();
+    expect(count.textContent).toBe('2 / 2');
   });
 
   it('only applies JSON saves to the row that opened the editor', () => {
