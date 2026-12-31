@@ -58,16 +58,21 @@
     function copy(format) {
       if (!range) return;
       const { table, top, bottom, left, right } = range;
+      const preserveWhitespace = table.matches('.diff-table');
+      function cellText(cell) {
+        const text = cell?.textContent || '';
+        return preserveWhitespace ? text : text.trim();
+      }
       const headers = [];
       for (let c = left; c <= right; c++) {
-        const text = table.tHead?.rows[0]?.cells[c]?.textContent.trim() || '';
+        const text = cellText(table.tHead?.rows[0]?.cells[c]);
         headers.push(!text && format === 'json' ? 'col' + (c - left) : text);
       }
       const rows = [];
       for (let r = top; r <= bottom; r++) {
         const cells = table.tBodies[0].rows[r].cells;
         const row = [];
-        for (let c = left; c <= right; c++) row.push(cells[c]?.textContent.trim() || '');
+        for (let c = left; c <= right; c++) row.push(cellText(cells[c]));
         rows.push(row);
       }
       navigator.clipboard.writeText(grid.copyAsText(headers, rows, format));
