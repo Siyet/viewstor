@@ -410,7 +410,7 @@ export class MssqlDriver implements DatabaseDriver {
       .input('table', this.sql!.NVarChar, name)
       .query<{ name: string; is_unique: boolean; type_desc: string; columns: string }>(`
         SELECT i.name, i.is_unique, i.type_desc,
-               STRING_AGG(c.name, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
+               STRING_AGG(STRING_ESCAPE(c.name, 'json'), '","') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
         FROM sys.indexes i
         JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
         JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
@@ -422,7 +422,7 @@ export class MssqlDriver implements DatabaseDriver {
       `);
     const indexes: IndexInfo[] = indexResult.recordset.map(r => ({
       name: r.name,
-      columns: r.columns.split(','),
+      columns: parseColumnNames(r.columns),
       unique: r.is_unique,
       type: r.type_desc,
     }));
@@ -434,7 +434,7 @@ export class MssqlDriver implements DatabaseDriver {
         SELECT
           kc.name AS constraint_name,
           kc.type_desc,
-          STRING_AGG(c.name, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns,
+          STRING_AGG(STRING_ESCAPE(c.name, 'json'), '","') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns,
           CAST(NULL AS nvarchar(128)) AS ref_schema,
           CAST(NULL AS nvarchar(128)) AS ref_table,
           CAST(NULL AS nvarchar(max)) AS ref_columns,
@@ -453,9 +453,9 @@ export class MssqlDriver implements DatabaseDriver {
 
         SELECT
           fk.name, 'FOREIGN_KEY_CONSTRAINT',
-          STRING_AGG(pc.name, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id),
+          STRING_AGG(STRING_ESCAPE(pc.name, 'json'), '","') WITHIN GROUP (ORDER BY fkc.constraint_column_id),
           rs.name, rt.name,
-          STRING_AGG(rc.name, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id),
+          STRING_AGG(STRING_ESCAPE(rc.name, 'json'), '","') WITHIN GROUP (ORDER BY fkc.constraint_column_id),
           fk.delete_referential_action_desc,
           fk.update_referential_action_desc,
           NULL
@@ -491,9 +491,9 @@ export class MssqlDriver implements DatabaseDriver {
       return {
         name: r.constraint_name,
         type,
-        columns: r.columns ? r.columns.split(',') : [],
+        columns: r.columns ? parseColumnNames(r.columns) : [],
         referencedTable: r.ref_table ? `${r.ref_schema}.${r.ref_table}` : undefined,
-        referencedColumns: r.ref_columns ? r.ref_columns.split(',') : undefined,
+        referencedColumns: r.ref_columns ? parseColumnNames(r.ref_columns) : undefined,
         onDelete: r.on_delete?.replace(/_/g, ' ') || undefined,
         onUpdate: r.on_update?.replace(/_/g, ' ') || undefined,
         checkExpression: r.check_expr || undefined,
@@ -580,6 +580,10 @@ export class MssqlDriver implements DatabaseDriver {
       { key: 'last_modified', label: 'Last modified', value: meta?.modify_date?.toISOString?.() ?? null, unit: 'date' },
     ];
   }
+}
+
+function parseColumnNames(names: string): string[] {
+  return JSON.parse('["' + names + '"]');
 }
 
 function mapMssqlType(type: sql.IColumnMetadata[string]['type'] | undefined): string {
