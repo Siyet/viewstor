@@ -4,6 +4,14 @@ All notable changes to Viewstor are documented here. Format based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.3] — 2026-12-31
+
+### Fixed
+
+- **SQL Server** — column names containing commas now stay intact in index and constraint metadata. Composite foreign keys retain the column order on both sides.
+- **Qdrant** — `UPSERT` now accepts nested JSON objects and arrays in payload fields, including strings with spaces and escaped quotes. Malformed objects and arrays are rejected before any write.
+- **Row Diff** — copying a selection now preserves leading and trailing whitespace in column names and cell values. Columns named `"code"` and `" code "` remain distinct when copied as JSON.
+
 ## [0.8.2] — 2026-12-30
 
 ### Changed
