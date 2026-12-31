@@ -87,6 +87,20 @@ describe('Qdrant collections', () => {
     expect(points[0].vector).toEqual([1, 0]);
   });
 
+  it('stores nested JSON and leaves the point unchanged after malformed input', async () => {
+    await client.createCollection('posts', { vectors: { size: 2, distance: 'Dot' } });
+    const author = { name: 'Ada "West"', profile: { active: true } };
+    const tags = [['a] b', 'c'], { rank: 2 }];
+    const saved = await driver.execute(`UPSERT posts id=7 vector=[1,0] author=${JSON.stringify(author)} tags=${JSON.stringify(tags)} published=true`);
+    expect(saved.error).toBeUndefined();
+    for (const value of ['{"name": "Ada"', '{"a": [1,]}', '[{"x": 9007199254740993}]', '{"a":1]']) {
+      expect((await driver.execute('UPSERT posts id=7 vector=[0,1] author=' + value)).error).toBeTruthy();
+    }
+    const [point] = await client.retrieve('posts', { ids: [7], with_payload: true, with_vector: true });
+    expect(point.payload).toEqual({ author, tags, published: true });
+    expect(point.vector).toEqual([1, 0]);
+  });
+
   it('waits for writes, rejects malformed changes and preserves read-only data', async () => {
     const id = 'cf98b720-6f00-49f2-8d95-d7678d463adb';
     expect((await driver.execute('UPSERT docs id=' + id + ' vector=[0,1] title="true"')).error).toBeUndefined();
