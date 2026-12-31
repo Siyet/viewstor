@@ -333,7 +333,7 @@ All shortcuts use physical key codes — work on any keyboard layout.
 | Neo4j | Bolt | [neo4j-driver](https://www.npmjs.com/package/neo4j-driver) |
 | MySQL / MariaDB | MySQL | [mysql2](https://www.npmjs.com/package/mysql2) |
 
-**Qdrant.** Use port 6333 and enable TLS for API keys. Browse collections and use `SCROLL docs limit=50`, `SEARCH docs vector=[1,0]`, `UPSERT docs id=7 vector=[1,0]` or `DELETE docs 7`. Use the returned `next_page_offset` with `offset=`. Writes accept canonical UUIDs and safe non-negative integers.
+**Qdrant.** Use port 6333 and enable TLS for API keys. Browse collections and use `SCROLL docs limit=50`, `SEARCH docs vector=[1,0]`, `UPSERT docs id=7 vector=[1,0]` or `DELETE docs 7`. Use the returned `next_page_offset` with `offset=`. Writes accept canonical UUIDs and safe non-negative integers. Use JSON objects and arrays in payload fields, for example `UPSERT docs id=7 vector=[1,0] author={"name": "Ada West"} tags=["a", "b"]`.
 
 Use `FILTER docs payload.category="release notes" payload.published=true limit=20` to scroll through matching points. All conditions must match. Use dots for nested fields, such as `payload.author.name`. Values can be strings, booleans or safe integers. Quote strings like `"true"` or `"42"` to distinguish them from booleans and numbers. Quote values containing spaces or `=`. Repeat the filter with `offset=<next_page_offset>` for the next page.
 

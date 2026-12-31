@@ -141,6 +141,16 @@ describe('parseQdrantCommand', () => {
       });
     });
 
+    it('parses nested JSON payloads without consuming the next option', () => {
+      const author = String.raw`{"name": "A \"}\" \\", "books": [{"tags": ["x] id=9", "y"]}]}`;
+      const tags = '[["a", "b"], {"active": true}]';
+      const command = `UPSERT docs author = ${author}\ntags=${tags} id=7 vector=[1, 0]`;
+      expect(parseQdrantCommand(command)?.options).toEqual({ author, tags, id: '7', vector: '[1, 0]' });
+      for (const suffix of ['x={"a":1}junk', 'x=[["a"]', 'x={} x=[]', 'x={"a":"unfinished}', 'vector_name={"a":1]']) {
+        expect(() => parseQdrantCommand('UPSERT docs ' + suffix)).toThrow();
+      }
+    });
+
     it('parses UPSERT with payload', () => {
       const result = parseQdrantCommand('UPSERT docs id=abc vector=[0.1,0.2] title="hello world"');
       expect(result).toEqual({

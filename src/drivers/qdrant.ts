@@ -232,7 +232,7 @@ export class QdrantDriver implements DatabaseDriver {
     const vector = parseVector(options.vector);
     const payload: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(options)) {
-      if (k !== 'id' && k !== 'vector' && k !== 'vector_name') {
+      if (isPayloadField(k)) {
         payload[k] = tryParseJson(v);
       }
     }
@@ -389,7 +389,7 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
     return { command: cmd, collection, options: { _args: optionsStr } };
   }
 
-  const options = parseOptions(optionsStr, cmd === 'FILTER');
+  const options = parseOptions(optionsStr, cmd);
   if (cmd !== 'UPSERT') {
     const allowed = cmd === 'SCROLL' || cmd === 'FILTER' ? ['limit', 'offset', 'with_vector']
       : cmd === 'SEARCH' ? ['limit', 'vector', 'vector_name'] : [];
@@ -419,14 +419,45 @@ export function parseQdrantCommand(input: string): ParsedCommand | null {
   return { command: cmd, collection, options };
 }
 
-function parseOptions(str: string, filter: boolean): Record<string, string> {
+function isPayloadField(name: string): boolean {
+  return name !== 'id' && name !== 'vector' && name !== 'vector_name';
+}
+
+function needsJsonScan(value: string): boolean {
+  return value[0] === '{' || (value[0] === '[' && (value.includes('"') || value.includes('[', 1)));
+}
+
+function jsonValueEnd(str: string, start: number): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < str.length; i++) {
+    const ch = str[i];
+    if (quoted && ch === '\\') i++;
+    else if (ch === '"') quoted = !quoted;
+    else if (!quoted) {
+      if (ch === '{' || ch === '[') depth++;
+      else if ((ch === '}' || ch === ']') && --depth === 0) return i + 1;
+    }
+  }
+  throw new Error('Invalid or duplicate command option');
+}
+
+function parseOptions(str: string, command: string): Record<string, string> {
   const result: Record<string, string> = Object.create(null);
-  const re = /(payload(?:\.[\w-]+)+|\w+)\s*=\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'[\]]+)(?:\s+|$)/y;
-  while (re.lastIndex < str.length) {
-    const m = re.exec(str);
-    if (!m || (!filter && m[1].includes('.')) || Object.hasOwn(result, m[1])) throw new Error('Invalid or duplicate command option');
-    const value = m[2];
-    result[m[1]] = value;
+  const option = /(?:^|\s+)(payload(?:\.[\w-]+)+|\w+)\s*=\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'[\]]+)/y;
+  while (option.lastIndex < str.length) {
+    const m = option.exec(str);
+    if (!m || (command !== 'FILTER' && m[1].includes('.')) || Object.hasOwn(result, m[1])) {
+      throw new Error('Invalid or duplicate command option');
+    }
+    const [, name, value] = m;
+    if (command === 'UPSERT' && isPayloadField(name) && needsJsonScan(value)) {
+      const start = option.lastIndex - value.length;
+      option.lastIndex = jsonValueEnd(str, start);
+      result[name] = str.slice(start, option.lastIndex);
+    } else {
+      result[name] = value;
+    }
   }
   return result;
 }
