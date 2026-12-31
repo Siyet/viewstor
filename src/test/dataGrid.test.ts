@@ -50,6 +50,52 @@ describe('shared copy menu', () => {
 });
 
 describe('Diff grid', () => {
+  function selection(document: EventTarget, tableClass: string, header: string, value: string) {
+    const cell = {
+      parentElement: { sectionRowIndex: 0 }, cellIndex: 0, textContent: value,
+      classList: { add: vi.fn(), remove: vi.fn(), contains: () => true },
+      closest: () => table,
+    };
+    const table = {
+      tHead: { rows: [{ cells: [{ textContent: header }] }] },
+      tBodies: [{ rows: [{ cells: [cell] }] }],
+      matches: (selector: string) => selector === '.' + tableClass,
+      querySelectorAll: () => [cell],
+    };
+    Object.assign(document, { closest: (selector: string) => selector.includes('tbody td') ? cell : null });
+    return {
+      click() {
+        document.dispatchEvent(Object.assign(new Event('mousedown'), { button: 0 }));
+        document.dispatchEvent(new Event('mouseup'));
+      },
+      copy: () => document.dispatchEvent(Object.assign(new Event('keydown'), { ctrlKey: true, code: 'KeyC' })),
+    };
+  }
+
+  it('preserves whitespace in Row Diff headers and values when copying a selection', () => {
+    const document = new EventTarget();
+    const writeText = vi.fn();
+    const open = vi.fn();
+    const window = { ViewstorContextMenu: { open } };
+    const grid = vm.runInNewContext(script('data-grid.js') + '\n' + script('grid-selection.js') + '\nwindow.ViewstorDataGrid',
+      { document, window, navigator: { clipboard: { writeText } } });
+    grid.createSelectionManager('.diff-table tbody td, .diff-schema-table tbody td');
+
+    for (const [tableClass, header, value] of [
+      ['diff-table', ' code ', '  007 '],
+      ['diff-schema-table', 'code', '007'],
+    ]) {
+      const { click, copy } = selection(document, tableClass, ' code ', '  007 ');
+      click();
+      copy();
+      expect(writeText).toHaveBeenLastCalledWith(value);
+      document.dispatchEvent(new Event('contextmenu'));
+      const { items } = open.mock.lastCall![0];
+      items.find((item: { label: string }) => item.label === 'Copy as JSON').onClick();
+      expect(JSON.parse(writeText.mock.lastCall![0])).toEqual([{ [header]: value }]);
+    }
+  });
+
   it('renders the initial comparison and clears stale selections on refresh', () => {
     const bodies = new Map(['leftTableBody', 'rightTableBody', 'schemaTableBody', 'objectsDiffContainer']
       .map(id => [id, { innerHTML: '' }] as const));
@@ -78,18 +124,7 @@ describe('Diff grid', () => {
     expect(bodies.get('schemaTableBody')?.innerHTML).toContain('sku');
     expect(bodies.get('objectsDiffContainer')?.innerHTML).toContain('by_sku');
 
-    const cell = {
-      parentElement: { sectionRowIndex: 0 }, cellIndex: 0, textContent: '',
-      classList: { add: vi.fn(), remove: vi.fn() },
-      closest: () => table,
-    };
-    const table = { tBodies: [{ rows: [{ cells: [cell] }] }], querySelectorAll: () => [cell] };
-    const click = () => {
-      document.dispatchEvent(Object.assign(new Event('mousedown'), { button: 0 }));
-      document.dispatchEvent(new Event('mouseup'));
-    };
-    Object.assign(document, { closest: (selector: string) => selector.includes('tbody td') ? cell : null });
-    const copy = () => document.dispatchEvent(Object.assign(new Event('keydown'), { ctrlKey: true, code: 'KeyC' }));
+    const { click, copy } = selection(document, 'diff-table', 'id', '');
     click();
     copy();
     expect(writeText).toHaveBeenCalledWith('');
